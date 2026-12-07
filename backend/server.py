@@ -76,6 +76,16 @@ async def lifespan(app: FastAPI):
         pass
 
 from fastapi.staticfiles import StaticFiles
+
+
+class ImmutableStaticFiles(StaticFiles):
+    """Content-hashed /static assets can be cached for a year."""
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        if getattr(response, "status_code", None) == 200:
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
 from pathlib import Path as _P2
 _static_dir = _P2(__file__).parent / "static"
 _static_dir.mkdir(parents=True, exist_ok=True)
@@ -145,6 +155,20 @@ async def reserve_api_namespace(request, call_next):
             )
         return JSONResponse(status_code=404, content={"detail": "Not Found"})
     return await call_next(request)
+
+
+@app.middleware("http")
+async def public_security_headers(request, call_next):
+    """Headers for the public site. No script policy, so the app keeps working."""
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'self'")
+    forwarded = request.headers.get("x-forwarded-proto", request.url.scheme)
+    if forwarded == "https":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
+    return response
 # External render API (pipeline)
 try:
     from app.external_api import router as external_router
@@ -296,29 +320,88 @@ except Exception as e:
  print(f"Autopost mount failed {e}")
 
 # Mount FacelessForge UI (React build) at root
+_SITE = "https://facelessforge.ethinx.solutions"
+_DEFAULT_TITLE = "FacelessForge — Post a faceless video every day, without a camera"
+_DEFAULT_DESCRIPTION = (
+    "Automated faceless YouTube channel: script, AI voiceover, stock footage, "
+    "captions, and scheduled uploads — no filming required."
+)
+_ROUTE_META = {
+    "": (_DEFAULT_TITLE, _DEFAULT_DESCRIPTION),
+    "pricing": (
+        "Pricing — FacelessForge",
+        "FacelessForge plans: Basic $29 a month, Pro $79 a month, and Advanced $299 a month. A render costs 3 credits.",
+    ),
+    "login": ("Log in — FacelessForge", "Log in to FacelessForge."),
+    "register": ("Create an account — FacelessForge", "Create a FacelessForge account."),
+    "privacy": (
+        "Privacy policy — FacelessForge",
+        "Privacy policy for FacelessForge, operated by ETHINX Systems in Adelaide, South Australia.",
+    ),
+    "terms": (
+        "Terms of service — FacelessForge",
+        "Terms of service for FacelessForge, including billing, refunds, and acceptable use.",
+    ),
+    "license": (
+        "License and attribution — FacelessForge",
+        "Stock footage attribution for Pexels, Pixabay, and Unsplash, and the FacelessForge app license.",
+    ),
+}
+_NOT_FOUND_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Page not found — FacelessForge</title>
+<meta name="robots" content="noindex"/>
+<style>body{margin:0;background:#0f141f;color:#e2e8f0;font-family:Inter,ui-sans-serif,system-ui,sans-serif}main{max-width:40rem;margin:0 auto;padding:4rem 1.5rem}a{color:#00E5FF}</style>
+</head><body><main><h1>This page does not exist.</h1><p>The link may be out of date.</p><p><a href="/">Back to FacelessForge</a></p></main></body></html>"""
+
+
+def _html_for_route(html: str, full_path: str) -> str:
+    import re
+    from app.public_files import canonical_url, html_text
+    path = (full_path or "").strip("/")
+    title, description = _ROUTE_META.get(path, (_DEFAULT_TITLE, _DEFAULT_DESCRIPTION))
+    title = html_text(title)
+    description = html_text(description)
+    canonical = html_text(canonical_url(_SITE, full_path))
+
+    def sub(pattern, value, source):
+        return re.sub(pattern, lambda _match: _match.group(1) + value + '"', source, count=1)
+
+    html = re.sub(r"<title>.*?</title>", lambda _match: f"<title>{title}</title>", html, count=1)
+    html = sub(r'(<meta name="description" content=")[^"]*"', description, html)
+    html = sub(r'(<meta property="og:title" content=")[^"]*"', title, html)
+    html = sub(r'(<meta property="og:description" content=")[^"]*"', description, html)
+    html = sub(r'(<meta property="og:url" content=")[^"]*"', canonical, html)
+    html = sub(r'(<meta name="twitter:title" content=")[^"]*"', title, html)
+    html = sub(r'(<meta name="twitter:description" content=")[^"]*"', description, html)
+    html = sub(r'(<link rel="canonical" href=")[^"]*"', canonical, html)
+    return html
+
+
 if frontend_build.exists():
     _static_assets = frontend_build / "static"
     if _static_assets.exists():
-        app.mount("/static", StaticFiles(directory=str(_static_assets)), name="frontend-static")
+        app.mount("/static", ImmutableStaticFiles(directory=str(_static_assets)), name="frontend-static")
     _media_assets = frontend_build / "media"
     if _media_assets.exists():
-        app.mount("/media", StaticFiles(directory=str(_media_assets)), name="frontend-media")
-    for _fname in ("hero-glitch.mp4", "fallback-thumb.png", "og-share-default.svg", "asset-manifest.json", "favicon.ico"):
-        if (frontend_build / _fname).exists():
-            app.mount(f"/{_fname}", StaticFiles(directory=str(frontend_build), html=False), name=f"asset-{_fname}")
+        app.mount("/media", ImmutableStaticFiles(directory=str(_media_assets)), name="frontend-media")
 
-    @app.get("/")
-    @app.get("/{full_path:path}")
+    @app.api_route("/", methods=["GET", "HEAD"])
+    @app.api_route("/{full_path:path}", methods=["GET", "HEAD"])
     async def serve_spa(full_path: str = ""):
-        from fastapi.responses import FileResponse
-        from app.public_files import public_file
+        from fastapi.responses import FileResponse, HTMLResponse
+        from app.public_files import public_file, is_spa_document
         asset = public_file(frontend_build, full_path) if full_path else None
         if asset:
-            return FileResponse(asset)
-        index = frontend_build / "index.html"
-        if index.exists():
-            return FileResponse(index, media_type="text/html")
-        return {"message": "FacelessForge UI not built"}
+            return FileResponse(asset, headers={"Cache-Control": "public, max-age=86400"})
+        if is_spa_document(full_path):
+            index = frontend_build / "index.html"
+            if index.exists():
+                html = _html_for_route(index.read_text(encoding="utf-8"), full_path)
+                return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
+            return {"message": "FacelessForge UI not built"}
+        return HTMLResponse(_NOT_FOUND_HTML, status_code=404, headers={"Cache-Control": "no-cache"})
 else:
     @app.get("/")
     def root():

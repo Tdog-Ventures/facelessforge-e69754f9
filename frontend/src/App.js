@@ -1,4 +1,4 @@
-import React from "react";
+import React, { Suspense, lazy } from "react";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import { Toaster } from "sonner";
 import { ThemeProvider } from "next-themes";
@@ -6,7 +6,6 @@ import "@/App.css";
 
 import { AuthProvider, useAuth } from "@/lib/auth";
 import { ConfirmProvider } from "@/components/ConfirmDialog";
-import BillingBankTransfer from "@/components/BillingBankTransfer";
 
 class ErrorBoundary extends React.Component {
   constructor(props) {
@@ -33,28 +32,31 @@ class ErrorBoundary extends React.Component {
   }
 }
 import LandingPage from "@/pages/LandingPage";
-import LoginPage from "@/pages/LoginPage";
-import RegisterPage from "@/pages/RegisterPage";
-import DashboardPage from "@/pages/DashboardPage";
-import AppShell from "@/components/AppShell";
-import ClientDashboard from "@/components/ClientDashboard";
-import ProjectsPage from "@/pages/ProjectsPage";
-import CreateProjectPage from "@/pages/CreateProjectPage";
-import ProjectDetailPage from "@/pages/ProjectDetailPage";
-import AnalyticsPage from "@/pages/AnalyticsPage";
-import SettingsPage from "@/pages/SettingsPage";
-import AssetLibraryPage from "@/pages/AssetLibraryPage";
-import AdminUsersPage from "@/pages/AdminUsersPage";
-import AdminDiagnosticsPage from "@/pages/AdminDiagnosticsPage";
-import PublicSharePage from "@/pages/PublicSharePage";
-import ForgotPasswordPage from "@/pages/ForgotPasswordPage";
-import ResetPasswordPage from "@/pages/ResetPasswordPage";
-import PricingPage from "@/pages/PricingPage";
-import AutomationPage from "@/pages/AutomationPage";
-import PHPage from "@/pages/PHPage";
-import PrivacyPage from "@/pages/PrivacyPage";
-import TermsPage from "@/pages/TermsPage";
-import LicensePage from "@/pages/LicensePage";
+import NotFoundPage from "@/pages/NotFoundPage";
+
+const LoginPage = lazy(() => import("@/pages/LoginPage"));
+const RegisterPage = lazy(() => import("@/pages/RegisterPage"));
+const DashboardPage = lazy(() => import("@/pages/DashboardPage"));
+const AppShell = lazy(() => import("@/components/AppShell"));
+const ClientDashboard = lazy(() => import("@/components/ClientDashboard"));
+const ProjectsPage = lazy(() => import("@/pages/ProjectsPage"));
+const CreateProjectPage = lazy(() => import("@/pages/CreateProjectPage"));
+const ProjectDetailPage = lazy(() => import("@/pages/ProjectDetailPage"));
+const AnalyticsPage = lazy(() => import("@/pages/AnalyticsPage"));
+const SettingsPage = lazy(() => import("@/pages/SettingsPage"));
+const AssetLibraryPage = lazy(() => import("@/pages/AssetLibraryPage"));
+const AdminUsersPage = lazy(() => import("@/pages/AdminUsersPage"));
+const AdminDiagnosticsPage = lazy(() => import("@/pages/AdminDiagnosticsPage"));
+const PublicSharePage = lazy(() => import("@/pages/PublicSharePage"));
+const ForgotPasswordPage = lazy(() => import("@/pages/ForgotPasswordPage"));
+const ResetPasswordPage = lazy(() => import("@/pages/ResetPasswordPage"));
+const PricingPage = lazy(() => import("@/pages/PricingPage"));
+const AutomationPage = lazy(() => import("@/pages/AutomationPage"));
+const PHPage = lazy(() => import("@/pages/PHPage"));
+const PrivacyPage = lazy(() => import("@/pages/PrivacyPage"));
+const TermsPage = lazy(() => import("@/pages/TermsPage"));
+const LicensePage = lazy(() => import("@/pages/LicensePage"));
+const BillingBankTransfer = lazy(() => import("@/components/BillingBankTransfer"));
 
 function WaitlistGate({ children }) {
   const hasInvite = typeof window !== "undefined" && !!localStorage.getItem("forge_invite");
@@ -63,7 +65,8 @@ function WaitlistGate({ children }) {
 }
 
 function Protected({ children, adminOnly = false }) {
-  const { user } = useAuth();
+  const { user, loadSession } = useAuth();
+  React.useEffect(() => { loadSession(); }, [loadSession]);
   // handle ?invite=FORGE on any /app route — sets localStorage before gate check
   if (typeof window !== "undefined") {
     const params = new URLSearchParams(window.location.search);
@@ -95,7 +98,8 @@ function Protected({ children, adminOnly = false }) {
 }
 
 function GuestOnly({ children }) {
-  const { user } = useAuth();
+  const { user, loadSession } = useAuth();
+  React.useEffect(() => { loadSession(); }, [loadSession]);
   if (user === null) {
     return (
       <div className="min-h-screen bg-[var(--ff-bg)] text-[var(--ff-text-dim)] font-mono text-sm flex items-center justify-center">
@@ -134,6 +138,7 @@ export default function App() {
             <BrowserRouter>
             <ProductHuntRedirect />
             <ErrorBoundary>
+            <Suspense fallback={<div className="min-h-screen bg-[var(--ff-bg)] text-[var(--ff-text-muted)] font-mono text-sm flex items-center justify-center">Loading…</div>}>
             <Routes>
             <Route path="/" element={<LandingPage />} />
             <Route path="/ph" element={<PHPage />} />
@@ -162,8 +167,9 @@ export default function App() {
             <Route path="/billing" element={<Navigate to="/app/billing" replace />} />
             <Route path="/app/billing" element={<Protected><BillingBankTransfer /></Protected>} />
 
-            <Route path="*" element={<Navigate to="/" replace />} />
+            <Route path="*" element={<NotFoundPage />} />
           </Routes>
+          </Suspense>
           </ErrorBoundary>
           <Toaster
             position="top-right"

@@ -100,6 +100,32 @@ def test_spa_path_cannot_escape_public_root(tmp_path, name):
     assert error.value.status_code == 404
 
 
+@pytest.mark.parametrize('path,expected', [
+    ('', True),
+    ('pricing', True),
+    ('app/projects/abc', True),
+    ('s/share-token', True),
+    ('docs', False),
+    ('robots.txt', False),
+])
+def test_spa_document_routes_are_explicit(path, expected):
+    from app.public_files import is_spa_document
+    assert is_spa_document(path) is expected
+
+
+def test_canonical_url_drops_markup():
+    from app.public_files import canonical_url, html_text
+    site = "https://facelessforge.ethinx.solutions"
+    crafted = 'app/x"><script>alert(1)</script>'
+    assert canonical_url(site, crafted) == site + "/"
+    assert canonical_url(site, "pricing") == site + "/pricing"
+    assert canonical_url(site, "app/projects/abc-1") == site + "/app/projects/abc-1"
+    assert canonical_url(site, "s/share-token") == site + "/s/share-token"
+    escaped = html_text(crafted)
+    assert '"' not in escaped
+    assert "<script>" not in escaped
+
+
 def test_spa_ordinary_asset_is_available(tmp_path):
     from app.public_files import public_file
     asset = tmp_path / 'bundle.js'
