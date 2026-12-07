@@ -73,7 +73,6 @@ function Protected({ children, adminOnly = false }) {
     const invite = params.get("invite");
     if (invite && invite.toUpperCase() === "FORGE") {
       localStorage.setItem("forge_invite", "FORGE");
-      // clean url
       params.delete("invite");
       const clean = window.location.pathname + (params.toString() ? `?${params.toString()}` : "") + window.location.hash;
       window.history.replaceState({}, "", clean);
@@ -88,7 +87,6 @@ function Protected({ children, adminOnly = false }) {
   }
   if (!user) return <Navigate to="/login" replace />;
   if (adminOnly && user.role !== "admin") return <Navigate to="/app" replace />;
-  // waitlist gate for /app — strict per task, but allow bypass if REACT_APP_DISABLE_WAITLIST=true
   const disableGate = process.env.REACT_APP_DISABLE_WAITLIST === "true";
   const hasInvite = typeof window !== "undefined" && !!localStorage.getItem("forge_invite");
   if (!disableGate && !hasInvite && typeof window !== "undefined" && window.location.pathname.startsWith("/app")) {

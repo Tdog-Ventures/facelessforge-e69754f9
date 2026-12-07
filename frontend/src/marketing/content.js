@@ -1,7 +1,5 @@
 import { RENDER_CREDIT_COST } from "../lib/credits";
 
-export const SITE_URL = "https://facelessforge.ethinx.solutions";
-
 export const PAGE_TITLE =
   "FacelessForge — Post a faceless video every day, without a camera";
 
@@ -23,8 +21,6 @@ export const STAGES = [
   ["Upload", "The finished video, sent to your channel."],
 ];
 
-// Prices and allowances already shown on the public pricing page.
-// A render costs RENDER_CREDIT_COST credits at any length (lib/credits.js).
 export const PLANS = [
   {
     key: "basic",
@@ -58,8 +54,6 @@ export const PLANS = [
     features: ["2,000 credits a month", "White-label", "Team seats", "14-day trial"],
   },
 ];
-
-export { RENDER_CREDIT_COST };
 
 export const SUPPORT_EMAIL = "tdogga14@gmail.com";
 
