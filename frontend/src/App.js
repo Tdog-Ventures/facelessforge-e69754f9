@@ -58,12 +58,6 @@ const TermsPage = lazy(() => import("@/pages/TermsPage"));
 const LicensePage = lazy(() => import("@/pages/LicensePage"));
 const BillingBankTransfer = lazy(() => import("@/components/BillingBankTransfer"));
 
-function WaitlistGate({ children }) {
-  const hasInvite = typeof window !== "undefined" && !!localStorage.getItem("forge_invite");
-  if (!hasInvite) return <Navigate to="/" replace />;
-  return children;
-}
-
 function Protected({ children, adminOnly = false }) {
   const { user, loadSession } = useAuth();
   React.useEffect(() => { loadSession(); }, [loadSession]);
