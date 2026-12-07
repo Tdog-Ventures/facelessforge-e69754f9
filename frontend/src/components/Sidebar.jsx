@@ -55,7 +55,7 @@ export default function Sidebar({ open = true, onClose }) {
       </div>
 
       <nav className="flex-1 py-6 px-3 space-y-1 overflow-y-auto">
-        {items.map(({ to, icon: Icon, label, end, testId, badge }) => (
+        {items.map(({ to, icon: Icon, label, end, testId }) => (
           <NavLink
             key={to}
             to={to}
@@ -83,7 +83,6 @@ export default function Sidebar({ open = true, onClose }) {
                     className={active ? "text-[var(--ff-primary)]" : ""}
                   />
                   <span className="flex-1">{label}</span>
-                  {badge && <span className="font-mono text-[8px] bg-[var(--ff-primary)] text-white px-1.5 py-0.5 rounded tracking-widest">{badge}</span>}
                 </>
               );
             }}
