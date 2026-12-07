@@ -29,7 +29,7 @@ export function SkipLink() {
 
 export function PublicHeader({ showSectionLinks = true }) {
   return (
-    <header className="border-b border-[var(--ff-border)] bg-[var(--ff-bg)]">
+    <header className="sticky top-0 z-40 border-b border-[var(--ff-border)] bg-[var(--ff-bg)]/90 backdrop-blur">
       <div className="max-w-6xl mx-auto px-5 py-3 flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
         <Wordmark />
         <nav aria-label="Primary" className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">

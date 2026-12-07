@@ -1,10 +1,12 @@
 import React, { useEffect, useRef } from "react";
 import { Link } from "react-router-dom";
+import { Captions, Clapperboard, FileText, Mic, Upload } from "lucide-react";
 import { PublicFooter, PublicHeader, SkipLink, focus } from "../components/PublicChrome";
 import {
   CREDIT_LINE,
   FAQS,
   HERO_BODY,
+  HERO_CAPTION,
   HERO_TITLE,
   PAGE_DESCRIPTION,
   PAGE_TITLE,
@@ -13,9 +15,19 @@ import {
 } from "../marketing/content";
 import { usePageMeta } from "../marketing/meta";
 
-function PrimaryLink({ to, children }) {
+const STEP_ICONS = [FileText, Mic, Clapperboard, Captions, Upload];
+
+function PrimaryLink({ to, children, className = "" }) {
   return (
-    <Link to={to} className={"ff-btn-primary min-h-11 inline-flex items-center px-5 rounded-sm font-semibold " + focus}>
+    <Link
+      to={to}
+      className={
+        "ff-btn-primary min-h-12 inline-flex items-center justify-center px-6 rounded-md text-base font-semibold " +
+        focus +
+        " " +
+        className
+      }
+    >
       {children}
     </Link>
   );
@@ -25,34 +37,13 @@ function SecondaryLink({ to, children }) {
   return (
     <Link
       to={to}
-      className={"min-h-11 inline-flex items-center px-5 rounded-sm font-semibold border border-[var(--ff-border-strong)] text-[var(--ff-text)] hover:border-[#00E5FF] " + focus}
+      className={
+        "min-h-12 inline-flex items-center justify-center px-6 rounded-md text-base font-semibold border border-[var(--ff-border-strong)] text-[var(--ff-text)] hover:border-[#00E5FF] " +
+        focus
+      }
     >
       {children}
     </Link>
-  );
-}
-
-function SampleVideo({ videoRef }) {
-  return (
-    <figure className="mx-auto w-full max-w-[260px]">
-      <div className="rounded-sm border border-[var(--ff-border)] bg-black p-1" aria-hidden="true">
-        <video
-          ref={videoRef}
-          poster="/hero-poster.jpg"
-          autoPlay
-          muted
-          loop
-          playsInline
-          preload="metadata"
-          src="/hero-render.mp4"
-          className="w-full block rounded-sm bg-[var(--ff-bg)]"
-          style={{ aspectRatio: "9 / 16", objectFit: "contain" }}
-        />
-      </div>
-      <figcaption className="mt-3 text-sm leading-relaxed text-center text-[var(--ff-text-muted)]">
-        Sample video included with FacelessForge. It plays muted, and the whole frame is shown.
-      </figcaption>
-    </figure>
   );
 }
 
@@ -71,109 +62,151 @@ export default function LandingPage() {
       <SkipLink />
       <PublicHeader />
       <main id="main">
-        <section className="max-w-6xl mx-auto px-5 pt-12 pb-14 md:pt-20 md:pb-16">
-          <p className="font-mono text-[11px] uppercase tracking-[0.18em] text-[#00E5FF]">Faceless YouTube</p>
-          <h1 className="mt-4 max-w-3xl text-4xl md:text-5xl font-semibold tracking-tight leading-[1.08]">
-            {HERO_TITLE}
-          </h1>
-          <p className="mt-5 max-w-2xl text-lg leading-relaxed text-[var(--ff-text-muted)]">{HERO_BODY}</p>
-          <div className="mt-8 flex flex-wrap items-center gap-3">
-            <PrimaryLink to="/register">Create an account</PrimaryLink>
-            <SecondaryLink to="/pricing">View pricing</SecondaryLink>
-          </div>
-        </section>
-
-        <section id="sample" className="border-t border-[var(--ff-border)]">
-          <div className="max-w-6xl mx-auto px-5 py-14 grid gap-10 md:grid-cols-[1fr_280px] md:items-center">
+        <section className="relative overflow-hidden bg-[var(--ff-bg)]">
+          <div aria-hidden="true" className="pointer-events-none absolute -right-16 top-8 h-[28rem] w-[28rem] rounded-full bg-[#00E5FF]/10 blur-3xl" />
+          <div className="relative max-w-6xl mx-auto px-5 pt-12 pb-16 md:pt-20 md:pb-24 grid grid-cols-1 md:grid-cols-[1.15fr_0.85fr] gap-10 md:gap-14 items-center">
             <div>
-              <h2 className="text-2xl md:text-3xl font-semibold tracking-tight">Sample output</h2>
-              <p className="mt-4 max-w-xl leading-relaxed text-[var(--ff-text-muted)]">
-                This is the sample video included with FacelessForge. It plays muted, and the whole frame is shown. There is no caption track on the file.
-              </p>
+              <p className="font-mono text-[11px] uppercase tracking-[0.22em] text-[#00E5FF]">For faceless channels</p>
+              <h1 className="mt-4 text-4xl sm:text-5xl md:text-6xl font-extrabold tracking-tight leading-[1.02]">
+                {HERO_TITLE}
+              </h1>
+              <p className="mt-6 max-w-xl text-lg md:text-xl leading-relaxed text-[var(--ff-text-muted)]">{HERO_BODY}</p>
+              <div className="mt-8 flex flex-wrap items-center gap-3">
+                <PrimaryLink to="/register">Create an account</PrimaryLink>
+                <SecondaryLink to="/pricing">View pricing</SecondaryLink>
+              </div>
             </div>
-            <SampleVideo videoRef={videoRef} />
+
+            <figure className="mx-auto w-full max-w-[300px] md:max-w-[340px] md:justify-self-end">
+              <div className="rounded-[2rem] bg-[#070b14] p-2.5 shadow-[0_30px_80px_-24px_rgba(0,229,255,0.45)] ring-1 ring-[#00E5FF]/40">
+                <div className="ff-hero-screen">
+                  <video
+                    ref={videoRef}
+                    poster="/hero-poster.jpg"
+                    autoPlay
+                    muted
+                    loop
+                    playsInline
+                    preload="metadata"
+                    src="/hero-render.mp4"
+                    aria-labelledby="hero-caption"
+                  />
+                </div>
+              </div>
+              <figcaption id="hero-caption" className="mt-4 text-center text-sm font-medium text-[var(--ff-text)]">
+                {HERO_CAPTION}
+              </figcaption>
+            </figure>
           </div>
         </section>
 
-        <section id="how-it-works" className="border-t border-[var(--ff-border)]">
-          <div className="max-w-6xl mx-auto px-5 py-14">
-            <h2 className="text-2xl md:text-3xl font-semibold tracking-tight">What happens between your topic and your channel</h2>
-            <p className="mt-3 max-w-2xl text-[var(--ff-text-muted)]">Five steps, in this order.</p>
-            <ol className="mt-10 grid grid-cols-1 sm:grid-cols-2 md:grid-cols-5 gap-8">
-              {STAGES.map(([name, body], index) => (
-                <li key={name}>
-                  <div className="font-mono text-xs text-[#00E5FF]">{String(index + 1).padStart(2, "0")}</div>
-                  <h3 className="mt-2 font-semibold">{name}</h3>
-                  <p className="mt-2 text-sm leading-relaxed text-[var(--ff-text-muted)]">{body}</p>
-                </li>
-              ))}
+        <section id="how-it-works" className="bg-[var(--ff-surface)]">
+          <div className="max-w-6xl mx-auto px-5 py-16 md:py-20">
+            <p className="font-mono text-[11px] uppercase tracking-[0.22em] text-[#00E5FF]">How it works</p>
+            <h2 className="mt-3 max-w-2xl text-3xl md:text-4xl font-extrabold tracking-tight">From a topic to a video on your channel</h2>
+            <p className="mt-4 max-w-2xl text-lg text-[var(--ff-text-muted)]">Five steps. You stay off camera the whole way.</p>
+            <ol className="mt-10 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+              {STAGES.map(([name, body], index) => {
+                const Icon = STEP_ICONS[index];
+                return (
+                  <li
+                    key={name}
+                    className="rounded-2xl border border-[var(--ff-border)] bg-[var(--ff-bg)] p-5 shadow-[0_18px_40px_-28px_rgba(0,0,0,0.85)]"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-[#00E5FF]/15 text-[#00E5FF]">
+                        <Icon size={22} strokeWidth={1.75} aria-hidden="true" />
+                      </span>
+                      <span className="font-mono text-xs text-[#00E5FF]">{String(index + 1).padStart(2, "0")}</span>
+                    </div>
+                    <h3 className="mt-4 text-lg font-bold">{name}</h3>
+                    <p className="mt-2 text-sm leading-relaxed text-[var(--ff-text-muted)]">{body}</p>
+                  </li>
+                );
+              })}
             </ol>
           </div>
         </section>
 
-        <section id="pricing" className="border-t border-[var(--ff-border)]">
-          <div className="max-w-6xl mx-auto px-5 py-14">
+        <section id="pricing" className="bg-[var(--ff-bg)]">
+          <div className="max-w-6xl mx-auto px-5 py-16 md:py-20">
             <div className="flex flex-wrap items-end justify-between gap-4">
               <div>
-                <h2 className="text-2xl md:text-3xl font-semibold tracking-tight">Pricing</h2>
-                <p className="mt-3 max-w-2xl text-[var(--ff-text-muted)]">{CREDIT_LINE}</p>
+                <p className="font-mono text-[11px] uppercase tracking-[0.22em] text-[#00E5FF]">Pricing</p>
+                <h2 className="mt-3 text-3xl md:text-4xl font-extrabold tracking-tight">A plan for the pace you post</h2>
+                <p className="mt-4 max-w-2xl text-lg text-[var(--ff-text-muted)]">{CREDIT_LINE}</p>
               </div>
-              <Link to="/pricing" className={"underline text-sm min-h-11 inline-flex items-center " + focus}>
+              <Link to="/pricing" className={"underline text-sm font-medium min-h-11 inline-flex items-center " + focus}>
                 Full pricing
               </Link>
             </div>
-            <div className="mt-8 grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="mt-10 grid grid-cols-1 md:grid-cols-3 gap-5 md:items-stretch">
               {PLANS.map((plan) => (
                 <article
                   key={plan.key}
-                  className={`border rounded-sm p-5 bg-[var(--ff-surface)] ${plan.featured ? "border-[#00E5FF]" : "border-[var(--ff-border)]"}`}
+                  className={
+                    plan.featured
+                      ? "relative flex flex-col rounded-2xl border-2 border-[#00E5FF] bg-[var(--ff-surface)] p-6 shadow-[0_28px_70px_-22px_rgba(0,229,255,0.55)] md:-translate-y-3"
+                      : "flex flex-col rounded-2xl border border-[var(--ff-border)] bg-[var(--ff-surface)] p-6 shadow-[0_18px_40px_-28px_rgba(0,0,0,0.85)]"
+                  }
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <h3 className="font-semibold">{plan.name}</h3>
+                    <h3 className="text-lg font-bold">{plan.name}</h3>
                     {plan.featured && (
-                      <span className="font-mono text-[10px] uppercase tracking-widest text-[#0f141f] bg-[#00E5FF] px-1.5 py-0.5 rounded-sm">
-                        Most popular
+                      <span className="font-mono text-[10px] uppercase tracking-widest text-[#0f141f] bg-[#00E5FF] px-2 py-1 rounded-md">
+                        Recommended
                       </span>
                     )}
                   </div>
-                  <p className="mt-4 text-3xl font-semibold tracking-tight">
+                  <p className="mt-5 text-4xl font-extrabold tracking-tight">
                     {plan.priceMonthly}
-                    <span className="text-sm font-normal text-[var(--ff-text-muted)]"> / month</span>
+                    <span className="text-base font-medium text-[var(--ff-text-muted)]"> / month</span>
                   </p>
                   <p className="mt-1 text-sm text-[var(--ff-text-muted)]">{plan.priceYearly} a year</p>
-                  <p className="mt-3 text-sm text-[var(--ff-text)]">{plan.credits.toLocaleString("en-US")} credits a month</p>
+                  <ul className="mt-5 space-y-2 text-sm text-[var(--ff-text-muted)] flex-1">
+                    {plan.features.map((feature) => (
+                      <li key={feature}>{feature}</li>
+                    ))}
+                  </ul>
+                  <div className="mt-6">
+                    <PrimaryLink to="/register" className="w-full">Create an account</PrimaryLink>
+                  </div>
                 </article>
               ))}
             </div>
           </div>
         </section>
 
-        <section id="youtube" className="border-t border-[var(--ff-border)]">
-          <div className="max-w-3xl mx-auto px-5 py-14">
-            <h2 className="text-2xl md:text-3xl font-semibold tracking-tight">How FacelessForge uses your YouTube account</h2>
-            <p className="mt-5 leading-relaxed text-[var(--ff-text-muted)]">
-              When you connect YouTube, FacelessForge asks for one permission: to upload videos to your channel. It uses that permission only to upload videos you generated, either when you press upload or on a schedule you turn on.
-            </p>
-            <p className="mt-4 leading-relaxed text-[var(--ff-text-muted)]">
-              It does not read your watch history, your subscriptions or any other part of your Google account. You can disconnect inside the app at any time, and you can also remove access at myaccount.google.com/permissions.
-            </p>
-            <p className="mt-4 leading-relaxed text-[var(--ff-text-muted)]">
-              FacelessForge use and transfer of information received from Google APIs adheres to the{" "}
-              <a className={"underline " + focus} href="https://developers.google.com/terms/api-services-user-data-policy">
-                Google API Services User Data Policy
-              </a>
-              , including the Limited Use requirements.
-            </p>
+        <section id="youtube" className="bg-[var(--ff-surface)]">
+          <div className="max-w-6xl mx-auto px-5 py-16 md:py-20">
+            <div className="max-w-3xl rounded-2xl border border-[var(--ff-border)] bg-[var(--ff-bg)] p-8 md:p-10 shadow-[0_18px_40px_-28px_rgba(0,0,0,0.85)]">
+              <p className="font-mono text-[11px] uppercase tracking-[0.22em] text-[#00E5FF]">Your channel</p>
+              <h2 className="mt-3 text-3xl md:text-4xl font-extrabold tracking-tight">You decide what gets uploaded</h2>
+              <p className="mt-5 text-lg leading-relaxed text-[var(--ff-text-muted)]">
+                When you connect YouTube, FacelessForge asks for one permission: to upload videos to your channel. It uses that permission only to upload videos you generated, either when you press upload or on a schedule you turn on.
+              </p>
+              <p className="mt-4 leading-relaxed text-[var(--ff-text-muted)]">
+                It does not read your watch history, your subscriptions or any other part of your Google account. You can disconnect inside the app at any time, and you can also remove access at myaccount.google.com/permissions.
+              </p>
+              <p className="mt-4 leading-relaxed text-[var(--ff-text-muted)]">
+                FacelessForge use and transfer of information received from Google APIs adheres to the{" "}
+                <a className={"underline " + focus} href="https://developers.google.com/terms/api-services-user-data-policy">
+                  Google API Services User Data Policy
+                </a>
+                , including the Limited Use requirements.
+              </p>
+            </div>
           </div>
         </section>
 
-        <section id="faq" className="border-t border-[var(--ff-border)]">
-          <div className="max-w-3xl mx-auto px-5 py-14">
-            <h2 className="text-2xl md:text-3xl font-semibold tracking-tight">Questions</h2>
-            <div className="mt-8 border-t border-[var(--ff-border)]">
+        <section id="faq" className="bg-[var(--ff-bg)]">
+          <div className="max-w-3xl mx-auto px-5 py-16 md:py-20">
+            <p className="font-mono text-[11px] uppercase tracking-[0.22em] text-[#00E5FF]">FAQ</p>
+            <h2 className="mt-3 text-3xl md:text-4xl font-extrabold tracking-tight">Questions, answered</h2>
+            <div className="mt-8 rounded-2xl border border-[var(--ff-border)] bg-[var(--ff-surface)] px-5 shadow-[0_18px_40px_-28px_rgba(0,0,0,0.85)]">
               {FAQS.map(([question, answer]) => (
-                <details key={question} className="border-b border-[var(--ff-border)] group">
-                  <summary className={"cursor-pointer min-h-11 py-3 font-medium list-none flex items-center justify-between gap-4 " + focus}>
+                <details key={question} className="border-b border-[var(--ff-border)] last:border-b-0 group">
+                  <summary className={"cursor-pointer min-h-12 py-4 font-semibold list-none flex items-center justify-between gap-4 " + focus}>
                     {question}
                     <span aria-hidden="true" className="font-mono text-xs text-[var(--ff-text-muted)] group-open:hidden">+</span>
                     <span aria-hidden="true" className="font-mono text-xs text-[var(--ff-text-muted)] hidden group-open:inline">–</span>
@@ -196,17 +229,27 @@ export default function LandingPage() {
           This section is intentionally absent until that data exists.
         */}
 
-        <section className="border-t border-[var(--ff-border)]">
-          <div className="max-w-6xl mx-auto px-5 py-14">
-            <div className="border border-[var(--ff-border)] bg-[var(--ff-surface)] rounded-sm p-8 md:p-10 flex flex-wrap items-center justify-between gap-6">
-              <div className="max-w-xl">
-                <h2 className="text-2xl font-semibold tracking-tight">Start with a topic</h2>
-                <p className="mt-2 text-[var(--ff-text-muted)]">Create an account, or read the plan details first.</p>
-              </div>
-              <div className="flex flex-wrap gap-3">
-                <PrimaryLink to="/register">Create an account</PrimaryLink>
-                <SecondaryLink to="/pricing">View pricing</SecondaryLink>
-              </div>
+        <section className="bg-[#00E5FF] text-[#0f141f]">
+          <div className="max-w-4xl mx-auto px-5 py-16 md:py-24 text-center">
+            <h2 className="text-4xl md:text-5xl font-extrabold tracking-tight leading-[1.05]">
+              Your next video can start with a topic.
+            </h2>
+            <p className="mt-4 text-lg md:text-xl text-[#0f141f]/80">
+              Create an account, or look at the plans first. Same prices either way.
+            </p>
+            <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
+              <Link
+                to="/register"
+                className={"min-h-12 inline-flex items-center justify-center px-7 rounded-md bg-[#0f141f] text-white text-base font-semibold hover:bg-[#1a2233] " + focus}
+              >
+                Create an account
+              </Link>
+              <Link
+                to="/pricing"
+                className={"min-h-12 inline-flex items-center justify-center px-7 rounded-md border border-[#0f141f]/30 text-[#0f141f] text-base font-semibold hover:bg-[#0f141f]/10 " + focus}
+              >
+                View pricing
+              </Link>
             </div>
           </div>
         </section>

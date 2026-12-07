@@ -321,7 +321,7 @@ except Exception as e:
 
 # Mount FacelessForge UI (React build) at root
 _SITE = "https://facelessforge.ethinx.solutions"
-_DEFAULT_TITLE = "FacelessForge — A finished YouTube video, every day, without filming"
+_DEFAULT_TITLE = "FacelessForge — Post a faceless video every day, without a camera"
 _DEFAULT_DESCRIPTION = (
     "Automated faceless YouTube channel: script, AI voiceover, stock footage, "
     "captions, and scheduled uploads — no filming required."

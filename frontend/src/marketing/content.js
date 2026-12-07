@@ -3,23 +3,24 @@ import { RENDER_CREDIT_COST } from "../lib/credits";
 export const SITE_URL = "https://facelessforge.ethinx.solutions";
 
 export const PAGE_TITLE =
-  "FacelessForge — A finished YouTube video, every day, without filming";
+  "FacelessForge — Post a faceless video every day, without a camera";
 
 export const PAGE_DESCRIPTION =
   "Automated faceless YouTube channel: script, AI voiceover, stock footage, captions, and scheduled uploads — no filming required.";
 
-export const HERO_TITLE =
-  "A finished YouTube video, every day, without filming anything.";
+export const HERO_TITLE = "Post a faceless video every day. Never pick up a camera.";
 
 export const HERO_BODY =
-  "Give FacelessForge a topic. It writes the script, records the voiceover, adds footage and captions, and uploads the video to your channel on the schedule you set.";
+  "You bring the topic. FacelessForge writes the script, records the voice, finds the footage, burns in captions, and uploads to your channel on your schedule.";
+
+export const HERO_CAPTION = "One topic in. A finished video out.";
 
 export const STAGES = [
-  ["Script", "Writes the hook, the script and the scene list from your topic."],
-  ["Voice", "Records the narration in a natural voice."],
-  ["Footage", "Finds licensed stock clips that match each scene."],
-  ["Captions", "Burns in subtitles and checks the sound levels."],
-  ["Upload", "Sends the finished video to your YouTube channel."],
+  ["Script", "A hook and a full script, written from the topic you type."],
+  ["Voice", "A natural voiceover, recorded for you."],
+  ["Footage", "Licensed clips matched to every scene."],
+  ["Captions", "Subtitles on the picture, with the sound checked."],
+  ["Upload", "The finished video, sent to your channel."],
 ];
 
 // Prices and allowances already shown on the public pricing page.
@@ -67,7 +68,7 @@ export const CREDIT_LINE = `A render costs ${RENDER_CREDIT_COST} credits at any 
 export const FAQS = [
   [
     "What does FacelessForge make?",
-    "You give it a topic. It writes the script, records the voiceover, adds footage and captions, and can upload the finished video to your YouTube channel on a schedule you set.",
+    "You bring a topic. It writes the script, records the voiceover, adds footage and captions, and can upload the finished video to your YouTube channel on a schedule you set.",
   ],
   [
     "How does YouTube access work?",
