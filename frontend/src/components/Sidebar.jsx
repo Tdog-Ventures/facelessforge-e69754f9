@@ -12,7 +12,7 @@ const NAV_ITEMS = [
   { to: "/app/projects", icon: FolderKanban, label: "Projects", testId: "nav-projects" },
   { to: "/app/projects/new", icon: Plus, label: "Create Project", testId: "nav-create" },
   { to: "/app/analytics", icon: BarChart3, label: "Analytics", testId: "nav-analytics" },
-  { to: "/pricing", icon: CreditCard, label: "Billing", testId: "nav-billing", badge: "LIVE" },
+  { to: "/pricing", icon: CreditCard, label: "Billing", testId: "nav-billing" },
   { to: "/app/assets", icon: Boxes, label: "Asset Library", testId: "nav-assets" },
   { to: "/app/automation", icon: Zap, label: "Automation", testId: "nav-automation" },
   { to: "/app/settings", icon: SettingsIcon, label: "Settings", testId: "nav-settings" },

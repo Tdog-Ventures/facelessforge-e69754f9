@@ -423,3 +423,34 @@ input:focus-visible, textarea:focus-visible, select:focus-visible, button:focus-
     background: var(--ff-accent);
     border: 1px solid var(--ff-btn-primary-text);
 }
+
+a:focus-visible,
+summary:focus-visible {
+    outline: 2px solid var(--ff-focus-ring);
+    outline-offset: 2px;
+}
+
+summary {
+    list-style: none;
+}
+
+summary::-webkit-details-marker {
+    display: none;
+}
+
+.skip-link {
+    position: absolute;
+    left: 1rem;
+    top: 0;
+    z-index: 100;
+    transform: translateY(-120%);
+    background: var(--ff-btn-primary-bg);
+    color: var(--ff-btn-primary-text);
+    font-weight: 600;
+    padding: 0.6rem 0.9rem;
+    border-radius: 2px;
+}
+
+.skip-link:focus {
+    transform: translateY(0.75rem);
+}

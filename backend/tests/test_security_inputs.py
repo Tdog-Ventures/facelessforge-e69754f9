@@ -100,6 +100,19 @@ def test_spa_path_cannot_escape_public_root(tmp_path, name):
     assert error.value.status_code == 404
 
 
+@pytest.mark.parametrize('path,expected', [
+    ('', True),
+    ('pricing', True),
+    ('app/projects/abc', True),
+    ('s/share-token', True),
+    ('docs', False),
+    ('robots.txt', False),
+])
+def test_spa_document_routes_are_explicit(path, expected):
+    from app.public_files import is_spa_document
+    assert is_spa_document(path) is expected
+
+
 def test_spa_ordinary_asset_is_available(tmp_path):
     from app.public_files import public_file
     asset = tmp_path / 'bundle.js'
