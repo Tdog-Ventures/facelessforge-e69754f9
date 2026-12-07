@@ -358,9 +358,12 @@ _NOT_FOUND_HTML = """<!doctype html>
 
 def _html_for_route(html: str, full_path: str) -> str:
     import re
+    from app.public_files import canonical_url, html_text
     path = (full_path or "").strip("/")
     title, description = _ROUTE_META.get(path, (_DEFAULT_TITLE, _DEFAULT_DESCRIPTION))
-    canonical = _SITE + ("/" if not path else "/" + path)
+    title = html_text(title)
+    description = html_text(description)
+    canonical = html_text(canonical_url(_SITE, full_path))
 
     def sub(pattern, value, source):
         return re.sub(pattern, lambda _match: _match.group(1) + value + '"', source, count=1)
