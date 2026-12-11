@@ -4655,8 +4655,9 @@ async def analytics_overview(user=Depends(get_current_user)):
     )
     # Fallback if no completed in last 30d but there are completed overall, use completed count for projection (better than 0)
     monthly_output_projection = round(completed_last_30d * 4.3, 1) if completed_last_30d else round(completed * 4.3, 1) if completed else 0.0
-    # TOTAL EST COST = EST OUTPUT * 3 credits (1 render = 3cr). 572 min total should not multiply. Remove 11435cr calc.
-    total_estimated_cost_credits = round(monthly_output_projection * 3, 1)
+    # TOTAL EST COST = EST OUTPUT * 7 credits (default render band; actual
+    # charge is 6/7/23 by length). 572 min total should not multiply.
+    total_estimated_cost_credits = round(monthly_output_projection * 7, 1)
 
     # Queue info: max 3 concurrent, rest queued (for 135 ready, show 3 rendering, 132 queued)
     try:
@@ -4678,7 +4679,7 @@ async def analytics_overview(user=Depends(get_current_user)):
         "average_quality_score": round(avg_q, 1),
         "total_estimated_cost": total_estimated_cost_credits,
         "total_estimated_cost_credits": total_estimated_cost_credits,
-        "total_estimated_cost_formula": "1 render = 3cr",
+        "total_estimated_cost_formula": "1 render = 7cr (default band; 6/7/23 by length)",
         "monthly_output_projection": monthly_output_projection,
         "monthly_output_formula": "completed_last_30d * 4.3",
         "completed_last_30d": completed_last_30d,

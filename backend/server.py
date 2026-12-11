@@ -324,13 +324,13 @@ _SITE = "https://facelessforge.ethinx.solutions"
 _DEFAULT_TITLE = "FacelessForge — Post a faceless video every day, without a camera"
 _DEFAULT_DESCRIPTION = (
     "Automated faceless YouTube channel: script, AI voiceover, stock footage, "
-    "captions, and scheduled uploads — no filming required."
+    "captions, and a finished video ready to upload — no filming required."
 )
 _ROUTE_META = {
     "": (_DEFAULT_TITLE, _DEFAULT_DESCRIPTION),
     "pricing": (
         "Pricing — FacelessForge",
-        "FacelessForge plans: Basic $29 a month, Pro $79 a month, and Advanced $299 a month. A render costs 3 credits.",
+        "FacelessForge plans: Basic $29 a month, Pro $85 a month, and Advanced $299 a month. Render costs depend on length, from 6 credits.",
     ),
     "login": ("Log in — FacelessForge", "Log in to FacelessForge."),
     "register": ("Create an account — FacelessForge", "Create a FacelessForge account."),
