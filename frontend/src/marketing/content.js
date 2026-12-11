@@ -1,15 +1,13 @@
-import { RENDER_CREDIT_COST } from "../lib/credits";
-
 export const PAGE_TITLE =
   "FacelessForge — Post a faceless video every day, without a camera";
 
 export const PAGE_DESCRIPTION =
-  "Automated faceless YouTube channel: script, AI voiceover, stock footage, captions, and scheduled uploads — no filming required.";
+  "Automated faceless YouTube channel: script, AI voiceover, stock footage, captions, and a finished video ready to upload — no filming required.";
 
 export const HERO_TITLE = "Post a faceless video every day. Never pick up a camera.";
 
 export const HERO_BODY =
-  "You bring the topic. FacelessForge writes the script, records the voice, finds the footage, burns in captions, and uploads to your channel on your schedule.";
+  "You bring the topic. FacelessForge writes the script, records the voice, finds the footage, burns in captions, and hands you a finished video, ready to upload.";
 
 export const HERO_CAPTION = "One topic in. A finished video out.";
 
@@ -18,7 +16,7 @@ export const STAGES = [
   ["Voice", "A natural voiceover, recorded for you."],
   ["Footage", "Licensed clips matched to every scene."],
   ["Captions", "Subtitles on the picture, with the sound checked."],
-  ["Upload", "The finished video, sent to your channel."],
+  ["Upload", "A finished video, ready for you to upload."],
 ];
 
 export const PLANS = [
@@ -32,17 +30,17 @@ export const PLANS = [
     features: [
       "150 credits a month",
       "10 clips per 30-second scene, 3 seconds each",
-      "14-day trial",
+      "7-day trial",
     ],
   },
   {
     key: "pro",
     name: "Pro",
-    priceMonthly: "$79",
-    priceYearly: "$790",
+    priceMonthly: "$85",
+    priceYearly: "$850",
     credits: 600,
     featured: true,
-    features: ["600 credits a month", "4K assets", "Priority stock", "14-day trial"],
+    features: ["600 credits a month", "4K assets", "Priority stock", "7-day trial"],
   },
   {
     key: "advanced",
@@ -51,22 +49,22 @@ export const PLANS = [
     priceYearly: "$2990",
     credits: 2000,
     featured: false,
-    features: ["2,000 credits a month", "White-label", "Team seats", "14-day trial"],
+    features: ["2,000 credits a month", "White-label", "Team seats", "7-day trial"],
   },
 ];
 
-export const SUPPORT_EMAIL = "tdogga14@gmail.com";
+export const SUPPORT_EMAIL = "support@ethinx.solutions";
 
-export const CREDIT_LINE = `A render costs ${RENDER_CREDIT_COST} credits at any length.`;
+export const CREDIT_LINE = `Renders cost 6 credits up to 90 seconds, 7 up to 3 minutes, 23 up to 30 minutes, and 46 up to an hour.`;
 
 export const FAQS = [
   [
     "What does FacelessForge make?",
-    "You bring a topic. It writes the script, records the voiceover, adds footage and captions, and can upload the finished video to your YouTube channel on a schedule you set.",
+    "You bring a topic. It writes the script, records the voiceover, adds footage and captions, and gives you a finished video to upload to your YouTube channel.",
   ],
   [
     "How does YouTube access work?",
-    "FacelessForge asks for one permission: to upload videos to your channel. It uses that permission only to upload videos you generated, when you press upload or on a schedule you turn on. It does not read your watch history, your subscriptions, or any other part of your Google account. You can disconnect in the app, and you can remove access at myaccount.google.com/permissions. Use of Google API data follows the Google API Services User Data Policy, including Limited Use.",
+    "FacelessForge asks for one permission: to upload videos to your channel. It uses that permission only to upload videos you generated, when you press upload. It does not read your watch history, your subscriptions, or any other part of your Google account. You can disconnect in the app, and you can remove access at myaccount.google.com/permissions. Use of Google API data follows the Google API Services User Data Policy, including Limited Use.",
   ],
   [
     "What is a credit?",

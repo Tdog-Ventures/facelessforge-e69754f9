@@ -183,7 +183,7 @@ export default function LandingPage() {
               <p className="font-mono text-[11px] uppercase tracking-[0.22em] text-[#00E5FF]">Your channel</p>
               <h2 className="mt-3 text-3xl md:text-4xl font-extrabold tracking-tight">You decide what gets uploaded</h2>
               <p className="mt-5 text-lg leading-relaxed text-[var(--ff-text-muted)]">
-                When you connect YouTube, FacelessForge asks for one permission: to upload videos to your channel. It uses that permission only to upload videos you generated, either when you press upload or on a schedule you turn on.
+                When you connect YouTube, FacelessForge asks for one permission: to upload videos to your channel. It uses that permission only to upload videos you generated, when you press upload.
               </p>
               <p className="mt-4 leading-relaxed text-[var(--ff-text-muted)]">
                 It does not read your watch history, your subscriptions or any other part of your Google account. You can disconnect inside the app at any time, and you can also remove access at myaccount.google.com/permissions.

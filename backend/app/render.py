@@ -2310,8 +2310,19 @@ async def is_render_active(project_id: str) -> bool:
     return bool(job)
 
 
-# 1 render = 3 credits. Single source of truth for deduct and reversal.
-RENDER_CREDIT_COST = 3
+# Length-based render pricing — single source of truth for deduct and reversal.
+# <=90s = 6 credits, <=180s = 7 credits, then 23 credits per started 30 min
+# (181s-30min = 23, 31-60min = 46). App max target_duration is 3600s, so the
+# top charge is 46 credits. Unknown/missing duration charges the middle band
+# (7cr); real projects always carry a target_duration.
+def render_credit_cost(duration_seconds: float | None) -> int:
+    if duration_seconds is None or duration_seconds <= 0:
+        return 7
+    if duration_seconds <= 90:
+        return 6
+    if duration_seconds <= 180:
+        return 7
+    return 23 * math.ceil(duration_seconds / 1800)
 
 # Unique index on credit_transactions.refund_id backs the idempotency guarantee
 # for render-failure reversals (at most one refund:<job_id> row can ever exist).
@@ -2479,7 +2490,9 @@ async def _queue_render_locked(
     render_mode = (project or {}).get("production_mode") or "editorial"
     job_id = str(uuid.uuid4())
     charge = {"user_id": requested_by, "amount": 0, "store": "none", "ledger_id": None}
-    # Atomic deduct 3 credits (1 render = 3cr) before queue — prevents double-spend
+    # Length-based charge for this project's selected duration (6/7/23 bands).
+    credit_cost = render_credit_cost((project or {}).get("target_duration"))
+    # Atomic deduct (length-based credits) before queue — prevents double-spend
     try:
         from pymongo import ReturnDocument
         from fastapi import HTTPException
@@ -2513,35 +2526,35 @@ async def _queue_render_locked(
         _full_access = bool(
             sub and sub.get("full_access") is True and sub.get("access_status") == "active"
         )
-        # Atomic findAndModify: only deduct if >=3
+        # Atomic findAndModify: only deduct if the balance covers the charge
         if _full_access:
             result = dict(sub)  # truthy sentinel: bypass deduction
         else:
             result = await db.subscriptions.find_one_and_update(
-                {"user_id": requested_by, "credits_remaining": {"$gte": 3}},
-                {"$inc": {"credits_remaining": -RENDER_CREDIT_COST}, "$set": {"updated_at": _now()}},
+                {"user_id": requested_by, "credits_remaining": {"$gte": credit_cost}},
+                {"$inc": {"credits_remaining": -credit_cost}, "$set": {"updated_at": _now()}},
                 return_document=ReturnDocument.AFTER,
             )
         if not result:
             # Also try ff_credits if subscriptions failed
             ff_result = await db.ff_credits.find_one_and_update(
-                {"tenant_id": requested_by, "credits": {"$gte": RENDER_CREDIT_COST}},
-                {"$inc": {"credits": -RENDER_CREDIT_COST}, "$set": {"updated_at": _now()}},
+                {"tenant_id": requested_by, "credits": {"$gte": credit_cost}},
+                {"$inc": {"credits": -credit_cost}, "$set": {"updated_at": _now()}},
                 return_document=ReturnDocument.AFTER,
             )
             if not ff_result:
                 remaining = int((sub or {}).get("credits_remaining", 0))
-                raise HTTPException(status_code=402, detail={"code": "credits_exhausted", "required": RENDER_CREDIT_COST, "remaining": remaining, "message": f"Insufficient credits: {remaining} remaining, {RENDER_CREDIT_COST} required"})
+                raise HTTPException(status_code=402, detail={"code": "credits_exhausted", "required": credit_cost, "remaining": remaining, "message": f"Insufficient credits: {remaining} remaining, {credit_cost} required"})
             # Log ff_credits deduct (job_id links the charge to its eventual reversal)
             charge_ledger_id = str(uuid.uuid4())
-            await db.credit_transactions.insert_one({"id": charge_ledger_id, "job_id": job_id, "user_id": requested_by, "amount": -RENDER_CREDIT_COST, "reason": f"render {project_id}", "created_at": _now()})
-            charge = {"user_id": requested_by, "amount": RENDER_CREDIT_COST, "store": "ff_credits", "ledger_id": charge_ledger_id}
+            await db.credit_transactions.insert_one({"id": charge_ledger_id, "job_id": job_id, "user_id": requested_by, "amount": -credit_cost, "reason": f"render {project_id}", "created_at": _now()})
+            charge = {"user_id": requested_by, "amount": credit_cost, "store": "ff_credits", "ledger_id": charge_ledger_id}
         elif _full_access:
             pass  # bypass: do not log a deduction that never happened
         else:
             charge_ledger_id = str(uuid.uuid4())
-            await db.credit_transactions.insert_one({"id": charge_ledger_id, "job_id": job_id, "user_id": requested_by, "amount": -RENDER_CREDIT_COST, "reason": f"render {project_id}", "created_at": _now()})
-            charge = {"user_id": requested_by, "amount": RENDER_CREDIT_COST, "store": "subscriptions", "ledger_id": charge_ledger_id}
+            await db.credit_transactions.insert_one({"id": charge_ledger_id, "job_id": job_id, "user_id": requested_by, "amount": -credit_cost, "reason": f"render {project_id}", "created_at": _now()})
+            charge = {"user_id": requested_by, "amount": credit_cost, "store": "subscriptions", "ledger_id": charge_ledger_id}
     except HTTPException:
         raise
     except Exception as e:

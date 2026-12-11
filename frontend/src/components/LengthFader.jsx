@@ -1,5 +1,5 @@
 import React from "react";
-import { RENDER_CREDIT_COST } from "../lib/credits";
+import { renderCreditCost } from "../lib/credits";
 import { formatLength, lengthIndex, lengthStops } from "../lib/length";
 
 export default function LengthFader({
@@ -46,7 +46,7 @@ export default function LengthFader({
       </div>
       <p className="font-mono text-[10px] leading-relaxed text-[var(--ff-text-dim)]">
         Under a minute the fader moves in 5-second steps. From 1 minute on, it moves in whole minutes.
-        A render costs {RENDER_CREDIT_COST} credits at any length.
+        A render at this length costs {renderCreditCost(shown)} credits.
       </p>
     </div>
   );
