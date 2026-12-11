@@ -17,7 +17,7 @@ const PRODUCT_IDS = {
 };
 
 const PRICING_DESCRIPTION =
-  "FacelessForge plans: Basic $29 a month, Pro $79 a month, and Advanced $299 a month. A render costs 3 credits.";
+  "FacelessForge plans: Basic $29 a month, Pro $85 a month, and Advanced $299 a month. Render costs depend on length, from 6 credits.";
 
 export default function PricingPage() {
   const [yearly, setYearly] = useState(false);

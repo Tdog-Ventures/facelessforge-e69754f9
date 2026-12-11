@@ -118,20 +118,20 @@ function mockReady(credits) {
   });
 }
 
-test("start stays off when the balance is under 3 credits", async () => {
+test("start stays off when the balance is under 7 credits", async () => {
   mockReady({ remaining: 2, credits: 2, operator_unmetered: false });
   api.post.mockResolvedValue({ data: { id: "job", status: "queued" } });
   await mount();
   const button = element.querySelector("[data-testid='render-start-btn']");
   expect(button.disabled).toBe(true);
   expect(element.querySelector("[data-testid='render-credit-stop']").textContent)
-    .toContain("3 credits required, 2 remaining");
+    .toContain("7 credits required, 2 remaining");
   await act(async () => { button.click(); });
   expect(api.post).not.toHaveBeenCalled();
 });
 
-test("start runs when the balance covers the 3-credit render", async () => {
-  mockReady({ remaining: 3, credits: 3, operator_unmetered: false });
+test("start runs when the balance covers the 7-credit render", async () => {
+  mockReady({ remaining: 7, credits: 7, operator_unmetered: false });
   api.post.mockResolvedValue({ data: { id: "job-9", status: "queued" } });
   await mount();
   const button = element.querySelector("[data-testid='render-start-btn']");
@@ -193,7 +193,7 @@ test("a 524 reconnects to the queued job without sending a second start request"
   const previous = { id: "old-job", status: "completed" };
   let jobsReads = 0;
   api.get.mockImplementation(async (path) => {
-    if (path === "/billing/credits") return { data: { remaining: 3 } };
+    if (path === "/billing/credits") return { data: { remaining: 10 } };
     if (path.endsWith("/render/jobs")) {
       return { data: ++jobsReads === 1 ? [previous] : [
         { id: "new-job", status: "rendering", progress: 42, current_step: "rendering" },
@@ -221,7 +221,7 @@ function jobReads() {
 test("a 409 with an active job resumes that job", async () => {
   let jobsReads = 0;
   api.get.mockImplementation(async (path) => {
-    if (path === "/billing/credits") return { data: { remaining: 3 } };
+    if (path === "/billing/credits") return { data: { remaining: 10 } };
     if (String(path).endsWith("/render/jobs")) {
       jobsReads += 1;
       return { data: jobsReads === 1 ? [] : [{ id: "live", status: "rendering", progress: 18 }] };
@@ -243,7 +243,7 @@ test("a 409 with an active job resumes that job", async () => {
 
 test("a 409 without a job shows the server message and leaves Start enabled", async () => {
   api.get.mockImplementation(async (path) => {
-    if (path === "/billing/credits") return { data: { remaining: 3 } };
+    if (path === "/billing/credits") return { data: { remaining: 10 } };
     if (String(path).endsWith("/render/jobs")) return { data: [] };
     return { data: { ok: true, issues: [], checklist: [] } };
   });
@@ -281,7 +281,7 @@ test("a portrait render uses a narrow player and omits the landscape poster", as
 test("a 400 footage refusal shows the named scene and does not reconnect", async () => {
   const sentence = "Scene 2 has 1 of 8 required distinct clips - run Find footage for scene 2.";
   api.get.mockImplementation(async (path) => {
-    if (path === "/billing/credits") return { data: { remaining: 3 } };
+    if (path === "/billing/credits") return { data: { remaining: 10 } };
     if (String(path).endsWith("/render/jobs")) return { data: [] };
     return { data: { ok: true, issues: [], checklist: [] } };
   });

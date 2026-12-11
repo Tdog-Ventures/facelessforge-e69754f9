@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { Play, Loader2, Film } from "lucide-react";
 import { api, formatApiError, API } from "../lib/api";
-import { RENDER_CREDIT_COST } from "../lib/credits";
+import { renderCreditCost } from "../lib/credits";
 import {
   ACTIVE_RENDER_STATES as ACTIVE_STATES, checkRenderConflict, listRenderJobs, normalizeRenderJob,
   reconnectRender, shouldReconnectRender,
@@ -172,8 +172,10 @@ export default function RenderPanel({
     setTimeout(() => resolve(0), 5000);
   });
 
+  const renderCost = renderCreditCost(project?.target_duration);
+
   const creditsAllow = creditState.status === "ready"
-    && (creditState.unmetered || creditState.remaining >= RENDER_CREDIT_COST);
+    && (creditState.unmetered || creditState.remaining >= renderCost);
 
   const showRecoveredJob = async (recovered) => {
     const { job, jobs: recoveredJobs } = recovered;
@@ -190,7 +192,7 @@ export default function RenderPanel({
   const start = async () => {
     if (!creditsAllow) {
       const description = creditState.status === "ready"
-        ? `${RENDER_CREDIT_COST} credits required, ${creditState.remaining} remaining.`
+        ? `${renderCost} credits required, ${creditState.remaining} remaining.`
         : "Credit balance did not load. Render stays off.";
       toast.error("Render stays off", { description });
       return;
@@ -280,8 +282,8 @@ export default function RenderPanel({
           : null;
         toast.error("Render stays off", {
           description: remaining == null || !Number.isFinite(remaining)
-            ? `${RENDER_CREDIT_COST} credits required.`
-            : `${RENDER_CREDIT_COST} credits required, ${remaining} remaining.`,
+            ? `${renderCost} credits required.`
+            : `${renderCost} credits required, ${remaining} remaining.`,
         });
         if (remaining == null || !Number.isFinite(remaining)) {
           setCreditState({ status: "unavailable", remaining: 0, unmetered: false });
@@ -331,7 +333,7 @@ export default function RenderPanel({
   };
 
   const creditsAllowNow = creditState.status === "ready"
-    && (creditState.unmetered || creditState.remaining >= RENDER_CREDIT_COST);
+    && (creditState.unmetered || creditState.remaining >= renderCost);
   const canRender = preflight?.ok && !preflightStale && jobsKnown && !ACTIVE_STATES.has(String(activeJob?.status || "").toLowerCase() || "") && creditsAllowNow;
   const footageItem = (preflight?.checklist || []).find((item) => item.key === "scene_assets" && item.ok === false);
   const footageMessage = footageItem?.hint || (preflight?.issues || []).filter((item) => String(item).includes("required distinct clips")).join(" ");
@@ -344,7 +346,7 @@ export default function RenderPanel({
       : creditState.status !== "ready"
         ? "Credit balance did not load. Render stays off."
         : !creditsAllowNow
-          ? `${RENDER_CREDIT_COST} credits required, ${creditState.remaining} remaining. Render stays off.`
+          ? `${renderCost} credits required, ${creditState.remaining} remaining. Render stays off.`
           : "";
 
   const selectedThumbnail = (assets || []).find(
