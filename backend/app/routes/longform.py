@@ -265,7 +265,7 @@ def _upload_to_youtube(path: Path, title: str, description: str, tags: List[str]
             token_uri="https://oauth2.googleapis.com/token",
             client_id=YOUTUBE_CLIENT_ID,
             client_secret=YOUTUBE_CLIENT_SECRET,
-            scopes=["https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/youtube"],
+            scopes=["https://www.googleapis.com/auth/youtube"],
         )
         youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
         body = {

@@ -30,7 +30,7 @@ logger = logging.getLogger("facelessforge.youtube")
 
 router = APIRouter(prefix="/api/youtube", tags=["youtube"])
 
-SCOPES = ["https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/youtube"]
+SCOPES = ["https://www.googleapis.com/auth/youtube"]
 REDIRECT_PATH = "/api/youtube/callback"
 
 def _now():
