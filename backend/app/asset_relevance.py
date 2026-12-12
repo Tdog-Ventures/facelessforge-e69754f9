@@ -345,6 +345,11 @@ def frame_judge_prompt(narration: str, query: str) -> str:
         "such as soccer play, gridiron helmets or markings, or rugby union when rugby league is required. "
         "A jersey colour, oval ball, crowd or stadium alone cannot prove a named team, person, venue, year, "
         "or historical event; accept those claims only when the supplied source evidence establishes them. "
+        "For historical narration, archival material of the same subject from a nearby era is acceptable: "
+        "do not reject solely because the exact year, team strip or venue cannot be verified from the frame, "
+        "provided nothing visible contradicts the narration (for example modern stadiums, colour broadcast "
+        "graphics or present-day kits under early-era narration). Specific named people or events still "
+        "need source evidence. "
         "Return JSON {\"same_subject\": true or false, \"score\": 0-100, \"reason\": \"short phrase\"}. "
         f"Narration and story context: {narration[:900]}\nFootage query and source evidence: {query[:500]}"
     )
