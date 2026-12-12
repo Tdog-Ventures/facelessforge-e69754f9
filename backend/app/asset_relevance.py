@@ -595,6 +595,56 @@ async def _inspect_one(candidate: dict, scene: dict, query: str) -> dict | None:
     return rejected
 
 
+def prefilter_score(candidate: dict, scene: dict, query: str) -> float:
+    """Cheap metadata score used to shortlist candidates for the vision judge.
+
+    Metadata only — the judge remains the final gate and nothing attaches
+    on this score alone. Subject-word overlap dominates; web-archive
+    sources (which exist for topics stock cannot serve) and plausible
+    durations break ties.
+    """
+    overlap = len(specific_overlap(candidate, scene, query))
+    score = overlap * 3.0
+    if str(candidate.get("source") or "") in WEB_ARCHIVE_SOURCES:
+        score += 2.0
+    kind = str(candidate.get("media_type") or candidate.get("asset_type") or "")
+    if kind == "stock_video":
+        score += 1.0
+    duration = candidate.get("duration")
+    try:
+        duration = float(duration) if duration is not None else None
+    except (TypeError, ValueError):
+        duration = None
+    if duration is not None and 2.0 <= duration <= 120.0:
+        score += 0.5
+    width = candidate.get("width") or 0
+    height = candidate.get("height") or 0
+    try:
+        if int(width) >= 640 and int(height) >= 360:
+            score += 0.5
+    except (TypeError, ValueError):
+        pass
+    return score
+
+
+def prefilter_shortlist(pool: list[dict], scene: dict, query: str, *, needed: int):
+    """Return (shortlist, cut). Env: PREFILTER_ENABLED (default on),
+    PREFILTER_MULTIPLIER (default 2), PREFILTER_MIN (default 6)."""
+    if os.getenv("PREFILTER_ENABLED", "true").strip().lower() in ("0", "false", "no", "off"):
+        return list(pool), []
+    try:
+        multiplier = max(1, int(os.getenv("PREFILTER_MULTIPLIER", "2")))
+    except ValueError:
+        multiplier = 2
+    try:
+        minimum = max(1, int(os.getenv("PREFILTER_MIN", "6")))
+    except ValueError:
+        minimum = 6
+    cap = max(minimum, int(needed or 1) * multiplier)
+    ranked = sorted(pool, key=lambda c: prefilter_score(c, scene, query), reverse=True)
+    return ranked[:cap], ranked[cap:]
+
+
 async def select_footage_candidates(candidates, scene, query, *, needed: int, renew=None):
     """Probe and judge a capped set. Failures are rejections and are not returned as accepted."""
     try:
@@ -625,6 +675,16 @@ async def select_footage_candidates(candidates, scene, query, *, needed: int, re
 
     pool.sort(key=_rank, reverse=True)
     limit = max(1, int(needed or 1))
+    pool, _prefilter_cut = prefilter_shortlist(pool, scene, query, needed=limit)
+    for _cut in _prefilter_cut:
+        rejected.append(_reject(_cut, "prefilter_cut"))
+    try:
+        from . import cost_telemetry as _ct
+        await _ct.record_model_call(
+            call_kind="prefilter", model="metadata", input_tokens=0, output_tokens=0,
+            verdict=f"shortlist={len(pool)} cut={len(_prefilter_cut)}")
+    except Exception:
+        pass
     # About one frame in four passes the judge. A 30-second scene needs ten
     # pictures, so judging twice the gap stops the scene half empty.
     inspect_budget = min(len(pool), max(INSPECT_CAP, limit * 4))
