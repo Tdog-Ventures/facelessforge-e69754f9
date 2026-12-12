@@ -225,6 +225,12 @@ def _gemini_api_key_evaluator() -> VisionEvaluator | None:
             )
         except Exception as exc:
             raise VisualContractError(f"Gemini visual evaluation failed: {type(exc).__name__}") from exc
+        try:
+            from . import cost_telemetry
+            cost_telemetry.record_model_call_background(
+                call_kind="visual_qa", model=model, response=response)
+        except Exception:
+            pass
         text = (getattr(response, "text", None) or "").strip()
         if not text:
             raise VisualContractError("Gemini returned no textual visual-QA response")

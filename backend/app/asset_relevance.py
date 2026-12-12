@@ -377,11 +377,16 @@ async def judge_frame(image: bytes, mime: str, narration: str, query: str) -> di
         from google.genai import types
         api_limits.record_paid_call()
         client = genai.Client(api_key=key)
-        response = await client.aio.models.generate_content(
-            model=model,
-            contents=[types.Part.from_bytes(data=image, mime_type=mime), prompt],
-            config=types.GenerateContentConfig(temperature=0, response_mime_type="application/json"),
-        )
+        from . import cost_telemetry
+        with cost_telemetry.CallTimer() as _timer:
+            response = await client.aio.models.generate_content(
+                model=model,
+                contents=[types.Part.from_bytes(data=image, mime_type=mime), prompt],
+                config=types.GenerateContentConfig(temperature=0, response_mime_type="application/json"),
+            )
+        await cost_telemetry.record_model_call(
+            call_kind="relevance_judge", model=model, response=response,
+            latency_ms=_timer.ms)
         raw = (getattr(response, "text", None) or "").strip()
         if raw.startswith("```"):
             raw = raw.split("\n", 1)[-1]
@@ -592,6 +597,14 @@ async def _inspect_one(candidate: dict, scene: dict, query: str) -> dict | None:
 
 async def select_footage_candidates(candidates, scene, query, *, needed: int, renew=None):
     """Probe and judge a capped set. Failures are rejections and are not returned as accepted."""
+    try:
+        from . import cost_telemetry
+        cost_telemetry.set_context(
+            project_id=scene.get("project_id") or scene.get("_project_id"),
+            scene_id=scene.get("id") or scene.get("scene_id"),
+        )
+    except Exception:
+        pass
     accepted, rejected = [], []
     pool = []
     for candidate in candidates or []:

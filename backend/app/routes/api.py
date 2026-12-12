@@ -1902,6 +1902,7 @@ async def attach_scene_asset(project_id: str, scene_id: str, body: StockAttachRe
         **scene,
         "_target_aspect": project.get("aspect_ratio") or "9:16",
         "_project_context": " | ".join(str(project.get(k) or "") for k in ("niche", "topic", "structured_brief")),
+            "_project_id": project.get("id"),
     }
     scene_query = _build_scene_stock_query(scene, project)
     accepted, rejected = await select_footage_candidates([candidate], inspection_scene, scene_query, needed=1)
@@ -2555,6 +2556,7 @@ async def _attach_scene_stock(db, *, lease, project, scene, replace_existing, us
             **scene,
             "_target_aspect": project.get("aspect_ratio") or "9:16",
             "_project_context": " | ".join(str(project.get(k) or "") for k in ("niche", "topic", "structured_brief")),
+            "_project_id": project.get("id"),
         }
         if cached:
             accepted_all, rejected_all = await select_footage_candidates(
@@ -2901,6 +2903,7 @@ async def _attach_scene_stock_committing(
         **scene,
         "_target_aspect": project.get("aspect_ratio") or "9:16",
         "_project_context": " | ".join(str(project.get(k) or "") for k in ("niche", "topic", "structured_brief")),
+            "_project_id": project.get("id"),
     }
     unique, irrelevant = relevant_candidates(unique, inspection_scene, query)
     for rejected in irrelevant:
@@ -3520,6 +3523,11 @@ async def _auto_attach_under_lease(db, lease, project_id: str, project: dict, bo
             await _asset_write(db, lease, "asset_operations", "update_one", {"_id": op_id},
                 {"$set": {"status": "completed" if complete else "failed", "summary": summary, "updated_at": _now()}},
             )
+            try:
+                from .. import cost_telemetry as _ct
+                await _ct.build_receipt(project_id, op_id=operation_id)
+            except Exception:
+                pass
         import logging as _logging
         _logging.getLogger("facelessforge.routes").info(
             "[ATTACH] %s attached %s failed project=%s mock=%s", summary["attached"], summary["failed"], project_id, summary["mock"],
