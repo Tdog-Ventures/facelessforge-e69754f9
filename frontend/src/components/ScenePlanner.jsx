@@ -394,8 +394,9 @@ export default function ScenePlanner({ projectId, scenes, canEdit, onChange, has
         }
         if (data.status === "failed") {
           stopAttachPolling();
-          if (!opts.silentTerminal) handleAttachFailed(data, toastId);
-          else setAutoAttaching(false);
+          // A finished-but-failed run must always be surfaced, even when this
+          // poll resumed silently after a page reload.
+          handleAttachFailed(data, toastId);
           return;
         }
         // Still running: the progress toast stays up and we poll again.
@@ -419,7 +420,7 @@ export default function ScenePlanner({ projectId, scenes, canEdit, onChange, has
         // Any other poll failure is not an attach failure: the run continues
         // server-side and the next tick picks it up again.
       }
-      if (Date.now() - startedAt > 15 * 60 * 1000) {
+      if (Date.now() - startedAt > 55 * 60 * 1000) {
         stopAttachPolling();
         setAutoAttaching(false);
         if (!opts.silentTerminal) {

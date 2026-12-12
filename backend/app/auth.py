@@ -48,6 +48,19 @@ def create_refresh_token(user_id: str) -> str:
     return jwt.encode(payload, _secret(), algorithm=JWT_ALGORITHM)
 
 
+def verify_refresh_token(token: Optional[str]) -> Optional[str]:
+    """Return the user_id for a valid refresh token, else None."""
+    if not token:
+        return None
+    try:
+        payload = jwt.decode(token, _secret(), algorithms=[JWT_ALGORITHM])
+    except jwt.InvalidTokenError:
+        return None
+    if payload.get("type") != "refresh":
+        return None
+    return payload.get("sub")
+
+
 def set_auth_cookies(response, access_token: str, refresh_token: str, request: Optional[Request] = None) -> None:
     dev_mode = os.environ.get("DEV_MODE", "false").lower() in ("1", "true", "yes")
     # In production (cross-origin HTTPS), cookies need SameSite=None + Secure.

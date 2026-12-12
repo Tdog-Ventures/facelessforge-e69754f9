@@ -22,6 +22,7 @@ from ..auth import (
     hash_password, verify_password,
     create_access_token, create_refresh_token,
     set_auth_cookies, clear_auth_cookies, get_current_user, require_roles,
+    verify_refresh_token,
 )
 from ..db import get_db
 from ..publishing_access import ensure_operator, require_publishable_render
@@ -285,6 +286,27 @@ async def login(body: LoginRequest, response: Response, request: Request):
     if not user or not verify_password(body.password, user.get("password_hash", "")):
         raise HTTPException(status_code=401, detail="Invalid email or password")
     access = create_access_token(user["id"], email, user["role"])
+    refresh = create_refresh_token(user["id"])
+    set_auth_cookies(response, access, refresh, request)
+    out = dict(user); out.pop("password_hash", None)
+    return _ser(out)
+
+
+@router.post("/auth/refresh")
+async def refresh_session(response: Response, request: Request):
+    """Exchange the 7-day refresh cookie for fresh auth cookies.
+
+    Access tokens live 24h; without this, a long session (e.g. waiting on
+    auto-attach) died mid-work with 401 and no recovery short of re-login.
+    """
+    user_id = verify_refresh_token(request.cookies.get("refresh_token"))
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Session expired. Sign in again.")
+    db = get_db()
+    user = await db.users.find_one({"id": user_id})
+    if not user:
+        raise HTTPException(status_code=401, detail="Session expired. Sign in again.")
+    access = create_access_token(user["id"], user["email"], user["role"])
     refresh = create_refresh_token(user["id"])
     set_auth_cookies(response, access, refresh, request)
     out = dict(user); out.pop("password_hash", None)

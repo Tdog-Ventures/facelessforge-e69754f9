@@ -40,7 +40,7 @@ ASSET_LEASE = "asset_lease"
 RENDER_LEASE_TTL_SECONDS = 90
 ASSET_LEASE_TTL_SECONDS = 120
 # Hard wall-clock cap for a single auto-attach workflow (prevents 30+ min stuck locks).
-AUTO_ATTACH_MAX_WALL_SECONDS = max(60, int(os.getenv("AUTO_ATTACH_MAX_SECONDS", "300")))
+AUTO_ATTACH_MAX_WALL_SECONDS = max(60, int(os.getenv("AUTO_ATTACH_MAX_SECONDS", "900")))
 STALE_ASSET_LOCK_RECOVERY_SECONDS = max(300, int(os.getenv("STALE_ASSET_LOCK_RECOVERY_SECONDS", "600")))
 
 # Project fields that the render prerequisite checks and the commercial release

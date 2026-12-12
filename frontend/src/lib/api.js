@@ -9,6 +9,33 @@ export const api = axios.create({
   withCredentials: true,
 });
 
+// Access tokens live 24h. On a 401, exchange the refresh cookie once and
+// retry the original request, so a long session does not die mid-work.
+let refreshInFlight = null;
+api.interceptors.response.use(
+  (response) => response,
+  async (error) => {
+    const config = error?.config;
+    const url = String(config?.url || "");
+    if (error?.response?.status !== 401 || !config || config._ffRetried ||
+        url.includes("/auth/")) {
+      throw error;
+    }
+    config._ffRetried = true;
+    try {
+      if (!refreshInFlight) {
+        refreshInFlight = api.post("/auth/refresh").finally(() => {
+          refreshInFlight = null;
+        });
+      }
+      await refreshInFlight;
+    } catch {
+      throw error;
+    }
+    return api(config);
+  },
+);
+
 export function formatApiError(detail) {
   if (detail == null) return "Something went wrong. Please try again.";
   if (typeof detail === "string") return detail;

@@ -6,6 +6,7 @@ One shared token, or a shared generic word, is not acceptance.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import hashlib
 import base64
@@ -572,25 +573,45 @@ async def select_footage_candidates(candidates, scene, query, *, needed: int, re
     # About one frame in four passes the judge. A 30-second scene needs ten
     # pictures, so judging twice the gap stops the scene half empty.
     inspect_budget = min(len(pool), max(INSPECT_CAP, limit * 4))
+    # Inspect in bounded-parallel batches: one candidate costs a download,
+    # probe, frame extract and a vision judge call (~45-60s live), so the old
+    # strictly-sequential loop committed ~1 clip per 300s scene cap.
+    try:
+        concurrency = max(1, int(os.getenv("FF_ATTACH_INSPECT_CONCURRENCY", "6")))
+    except ValueError:
+        concurrency = 6
+    try:
+        inspect_timeout = max(10.0, float(os.getenv("FF_ATTACH_INSPECT_TIMEOUT", "120")))
+    except ValueError:
+        inspect_timeout = 120.0
     inspected = 0
-    for candidate in pool:
-        if len(accepted) >= limit or inspected >= inspect_budget:
-            break
+    index = 0
+    while index < len(pool) and len(accepted) < limit and inspected < inspect_budget:
         if renew is not None and not await renew():
             break
-        inspected += 1
-        try:
-            verdict = await _inspect_one(candidate, scene, query)
-        except Exception:
-            rejected.append(_reject(candidate, "download_failed"))
-            continue
-        if not isinstance(verdict, dict) or verdict.get("reject_reason"):
-            rejected.append(verdict if isinstance(verdict, dict) else _reject(candidate, "download_failed"))
-            continue
-        if candidate_is_relevant(verdict, scene, query):
-            accepted.append(verdict)
-        else:
-            rejected.append(_reject(verdict, "vision_rejected"))
+        batch = pool[index:index + concurrency]
+        batch = batch[:inspect_budget - inspected]
+        index += len(batch)
+        inspected += len(batch)
+
+        async def _guarded(candidate):
+            try:
+                return await asyncio.wait_for(
+                    _inspect_one(candidate, scene, query), timeout=inspect_timeout)
+            except Exception:
+                return None
+
+        verdicts = await asyncio.gather(*(_guarded(c) for c in batch))
+        for candidate, verdict in zip(batch, verdicts):
+            if len(accepted) >= limit:
+                break
+            if not isinstance(verdict, dict) or verdict.get("reject_reason"):
+                rejected.append(verdict if isinstance(verdict, dict) else _reject(candidate, "download_failed"))
+                continue
+            if candidate_is_relevant(verdict, scene, query):
+                accepted.append(verdict)
+            else:
+                rejected.append(_reject(verdict, "vision_rejected"))
     return accepted, rejected
 
 
