@@ -39,8 +39,13 @@ async def public_stream(client: httpx.AsyncClient, url: str):
     current = httpx.URL(url)
     for hop in range(6):
         pinned, authority, hostname = await _public_target(current)
-        request = client.build_request('GET', pinned, headers={'Host': authority},
-                                       extensions={'sni_hostname': hostname})
+        # Wikimedia (and others) 403 requests with library-default
+        # User-Agents; identify the fetcher on every public request.
+        request = client.build_request(
+            'GET', pinned,
+            headers={'Host': authority,
+                     'User-Agent': 'FacelessForge/1.0 (+https://facelessforge.ethinx.solutions)'},
+            extensions={'sni_hostname': hostname})
         response = await client.send(request, stream=True, follow_redirects=False)
         try:
             if response.is_redirect:
