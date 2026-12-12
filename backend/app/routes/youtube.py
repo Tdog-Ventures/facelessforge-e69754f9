@@ -100,17 +100,23 @@ async def youtube_auth(request: Request, user=Depends(get_current_user)):
     return {"auth_url": url, "connected": connected, "redirect_uri": _redirect_uri(request)}
 
 @router.get("/callback")
-async def youtube_callback(request: Request, code: Optional[str] = None, error: Optional[str] = None, state: Optional[str] = None, user=Depends(get_current_user)):
+async def youtube_callback(request: Request, code: Optional[str] = None, error: Optional[str] = None, state: Optional[str] = None):
     """OAuth callback — exchanges code for tokens, stores refresh_token.
-    Called by Google redirect. Stores in DB and returns HTML/JSON.
+    Called by Google redirect (top-level navigation, no app auth header).
+    The user is identified by the single-use DB state record created by
+    /auth (32-byte random, 10-minute expiry, deleted on use).
+    Stores in DB and returns HTML/JSON.
     """
-    ensure_operator(user)
     if not state:
         raise HTTPException(status_code=400, detail="Missing OAuth state")
     db = get_db()
-    pending = await db.youtube_oauth_states.find_one_and_delete({"state": state, "user_id": user["id"], "expires_at": {"$gt": _now()}})
+    pending = await db.youtube_oauth_states.find_one_and_delete({"state": state, "expires_at": {"$gt": _now()}})
     if not pending:
         raise HTTPException(status_code=400, detail="Invalid or expired OAuth state")
+    user = await db.users.find_one({"id": pending.get("user_id")}, {"_id": 0, "password_hash": 0})
+    if not user:
+        raise HTTPException(status_code=400, detail="OAuth state user not found")
+    ensure_operator(user)
     if error:
         raise HTTPException(status_code=400, detail=f"OAuth error: {error}")
     if not code:
