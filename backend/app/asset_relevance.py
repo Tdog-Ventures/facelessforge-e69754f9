@@ -490,7 +490,36 @@ def _reject(candidate: dict, reason: str) -> dict:
     return stamped
 
 
+WEB_ARCHIVE_SOURCES = ("wikimedia_commons", "internet_archive")
+WEB_ARCHIVE_HOSTS = ("upload.wikimedia.org", "archive.org")
+
+
+def web_archive_guardrail(candidate: dict) -> str | None:
+    """Defense in depth for web-archive candidates (Troy, 12 Dec 2026).
+
+    Returns a reject reason, or None when the candidate may proceed.
+    Open-license sources only: the download host must be an archive
+    host and the recorded license must be on the allowlist (public
+    domain / CC0 / CC BY / CC BY-SA). Stock candidates are untouched.
+    """
+    if str(candidate.get("source") or "") not in WEB_ARCHIVE_SOURCES:
+        return None
+    from urllib.parse import urlparse
+
+    from .stock import license_is_allowed
+
+    host = (urlparse(str(candidate.get("download_url") or "")).hostname or "").lower()
+    if not any(host == h or host.endswith("." + h) for h in WEB_ARCHIVE_HOSTS):
+        return "untrusted_host"
+    if not license_is_allowed(str(candidate.get("license") or "")):
+        return "license_not_allowed"
+    return None
+
+
 async def _inspect_one(candidate: dict, scene: dict, query: str) -> dict | None:
+    guardrail = web_archive_guardrail(candidate)
+    if guardrail:
+        return _reject(candidate, guardrail)
     query_text = str(candidate.get("matched_query") or query or "")
     evidence_query = query_text
     source_evidence = verified_metadata(candidate).strip()

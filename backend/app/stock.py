@@ -699,6 +699,188 @@ async def _search_unsplash(query: str, per_page: int, *, page: int = 1, orientat
         out = _dedupe_and_filter_items(out)
         return out
 
+
+# ── Web archive providers (Wikimedia Commons + Internet Archive) ─────────
+#
+# Troy's direction (12 Dec 2026): when stock libraries cannot serve a
+# scene (e.g. archival sport), search the wider web — with guardrails:
+#   * open-license sources only (Wikimedia Commons, Internet Archive);
+#   * license allowlist: public domain / CC0 / CC BY / CC BY-SA only —
+#     NC and ND licenses are rejected, as is anything unlicensed;
+#   * downloads only from upload.wikimedia.org / archive.org hosts
+#     (enforced again at inspection time in asset_relevance);
+#   * candidates flow through the same relevance + vision judge as
+#     stock, and nothing posts without operator approval.
+# Switch: WEB_ARCHIVE_SEARCH_ENABLED (default on; set false to disable).
+
+WEB_ARCHIVE_LICENSE_OK = (
+    "public domain", "cc0", "cc by", "cc-by", "creative commons attribution",
+)
+WEB_ARCHIVE_LICENSE_DENY = ("nc", "nd", "noncommercial", "non-commercial", "no derivatives", "fair use", "copyrighted")
+WEB_ARCHIVE_HOSTS = ("upload.wikimedia.org", "archive.org", "ia801405.us.archive.org")
+
+
+def web_archive_enabled() -> bool:
+    return os.environ.get("WEB_ARCHIVE_SEARCH_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+
+
+def license_is_allowed(license_text: str) -> bool:
+    """True only for public-domain / CC0 / CC BY / CC BY-SA style licenses."""
+    text = (license_text or "").strip().lower()
+    if not text:
+        return False
+    if any(deny in text for deny in WEB_ARCHIVE_LICENSE_DENY):
+        return False
+    if "public domain" in text or "cc0" in text or "pdm" in text or "publicdomain" in text:
+        return True
+    if re.search(r"creativecommons\.org/licenses/by(-sa)?/", text):
+        return True
+    # CC BY and CC BY-SA (any version / jurisdiction port)
+    return bool(re.search(r"cc[\s-]?by([\s-]?sa)?\b", text)) or "attribution" in text
+
+
+def _commons_license(extmetadata: dict) -> str:
+    meta = extmetadata or {}
+    for key in ("LicenseShortName", "License", "UsageTerms"):
+        val = ((meta.get(key) or {}).get("value") or "").strip()
+        if val:
+            return re.sub(r"<[^>]+>", "", val).strip()
+    return ""
+
+
+def _normalise_commons_page(page: dict, query: str) -> dict | None:
+    infos = page.get("imageinfo") or []
+    if not infos:
+        return None
+    info = infos[0]
+    mime = (info.get("mime") or "").lower()
+    is_video = mime.startswith("video/") or mime == "application/ogg"
+    is_image = mime in ("image/jpeg", "image/png")
+    if not (is_video or is_image):
+        return None
+    license_text = _commons_license(info.get("extmetadata") or {})
+    if not license_is_allowed(license_text):
+        return None
+    width = int(info.get("width") or 0)
+    height = int(info.get("height") or 0)
+    if width and width < 640:
+        return None
+    title = (page.get("title") or "").replace("File:", "").replace("_", " ")
+    return {
+        "source": "wikimedia_commons",
+        "external_id": str(page.get("pageid") or title),
+        "media_type": "stock_video" if is_video else "stock_image",
+        "title": title[:160],
+        "preview_url": info.get("thumburl") or info.get("url"),
+        "source_url": info.get("descriptionurl") or "https://commons.wikimedia.org",
+        "download_url": info.get("url"),
+        "attribution_name": re.sub(r"<[^>]+>", "", ((info.get("extmetadata") or {}).get("Artist") or {}).get("value") or "Wikimedia Commons contributor")[:120],
+        "attribution_url": info.get("descriptionurl") or "https://commons.wikimedia.org",
+        "width": width,
+        "height": height,
+        "duration": int(info["duration"]) if info.get("duration") else None,
+        "tags": [query],
+        "query": query,
+        "license": license_text,
+        "license_url": ((info.get("extmetadata") or {}).get("LicenseUrl") or {}).get("value") or "",
+    }
+
+
+async def _search_wikimedia_commons(query: str, media_type: MediaType, per_page: int) -> list[dict]:
+    per_page = max(1, min(int(per_page), 30))
+    filetype = "video" if media_type == "videos" else "bitmap" if media_type == "photos" else "video|bitmap"
+    params = {
+        "action": "query", "format": "json", "generator": "search",
+        "gsrsearch": f"{query} filetype:{filetype}", "gsrnamespace": "6",
+        "gsrlimit": str(per_page), "prop": "imageinfo",
+        "iiprop": "url|size|mime|extmetadata", "iiurlwidth": "640",
+    }
+    headers = {"User-Agent": "FacelessForge/1.0 (https://facelessforge.ethinx.solutions)"}
+    timeout = httpx.Timeout(12.0, connect=5.0)
+    async with httpx.AsyncClient(timeout=timeout, headers=headers) as client:
+        r = await client.get("https://commons.wikimedia.org/w/api.php", params=params)
+        r.raise_for_status()
+        data = r.json()
+    pages = ((data.get("query") or {}).get("pages") or {}).values()
+    out = []
+    for page in pages:
+        item = _normalise_commons_page(page, query)
+        if item:
+            out.append(item)
+    return _dedupe_and_filter_items(out)
+
+
+def _archive_license_ok(licenseurl: str) -> bool:
+    url = (licenseurl or "").lower()
+    if "publicdomain" in url or "cc0" in url:
+        return True
+    return bool(re.search(r"creativecommons\.org/licenses/by(-sa)?/", url))
+
+
+async def _search_internet_archive(query: str, per_page: int) -> list[dict]:
+    per_page = max(1, min(int(per_page), 8))
+    q = f'({query}) AND mediatype:movies AND (licenseurl:*creativecommons* OR licenseurl:*publicdomain*)'
+    params = {
+        "q": q, "fl[]": ["identifier", "title", "licenseurl", "creator"],
+        "rows": str(per_page), "output": "json",
+    }
+    headers = {"User-Agent": "FacelessForge/1.0 (https://facelessforge.ethinx.solutions)"}
+    timeout = httpx.Timeout(12.0, connect=5.0)
+    out: list[dict] = []
+    async with httpx.AsyncClient(timeout=timeout, headers=headers) as client:
+        r = await client.get("https://archive.org/advancedsearch.php", params=params)
+        r.raise_for_status()
+        docs = ((r.json().get("response") or {}).get("docs") or [])
+        for doc in docs:
+            ident = doc.get("identifier")
+            if not ident or not _archive_license_ok(doc.get("licenseurl") or ""):
+                continue
+            mr = await client.get(f"https://archive.org/metadata/{ident}")
+            if mr.status_code != 200:
+                continue
+            files = (mr.json().get("files") or [])
+            mp4s = [f for f in files if (f.get("name") or "").lower().endswith(".mp4") and int(f.get("size") or 0) and int(f.get("size") or 0) <= 120 * 1024 * 1024]
+            if not mp4s:
+                continue
+            best = max(mp4s, key=lambda f: int(f.get("size") or 0))
+            out.append({
+                "source": "internet_archive",
+                "external_id": str(ident),
+                "media_type": "stock_video",
+                "title": str(doc.get("title") or ident)[:160],
+                "preview_url": f"https://archive.org/services/img/{ident}",
+                "source_url": f"https://archive.org/details/{ident}",
+                "download_url": f"https://archive.org/download/{ident}/{best.get('name')}",
+                "attribution_name": str(doc.get("creator") or "Internet Archive contributor")[:120],
+                "attribution_url": f"https://archive.org/details/{ident}",
+                "width": 0, "height": 0,
+                "duration": None,
+                "tags": [query], "query": query,
+                "license": str(doc.get("licenseurl") or ""),
+                "license_url": str(doc.get("licenseurl") or ""),
+            })
+    return _dedupe_and_filter_items(out)
+
+
+async def _search_web_archive(query: str, media_type: MediaType, per_page: int) -> list[dict]:
+    """Guarded web fallback: open-license archives only, license-checked."""
+    if not web_archive_enabled():
+        return []
+    results: list[dict] = []
+    try:
+        results.extend(await _search_wikimedia_commons(query, media_type, per_page))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("wikimedia commons search failed: %s", exc)
+    if media_type in ("both", "videos"):
+        try:
+            results.extend(await _search_internet_archive(query, per_page))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("internet archive search failed: %s", exc)
+    query_terms = [t.lower() for t in query.split() if len(t) > 2]
+    if query_terms:
+        results.sort(key=lambda c: score_relevance(c, query_terms), reverse=True)
+    return _dedupe_and_filter_items(results)
+
 # ── Unified dispatcher ────────────────────────────────────────────────────
 
 async def search_stock_with_source(query: str, source: str, media_type: MediaType, per_page: int = 12) -> dict:
@@ -831,6 +1013,13 @@ async def search_stock_aggregated(
         elif src == "unsplash":
             tasks.append(_search_unsplash(query, per_page, page=page, orientation=orientation))
             task_sources.append(src)
+
+    # Guarded web fallback (Troy, 12 Dec 2026): open-license archives
+    # join every aggregated search while enabled. First page only —
+    # archive APIs have no meaningful paging here.
+    if web_archive_enabled() and page == 1:
+        tasks.append(_search_web_archive(query, media_type, per_page))
+        task_sources.append("web_archive")
 
     gathered = await asyncio.gather(*tasks, return_exceptions=True)
 
