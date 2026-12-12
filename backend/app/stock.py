@@ -862,20 +862,55 @@ async def _search_internet_archive(query: str, per_page: int) -> list[dict]:
     return _dedupe_and_filter_items(out)
 
 
+def web_query_variants(query: str) -> list[str]:
+    """Archive search is full-text: long specific queries return nothing.
+
+    Variants: the full query, the query without year/decade tokens,
+    then progressively shorter subject phrases. The relevance judge
+    still vets every candidate, so breadth here is safe.
+    """
+    words = [w for w in re.split(r"[^A-Za-z0-9]+", query or "") if w]
+    if not words:
+        return []
+    no_years = [w for w in words if not re.fullmatch(r"(19|20)\d\ds?", w)]
+    variants = [" ".join(words)]
+    if no_years and no_years != words:
+        variants.append(" ".join(no_years))
+    base = no_years or words
+    for keep in (4, 3, 2):
+        if len(base) > keep:
+            variants.append(" ".join(base[:keep]))
+    seen: set[str] = set()
+    out: list[str] = []
+    for v in variants:
+        key = v.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(v)
+    return out
+
+
 async def _search_web_archive(query: str, media_type: MediaType, per_page: int) -> list[dict]:
-    """Guarded web fallback: open-license archives only, license-checked."""
+    """Guarded web fallback: open-license archives only, license-checked.
+
+    Searches each query variant until the archives return material;
+    the specific phrasing is tried first so exact matches win.
+    """
     if not web_archive_enabled():
         return []
     results: list[dict] = []
-    try:
-        results.extend(await _search_wikimedia_commons(query, media_type, per_page))
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("wikimedia commons search failed: %s", exc)
-    if media_type in ("both", "videos"):
+    for variant in web_query_variants(query):
         try:
-            results.extend(await _search_internet_archive(query, per_page))
+            results.extend(await _search_wikimedia_commons(variant, media_type, per_page))
         except Exception as exc:  # noqa: BLE001
-            logger.warning("internet archive search failed: %s", exc)
+            logger.warning("wikimedia commons search failed: %s", exc)
+        if media_type in ("both", "videos"):
+            try:
+                results.extend(await _search_internet_archive(variant, per_page))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("internet archive search failed: %s", exc)
+        if len(results) >= per_page:
+            break
     query_terms = [t.lower() for t in query.split() if len(t) > 2]
     if query_terms:
         results.sort(key=lambda c: score_relevance(c, query_terms), reverse=True)

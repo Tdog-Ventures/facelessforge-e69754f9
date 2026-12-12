@@ -85,3 +85,12 @@ def test_web_archive_switch(monkeypatch):
     assert stock.web_archive_enabled() is True
     monkeypatch.delenv("WEB_ARCHIVE_SEARCH_ENABLED")
     assert stock.web_archive_enabled() is True
+
+
+def test_web_query_variants_broaden():
+    variants = stock.web_query_variants("1970s rugby league NSW Blues")
+    assert variants[0] == "1970s rugby league NSW Blues"
+    assert "rugby league NSW Blues" in variants
+    assert variants[-1] == "rugby league"
+    assert stock.web_query_variants("rugby league") == ["rugby league"]
+    assert stock.web_query_variants("") == []
