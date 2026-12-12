@@ -602,8 +602,13 @@ async def select_footage_candidates(candidates, scene, query, *, needed: int, re
         pool.append(candidate)
     def _rank(item: dict) -> tuple:
         kind = str(item.get("media_type") or item.get("asset_type") or "")
-        # Motion clips first. Stills still count, and they must not hide the videos.
-        return (1 if kind == "stock_video" else 0, len(specific_overlap(item, scene, query)))
+        # Web-archive candidates are judged first: they exist for topics
+        # stock libraries cannot serve, and the per-term judge budget
+        # otherwise burns entirely on stock videos before an archival
+        # still is ever inspected (Origin acceptance, 12 Dec 2026).
+        # Motion clips next. Stills still count, and they must not hide the videos.
+        web_first = 1 if str(item.get("source") or "") in WEB_ARCHIVE_SOURCES else 0
+        return (web_first, 1 if kind == "stock_video" else 0, len(specific_overlap(item, scene, query)))
 
     pool.sort(key=_rank, reverse=True)
     limit = max(1, int(needed or 1))
