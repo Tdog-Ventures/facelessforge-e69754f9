@@ -323,8 +323,20 @@ async def youtube_upload(body: YoutubeUploadRequest, user=Depends(get_current_us
     creds = await _get_tenant_youtube_credentials(
         db,
         tenant_id,
-        allow_env_fallback=(user.get("role") == "admin"),
+        allow_env_fallback=False,
     )
+    if not creds and user.get("role") == "admin":
+        # Operator publishing (ensure_operator already enforced): the
+        # operator uploads to the operator's own connected channel, so
+        # fall back to the operator's stored token when the project
+        # owner's tenant has none.
+        operator_tenant = str(user.get("tenant_id") or user.get("id") or "")
+        if operator_tenant and operator_tenant != tenant_id:
+            creds = await _get_tenant_youtube_credentials(
+                db,
+                operator_tenant,
+                allow_env_fallback=True,
+            )
     if not creds:
         raise HTTPException(
             status_code=503,
