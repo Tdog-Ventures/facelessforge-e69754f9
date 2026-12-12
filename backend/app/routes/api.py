@@ -2619,6 +2619,11 @@ async def _attach_scene_stock(db, *, lease, project, scene, replace_existing, us
                     continue
                 _remember_stock(known, item)
                 fresh.append({**item, "matched_query": term, "_found_query": term})
+            # Web-archive candidates first in the pending queue: the
+            # per-term judge budget slices pending in order, and merged
+            # results put stock videos first, so archival stills at
+            # position 40+ were never inspected (Origin, 12 Dec 2026).
+            fresh.sort(key=lambda it: 0 if str(it.get("source") or "") in ("wikimedia_commons", "internet_archive") else 1)
             if not fresh:
                 if cursor["page"] > limits.max_pages_per_query:
                     cursor["done"] = True
