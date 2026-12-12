@@ -1,0 +1,15 @@
+title = "FacelessForge gitleaks config"
+
+[extend]
+useDefault = true
+
+# Future test idempotency/operation keys are not credentials.
+[[allowlists]]
+description = "Test idempotency keys"
+paths = [
+  '''backend/tests/test_.*\.py$''',
+]
+regexTarget = "line"
+regexes = [
+  '''(idempotency_)?key\s*=\s*"[^"]+"''',
+]

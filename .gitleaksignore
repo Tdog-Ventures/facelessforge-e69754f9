@@ -1,0 +1,12 @@
+# Reviewed historical findings, 12 Dec 2026 (Troy approved rotation + scan fix).
+# 4x test idempotency keys (false positives) + Aug-Sep 2026 Paddle token and
+# storage secret defaults (no longer in current code; env-only, no defaults;
+# rotation/revocation tracked separately). Exact lines only; new secrets fail.
+5127251eaaf9cb168331ccbab6abe6d95bad065d:backend/tests/test_auto_attach_assets.py:generic-api-key:663
+c82560ec1130fbb04895ba69f1db6698e9a02172:backend/tests/test_auto_attach_assets.py:generic-api-key:483
+c82560ec1130fbb04895ba69f1db6698e9a02172:backend/tests/test_auto_attach_assets.py:generic-api-key:535
+c82560ec1130fbb04895ba69f1db6698e9a02172:backend/tests/test_auto_attach_assets.py:generic-api-key:539
+780f2c3c79ba16775279aa38424120baef2275a7:backend/app/routes/youtube_oauth.py:generic-api-key:402
+4a7360b4fabe80f4c0ffdfa0351a838710671e75:backend/server.py:generic-api-key:204
+b4ba1328fb1340abbd00bbd20020dca4ab97e487:backend/app/config.py:generic-api-key:9
+80db8202ecdd1c636b22193f10a8cbaa48c5a0d0:backend/app/config.py:generic-api-key:9
