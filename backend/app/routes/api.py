@@ -51,7 +51,7 @@ from .. import thumbnail_images as thumb_images
 from ..asset_dedupe import filter_distinct_titles
 from ..asset_relevance import relevant_candidates, select_footage_candidates
 from ..scene_terms import (
-    PER_TERM_JUDGE_BUDGET, broaden_stock_queries, clips_to_find, compact_stock_query,
+    PER_TERM_JUDGE_BUDGET, broaden_stock_queries, clips_to_find, compact_stock_query, recovery_query_tiers,
     distinct_downloadable_clips, holds_cover, min_distinct_clips, plan_hold_durations,
     scene_judge_cap, stock_query_tiers,
 )
@@ -2638,86 +2638,112 @@ async def _attach_scene_stock(db, *, lease, project, scene, replace_existing, us
             # reset): the cache seed above is the whole result; never hit
             # live stock.
             tiers = []
-        for tier in tiers:
-            if len(accepted_all) >= remaining or spent >= inspect_cap or rate_limited:
-                break
-            cursors = [
-                {"term": term, "page": 1, "pending": [], "judged_pass": 0, "done": False}
-                for term in tier
-            ]
-            while len(accepted_all) < remaining and spent < inspect_cap and not rate_limited:
-                if not any(not cursor["done"] for cursor in cursors):
+        async def _run_tiers(tier_list, cap: int) -> None:
+            nonlocal spent
+            for tier in tiers:
+                if len(accepted_all) >= remaining or spent >= cap or rate_limited:
                     break
-                moved = False
-                advanced = False
-                for cursor in cursors:
-                    if cursor["done"] or len(accepted_all) >= remaining or spent >= inspect_cap or rate_limited:
-                        continue
-                    if cursor["judged_pass"] >= PER_TERM_JUDGE_BUDGET:
-                        continue
-                    if not cursor["pending"]:
-                        page_before = cursor["page"]
-                        await _fetch_page(cursor)
-                        if cursor["page"] != page_before:
-                            advanced = True
+                cursors = [
+                    {"term": term, "page": 1, "pending": [], "judged_pass": 0, "done": False}
+                    for term in tier
+                ]
+                while len(accepted_all) < remaining and spent < cap and not rate_limited:
+                    if not any(not cursor["done"] for cursor in cursors):
+                        break
+                    moved = False
+                    advanced = False
+                    for cursor in cursors:
+                        if cursor["done"] or len(accepted_all) >= remaining or spent >= cap or rate_limited:
+                            continue
+                        if cursor["judged_pass"] >= PER_TERM_JUDGE_BUDGET:
+                            continue
                         if not cursor["pending"]:
+                            page_before = cursor["page"]
+                            await _fetch_page(cursor)
+                            if cursor["page"] != page_before:
+                                advanced = True
+                            if not cursor["pending"]:
+                                continue
+                        room = min(
+                            PER_TERM_JUDGE_BUDGET - cursor["judged_pass"],
+                            cap - spent,
+                            len(cursor["pending"]),
+                        )
+                        if room <= 0:
                             continue
-                    room = min(
-                        PER_TERM_JUDGE_BUDGET - cursor["judged_pass"],
-                        inspect_cap - spent,
-                        len(cursor["pending"]),
-                    )
-                    if room <= 0:
-                        continue
-                    batch = cursor["pending"][:room]
-                    cursor["pending"] = cursor["pending"][room:]
-                    still = remaining - len(accepted_all)
-                    accepted, rejected = await select_footage_candidates(
-                        batch, inspection_scene, cursor["term"], needed=still, renew=_renew_attach_lease,
-                    )
-                    judged_ids = {
-                        _judged_identity(item) for item in [*accepted, *rejected] if isinstance(item, dict)
-                    }
-                    unjudged = [
-                        item for item in batch
-                        if _judged_identity(item) not in judged_ids
-                    ]
-                    if not accepted and not rejected:
-                        # Nothing was classified. Drop the batch so a judge that
-                        # returns no rows cannot spin on the same frames.
-                        unjudged = []
-                    cursor["pending"] = unjudged + cursor["pending"]
-                    judged = 0
-                    for item in accepted:
-                        judged += 1
-                        if isinstance(item, dict):
-                            _remember_stock(known, item, title=True)
-                    for item in rejected:
-                        if not isinstance(item, dict):
-                            continue
-                        _remember_stock(known, item, title=True)
-                        if item.get("reject_reason") != "unusable":
+                        batch = cursor["pending"][:room]
+                        cursor["pending"] = cursor["pending"][room:]
+                        still = remaining - len(accepted_all)
+                        accepted, rejected = await select_footage_candidates(
+                            batch, inspection_scene, cursor["term"], needed=still, renew=_renew_attach_lease,
+                        )
+                        judged_ids = {
+                            _judged_identity(item) for item in [*accepted, *rejected] if isinstance(item, dict)
+                        }
+                        unjudged = [
+                            item for item in batch
+                            if _judged_identity(item) not in judged_ids
+                        ]
+                        if not accepted and not rejected:
+                            # Nothing was classified. Drop the batch so a judge that
+                            # returns no rows cannot spin on the same frames.
+                            unjudged = []
+                        cursor["pending"] = unjudged + cursor["pending"]
+                        judged = 0
+                        for item in accepted:
                             judged += 1
-                    if judged == 0 and batch and not unjudged:
-                        judged = len(batch)
-                    cursor["judged_pass"] += judged
-                    spent += judged
-                    accepted_all.extend(accepted)
-                    rejected_all.extend(rejected)
-                    moved = True
-                if moved or advanced:
-                    continue
-                reopened = False
-                for cursor in cursors:
-                    if cursor["done"] or cursor["judged_pass"] < PER_TERM_JUDGE_BUDGET:
+                            if isinstance(item, dict):
+                                _remember_stock(known, item, title=True)
+                        for item in rejected:
+                            if not isinstance(item, dict):
+                                continue
+                            _remember_stock(known, item, title=True)
+                            if item.get("reject_reason") != "unusable":
+                                judged += 1
+                        if judged == 0 and batch and not unjudged:
+                            judged = len(batch)
+                        cursor["judged_pass"] += judged
+                        spent += judged
+                        accepted_all.extend(accepted)
+                        rejected_all.extend(rejected)
+                        moved = True
+                    if moved or advanced:
                         continue
-                    if cursor["pending"] or cursor["page"] <= limits.max_pages_per_query:
-                        cursor["judged_pass"] = 0
-                        reopened = True
-                    else:
-                        cursor["done"] = True
-                if not reopened:
-                    break
+                    reopened = False
+                    for cursor in cursors:
+                        if cursor["done"] or cursor["judged_pass"] < PER_TERM_JUDGE_BUDGET:
+                            continue
+                        if cursor["pending"] or cursor["page"] <= limits.max_pages_per_query:
+                            cursor["judged_pass"] = 0
+                            reopened = True
+                        else:
+                            cursor["done"] = True
+                    if not reopened:
+                        break
+
+        await _run_tiers(tiers, inspect_cap)
+        # Scene recovery: a scene the main tiers left short gets alternate
+        # search angles derived from its own narration (named people,
+        # places, years + topic). Same judge, same licence checks — only
+        # the queries change. Env: SCENE_RECOVERY_ENABLED (default on).
+        if (
+            len(accepted_all) < remaining and not rate_limited and not cache_only
+            and os.getenv("SCENE_RECOVERY_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+        ):
+            tried_terms = [t for tier in tiers for t in tier]
+            recovery_tiers = recovery_query_tiers(scene, project, tried_terms)
+            if recovery_tiers:
+                recovery_cap = inspect_cap + max(24, remaining * 6)
+                before_recovery = len(accepted_all)
+                await _run_tiers(recovery_tiers, recovery_cap)
+                try:
+                    from .. import cost_telemetry as _ct
+                    await _ct.record_model_call(
+                        call_kind="scene_recovery", model="metadata",
+                        input_tokens=0, output_tokens=0,
+                        verdict=f"recovered={len(accepted_all) - before_recovery} terms={[t for tier in recovery_tiers for t in tier]}")
+                except Exception:
+                    pass
         if fetches_ok:
             search_error = None
         if accepted_all or rejected_all or carried_rejections:

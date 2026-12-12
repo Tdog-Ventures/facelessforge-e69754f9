@@ -212,6 +212,86 @@ def stock_query_tiers(scene: dict, project: dict, primary: str = "") -> list[lis
     return [tier for tier in (scene_terms, narration_terms, topic_terms, generic_terms) if tier]
 
 
+def _narration_entities(narration: str) -> list[str]:
+    """Proper-noun phrases and years named in the narration.
+
+    Sentence-initial capitalised common words are ignored; multi-word
+    capitalised runs (Mal Meninga, Lang Park) are kept whole.
+    """
+    text = str(narration or "")
+    entities: list[str] = []
+    seen: set[str] = set()
+    for match in re.finditer(r"\b(?:[A-Z][a-z]+)(?:\s+[A-Z][a-z]+)*\b", text):
+        phrase = match.group(0).strip()
+        start = match.start()
+        prefix = text[:start].rstrip()
+        sentence_initial = not prefix or prefix.endswith((".", "!", "?"))
+        words = phrase.split()
+        if sentence_initial and len(words) == 1 and words[0].lower() in _STOP:
+            continue
+        if len(words) == 1 and (len(words[0]) < 4 or words[0].lower() in _STOP):
+            continue
+        key = phrase.casefold()
+        if key not in seen:
+            seen.add(key)
+            entities.append(phrase)
+    for year in re.findall(r"\b(?:18|19|20)\d{2}\b", text):
+        if year not in seen:
+            seen.add(year)
+            entities.append(year)
+    return entities
+
+
+def recovery_query_tiers(scene: dict, project: dict, tried_terms) -> list[list[str]]:
+    """Alternate search angles for a scene the main tiers left short.
+
+    Built from what the narration actually names — people, places,
+    years — combined with the project topic, plus celebration/crowd
+    angles for event narration. Terms already tried are excluded.
+    The vision judge and licence checks apply unchanged; recovery
+    only changes what gets searched, never what gets accepted.
+    """
+    tried = {str(t).strip().casefold() for t in (tried_terms or []) if t}
+    narration = str(scene.get("narration_text") or "")
+    topic = compact_stock_query(str((project or {}).get("topic") or ""), max_words=4)
+    niche = compact_stock_query(str((project or {}).get("niche") or ""), max_words=3)
+    entities = _narration_entities(narration)
+    years = [e for e in entities if re.fullmatch(r"(?:18|19|20)\d{2}", e)]
+    names = [e for e in entities if e not in years]
+
+    entity_terms: list[str] = []
+    angle_terms: list[str] = []
+    broad_terms: list[str] = []
+
+    def add(bucket: list[str], value: str) -> None:
+        term = " ".join(str(value or "").split()).strip()
+        if term and len(term.split()) >= 2 and term.casefold() not in tried:
+            tried.add(term.casefold())
+            bucket.append(term)
+
+    for name in names[:4]:
+        if topic:
+            add(entity_terms, f"{name} {topic}")
+        add(entity_terms, name)
+        for year in years[:1]:
+            add(entity_terms, f"{name} {year}")
+    base = topic or niche
+    if base:
+        for year in years[:2]:
+            add(angle_terms, f"{base} {year}")
+        for angle in ("crowd celebration", "stadium crowd", "celebration"):
+            add(angle_terms, f"{base} {angle}")
+        add(broad_terms, base)
+        words = base.split()
+        if len(words) > 2:
+            add(broad_terms, " ".join(words[:2]))
+    narration_core = compact_stock_query(narration, max_words=3)
+    if narration_core and base and narration_core.casefold() not in base.casefold():
+        add(broad_terms, f"{narration_core} {base}")
+    tiers = [t for t in (entity_terms, angle_terms, broad_terms) if t]
+    return tiers[:3]
+
+
 def broaden_stock_queries(scene: dict, project: dict, primary: str = "") -> list[str]:
     """Specific scene query first, then shorter nouns, the topic, then a generic.
 
