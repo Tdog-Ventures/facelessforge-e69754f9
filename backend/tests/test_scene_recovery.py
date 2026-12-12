@@ -37,3 +37,13 @@ def test_recovery_handles_empty_narration():
     tiers = recovery_query_tiers({"narration_text": ""}, PROJECT, tried_terms=[])
     flat = [t for tier in tiers for t in tier]
     assert flat  # topic-based angles still produced
+
+
+def test_entities_drop_sentence_initial_grammar():
+    ents = _narration_entities(
+        "Queensland won 20 to 10. Meninga kicked seven from seven. "
+        "From 1982, it became a best-of-three series. Then came the dynasty, "
+        "2006 to 2013, with Smith, Thurston, Slater and Cronk."
+    )
+    assert "Meninga" in ents and "Smith" in ents and "1982" in ents
+    assert "From" not in ents and "Then" not in ents and "That" not in ents

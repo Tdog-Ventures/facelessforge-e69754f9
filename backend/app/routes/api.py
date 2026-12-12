@@ -3551,7 +3551,7 @@ async def _auto_attach_under_lease(db, lease, project_id: str, project: dict, bo
             )
             try:
                 from .. import cost_telemetry as _ct
-                await _ct.build_receipt(project_id, op_id=operation_id)
+                await _ct.build_receipt(project_id, op_id=op_id)
             except Exception:
                 pass
         import logging as _logging

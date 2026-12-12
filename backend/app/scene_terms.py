@@ -221,17 +221,24 @@ def _narration_entities(narration: str) -> list[str]:
     text = str(narration or "")
     entities: list[str] = []
     seen: set[str] = set()
+    occurrences: dict[str, tuple[str, bool]] = {}
     for match in re.finditer(r"\b(?:[A-Z][a-z]+)(?:\s+[A-Z][a-z]+)*\b", text):
         phrase = match.group(0).strip()
-        start = match.start()
-        prefix = text[:start].rstrip()
+        prefix = text[:match.start()].rstrip()
         sentence_initial = not prefix or prefix.endswith((".", "!", "?"))
+        key = phrase.casefold()
+        prior = occurrences.get(key)
+        occurrences[key] = (phrase, (prior[1] if prior else False) or not sentence_initial)
+    for key, (phrase, seen_mid_sentence) in occurrences.items():
         words = phrase.split()
-        if sentence_initial and len(words) == 1 and words[0].lower() in _STOP:
-            continue
         if len(words) == 1 and (len(words[0]) < 4 or words[0].lower() in _STOP):
             continue
-        key = phrase.casefold()
+        # A lone capitalised word seen only at sentence starts is usually
+        # grammar, not a name ("From 1982", "Then came..."). Long words
+        # are names far more often than grammar ("Meninga kicked..."),
+        # and multi-word phrases / mid-sentence capitals are entities.
+        if len(words) == 1 and not seen_mid_sentence and len(words[0]) < 7:
+            continue
         if key not in seen:
             seen.add(key)
             entities.append(phrase)
