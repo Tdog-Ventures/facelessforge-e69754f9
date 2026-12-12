@@ -201,6 +201,7 @@ class MetadataUpdate(BaseModel):
     description: Optional[str] = None
     tags: Optional[List[str]] = None
     pinned_comment: Optional[str] = None
+    chapters: Optional[List[dict]] = None
 
 
 # ---------- Provider settings ----------
@@ -268,6 +269,9 @@ class AutoAttachRequest(BaseModel):
     idempotency_key: Optional[str] = Field(
         default=None, min_length=8, max_length=80, pattern=r"^[A-Za-z0-9._:-]+$",
     )
+    # Scene id -> concrete footage queries from a saved visual-director plan.
+    # Empty leaves the existing scene terms untouched.
+    scene_queries: Optional[dict[str, list[str]]] = None
 
 
 class GenerateThumbnailImagesRequest(BaseModel):
@@ -286,7 +290,7 @@ class RenderStartRequest(BaseModel):
     force: Optional[bool] = False  # allow concurrent renders if explicitly forced (admin/owner)
     voice_style: Optional[str] = None  # narrator preset or style (moved from generate-script to render payload)
     voice_id: Optional[str] = None  # explicit ElevenLabs voice_id (also on projects table, not just scripts)
-    burn_subtitles: Optional[bool] = False  # optional at render time, default off (auto-captions on platforms)
+    burn_subtitles: Optional[bool] = True  # optional at render time, default on — untick to render without captions
     aspect_ratio: Optional[str] = None  # 9:16|1:1|16:9 override at render time
 
 

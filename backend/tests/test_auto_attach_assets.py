@@ -15,9 +15,11 @@ Balances and selections are asserted on the stored documents, not on call logs.
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 from fastapi import HTTPException
+from fastapi.responses import JSONResponse
 
 from backend.app import project_lease
 from backend.app.models import AutoAttachRequest, StockAttachRequest
@@ -82,12 +84,16 @@ def _patch_stock(monkeypatch, db, titles, *, by_query=None, ext_prefix="ext"):
     async def fake_search(*_args, **kwargs):
         query = str(kwargs.get("query") or (_args[0] if _args else "")).lower()
         chosen = titles
+        prefix = ext_prefix
         for needle, alt in (by_query or {}).items():
             if needle in query:
                 chosen = alt
+                # A fallback query is different footage, so it must not reuse the
+                # primary result ids. Project-wide dedupe would otherwise drop it.
+                prefix = f"{ext_prefix}-{needle}"
                 break
         return {"results": [
-            {"external_id": f"{ext_prefix}{i}", "preview_url": f"pv-{ext_prefix}{i}", "title": title,
+            {"external_id": f"{prefix}{i}", "preview_url": f"pv-{prefix}{i}", "title": title,
              "media_type": "stock_video", "source": "pexels"}
             for i, title in enumerate(chosen)
         ]}
@@ -96,6 +102,11 @@ def _patch_stock(monkeypatch, db, titles, *, by_query=None, ext_prefix="ext"):
     # Legacy tests isolate storage, billing and lease behaviour with mixed stock titles.
     # The real relevance predicate has independent regression tests.
     monkeypatch.setattr(api_routes, "relevant_candidates", lambda candidates, _scene, _query: (candidates, []))
+
+    async def _keep_unprobed(candidates, _scene, _query, *, needed, renew=None):
+        return list(candidates), []
+
+    monkeypatch.setattr(api_routes, "select_footage_candidates", _keep_unprobed)
     monkeypatch.setattr(api_routes.stock_service, "is_mock_mode", lambda: True)
     monkeypatch.setattr(api_routes, "get_db", lambda: db)
 
@@ -104,8 +115,59 @@ def _user(uid=UID):
     return {"id": uid, "role": "user", "email": f"{uid}@example.com"}
 
 
+async def _call_attach(project_id, body, user, api_module=None):
+    """Call auto-attach and follow a 202 answer to its final summary.
+
+    The endpoint now answers 202 and runs the attach in the background; tests
+    that assert on the finished selection await the run here and get the same
+    summary dict the old synchronous endpoint returned. ``api_module`` is the
+    routes module the request went through: most files use
+    ``backend.app.routes.api``, but test_directed_attachment_use imports the
+    same code as ``app.routes.api`` (a second module instance), so the
+    registry and the status lookup must come from that instance.
+    """
+    routes = api_module or api_routes
+    resp = await routes.auto_attach_assets(project_id, body, user)
+    return await await_attach_response(resp, project_id, user, routes)
+
+
+async def await_attach_response(resp, project_id=PID, user=None, api_module=None):
+    """Follow one auto-attach answer to its terminal outcome.
+
+    A run that ended with a lease-lost summary returns it (the old endpoint
+    did); a run that died with a structured API error (400/402/409/503)
+    raises it, as the old endpoint did. Anything else returns the stored
+    summary, so a crash surfaces as a failed operation, not a raise.
+    """
+    routes = api_module or api_routes
+    if not isinstance(resp, JSONResponse):
+        return resp
+    payload = json.loads(resp.body.decode())
+    assert resp.status_code == 202, payload
+    task = routes._ACTIVE_ATTACH_TASKS.get(payload["operation_id"])
+    if task is not None:
+        # The worker returns the run's own summary (and re-raises structured
+        # errors); prefer it over the record, which a takeover with the same
+        # key may have completed first.
+        result = await task
+        if isinstance(result, dict):
+            summary = dict(result)
+            summary["replayed"] = False
+            return summary
+    final = await routes.get_asset_operation(project_id, payload["operation_id"], user or _user())
+    summary = dict(final.get("summary") or {})
+    if summary.get("aborted") == "lease_lost":
+        summary["replayed"] = False
+        return summary
+    error_status = final.get("error_status")
+    if final.get("status") == "failed" and error_status in (400, 402, 409, 503):
+        raise HTTPException(status_code=error_status, detail=final.get("error"))
+    summary["replayed"] = False
+    return summary
+
+
 def _attach(replace=False, key=None):
-    return api_routes.auto_attach_assets(PID, AutoAttachRequest(replace_existing=replace, idempotency_key=key), _user())
+    return _call_attach(PID, AutoAttachRequest(replace_existing=replace, idempotency_key=key), _user())
 
 
 DISTINCT_TITLES = [
@@ -171,6 +233,12 @@ def test_auto_attach_retries_alternative_queries_when_primary_has_one_asset(monk
     monkeypatch.setattr(api_routes.stock_service, "search_stock_aggregated", search, raising=False)
     monkeypatch.setattr(api_routes.stock_service, "is_mock_mode", lambda: True)
     monkeypatch.setattr(api_routes, "get_db", lambda: db)
+    monkeypatch.setattr(api_routes, "relevant_candidates", lambda candidates, _scene, _query: (candidates, []))
+
+    async def _keep_unprobed(candidates, _scene, _query, *, needed, renew=None):
+        return list(candidates), []
+
+    monkeypatch.setattr(api_routes, "select_footage_candidates", _keep_unprobed)
     db.scenes.docs[0]["search_terms"] = [
         "video editing timeline", "editing studio workspace", "creative production desk",
     ]
@@ -192,7 +260,9 @@ def test_topup_does_not_re_attach_existing_assets(monkeypatch):
     assert response["attached"] == 3, response
     assert response["failed"] == 0
     assert db.assets.delete_calls == []
-    assert existing in _rows(db.assets)
+    kept = next(a for a in db.assets.docs if a["id"] == "asset-e1")
+    assert kept["external_id"] == "ext0"
+    assert kept["name"] == "Video editing timeline interface"
     assert [a["external_id"] for a in db.assets.docs].count("ext0") == 1
     assert _balance(db) == 7
 
@@ -311,11 +381,16 @@ def test_actual_duplicate_is_skipped_not_reported_as_failure(monkeypatch):
 
     reasons = [d.get("reason") for d in response["details"] if d.get("status") == "skipped"]
     assert reasons == ["duplicate"], response["details"]
-    # Two committed clips do not fill a 10s scene (4 required), so the
-    # operation must report incomplete coverage, not a false success.
-    assert response["failed"] == 1
-    assert "incomplete_visual_coverage" in [d.get("reason") for d in response["details"]]
+    # Two committed clips cover a 10s scene by holding 5s each. The scene is
+    # partial (fewer than the 4-clip ideal), not a failure, and the duplicate
+    # insert does not raise.
+    assert response["failed"] == 0, response
+    assert response["partial"] == 1
+    assert "incomplete_visual_coverage" not in [d.get("reason") for d in response["details"]]
     assert response["attached"] == 2
+    committed = [a for a in db.assets.docs if a["id"] != "phantom"]
+    assert [a["start_offset"] for a in sorted(committed, key=lambda a: a["start_offset"])] == [0.0, 5.0]
+    assert sum(a["duration"] for a in committed) == pytest.approx(10.0)
     assert _balance(db) == 8, "only the two committed attachments are debited"
 
 
@@ -347,31 +422,36 @@ def test_credit_exhaustion_at_debit_rolls_back_the_scene(monkeypatch):
 
 # ---------------------------------------------------------------- concurrency
 
-def test_conflicting_replacement_is_refused_while_first_operation_holds_the_lease(monkeypatch):
+def test_conflicting_replacement_reattaches_to_running_operation(monkeypatch):
+    """A second request while the first run holds the lease follows that run
+    (202) instead of erroring with 409: the user sees progress, not an error,
+    for work that is still running."""
     db = _db(assets=[_stock("asset-a", "old1", "Old clip A")])
     _patch_stock(monkeypatch, db, DISTINCT_TITLES)
-    refused = []
+    second_responses = []
 
     async def second_request_arrives_mid_write(_doc):
-        if refused or not _doc.get("external_id"):
+        if second_responses or not _doc.get("external_id"):
             return
         if len(db.assets.insert_calls) != 1:
             return  # fire once, on the first candidate write of the first operation
-        try:
-            await api_routes.auto_attach_assets(
-                PID, AutoAttachRequest(replace_existing=True, idempotency_key="replace-key-second"), _user(),
-            )
-        except HTTPException as exc:
-            refused.append(exc.status_code)
+        second_responses.append(await api_routes.auto_attach_assets(
+            PID, AutoAttachRequest(replace_existing=True, idempotency_key="replace-key-second"), _user(),
+        ))
 
     db.assets.on_insert = second_request_arrives_mid_write
     response = asyncio.run(_attach(replace=True, key="replace-key-first"))
 
-    assert refused == [409], refused
+    assert len(second_responses) == 1
+    assert isinstance(second_responses[0], JSONResponse)
+    assert second_responses[0].status_code == 202
+    payload = json.loads(second_responses[0].body.decode())
+    assert payload["status"] == "running"
+    assert payload["operation_id"] == f"{PID}:replace-key-first"
     assert response["attached"] == 4, response
     names = sorted(a["name"] for a in db.assets.docs)
     assert len(names) == 4 and "Old clip A" not in names
-    assert _balance(db) == 6, "the refused request must not be debited"
+    assert _balance(db) == 6, "the re-attached request must not be debited"
     assert db.asset_operations.docs[0]["status"] == "completed"
 
 
@@ -406,6 +486,10 @@ def test_manual_attach_insert_failure_is_not_reported_as_duplicate(monkeypatch):
     db = _db()
     db.assets.fail_inserts_where = lambda d: True
     monkeypatch.setattr(api_routes, "get_db", lambda: db)
+    async def accept(candidates, *_args, **_kwargs):
+        return ([{**candidates[0], "visual_relevance": {"accepted": True, "score": 90},
+                  "relevance_score": 90, "relevance_reason": "fixture"}], [])
+    monkeypatch.setattr(api_routes, "select_footage_candidates", accept)
 
     with pytest.raises(HTTPException) as exc:
         asyncio.run(api_routes.attach_scene_asset(
@@ -423,6 +507,10 @@ def test_manual_attach_insert_failure_is_not_reported_as_duplicate(monkeypatch):
 def test_manual_attach_real_duplicate_is_conflict(monkeypatch):
     db = _db(assets=[_stock("asset-x", "dup-1", "Existing")])
     monkeypatch.setattr(api_routes, "get_db", lambda: db)
+    async def accept(candidates, *_args, **_kwargs):
+        return ([{**candidates[0], "visual_relevance": {"accepted": True, "score": 90},
+                  "relevance_score": 90, "relevance_reason": "fixture"}], [])
+    monkeypatch.setattr(api_routes, "select_footage_candidates", accept)
     # The pre-check finds nothing (concurrent writer), but the unique index rejects it.
     real_find_one = db.assets.find_one
 
@@ -545,8 +633,11 @@ def test_resume_after_commit_does_not_replace_or_charge_again(monkeypatch):
     _patch_stock(monkeypatch, db, DISTINCT_TITLES)
     _stop_before_recording(db)
 
-    with pytest.raises(FailingWrite):
-        asyncio.run(_attach(replace=True, key="replace-key-crash1"))
+    # The crash now surfaces as a failed operation (the request already
+    # answered 202), not a raised exception: the run died after commit but
+    # before recording the scene.
+    asyncio.run(_attach(replace=True, key="replace-key-crash1"))
+    assert db.asset_operations.docs[0]["status"] == "failed"
 
     committed_ids = sorted(a["id"] for a in db.assets.docs)
     assert len(committed_ids) == 4 and "asset-a" not in committed_ids
@@ -569,8 +660,8 @@ def test_resume_after_top_up_commit_debits_each_attachment_once(monkeypatch):
     _patch_stock(monkeypatch, db, DISTINCT_TITLES)
     _stop_before_recording(db)
 
-    with pytest.raises(FailingWrite):
-        asyncio.run(_attach(replace=False, key="topup-key-crash1"))
+    asyncio.run(_attach(replace=False, key="topup-key-crash1"))
+    assert db.asset_operations.docs[0]["status"] == "failed"
     assert _balance(db) == 6
 
     db.asset_operations.fail_updates_where = None
@@ -621,8 +712,8 @@ def test_paid_replacement_resumes_without_requiring_a_second_balance(monkeypatch
     _patch_stock(monkeypatch, db, DISTINCT_TITLES)
     _stop_before_recording(db)
 
-    with pytest.raises(FailingWrite):
-        asyncio.run(asyncio.wait_for(_attach(replace=True, key="paid-crash-0001"), timeout=2))
+    asyncio.run(asyncio.wait_for(_attach(replace=True, key="paid-crash-0001"), timeout=2))
+    assert db.asset_operations.docs[0]["status"] == "failed"
     assert _balance(db) == 0
     committed_ids = sorted(row["id"] for row in db.assets.docs)
 
@@ -667,3 +758,50 @@ def test_resumed_topup_counts_carried_and_new_debits(monkeypatch):
     assert result["credits_charged"] == 4
     assert _balance(db) == 0
     assert len(db.credit_transactions.docs) == 4
+
+
+# ---------------------------------------------------------------- F1 regression
+# 12 Dec 2026: routes/api.py had no module-level ``logger``. The nested
+# ``_renew_attach_lease`` inside ``_attach_scene_stock`` calls bare
+# ``logger.warning(...)`` when the auto-attach wall-clock cap trips, so every
+# slow auto-attach died with ``NameError: name 'logger' is not defined`` and
+# the scene was recorded as ``scene_error`` (live: project b3ada7c8, 0/3).
+# The fix is one module-level line in routes/api.py. This test trips the cap
+# (wall seconds patched to 0) with a seeded clip cache so the REAL
+# ``select_footage_candidates`` runs with the REAL renew callback, and asserts
+# the scene ends with a clear ``no_relevant_stock`` reason — never
+# ``scene_error``. On unfixed code this test FAILS (reason == "scene_error").
+
+
+def test_wall_clock_cap_trip_is_graceful_not_name_error(monkeypatch):
+    db = _db()
+    db.add("stock_clip_cache", FakeCollection("stock_clip_cache", [{
+        "external_id": "cache-ext-0",
+        "preview_url": "pv-cache-0",
+        "download_url": "https://example.invalid/cache-0.mp4",
+        "title": "Video editing timeline interface",
+        "media_type": "stock_video",
+        "source": "pexels",
+        "queries": ["video editing timeline", "editing desk timeline"],
+        "last_used_at": 1,
+    }]))
+    # Fake search (never reached: the tripped cap stops fetching first), but
+    # keep the REAL select_footage_candidates so the real renew callback runs.
+    monkeypatch.setattr(
+        api_routes.stock_service, "search_stock_aggregated",
+        lambda *args, **kwargs: {"results": []}, raising=False)
+    monkeypatch.setattr(api_routes, "relevant_candidates",
+                        lambda candidates, _scene, _query: (candidates, []))
+    monkeypatch.setattr(api_routes.stock_service, "is_mock_mode", lambda: True)
+    monkeypatch.setattr(api_routes, "get_db", lambda: db)
+    # Trip the wall-clock cap immediately: attach_deadline is already past,
+    # so the first renew() call takes the logger.warning(...) branch.
+    monkeypatch.setattr(project_lease, "AUTO_ATTACH_MAX_WALL_SECONDS", 0)
+
+    response = asyncio.run(_attach())
+
+    assert response["attached"] == 0, response
+    assert response["failed"] == 1, response
+    reasons = [d.get("reason") for d in response["details"] if d.get("reason")]
+    assert "scene_error" not in reasons, reasons
+    assert "no_relevant_stock" in reasons, reasons

@@ -18,17 +18,17 @@ function fmtBytes(n) {
 
 function StatusDot({ ok }) {
   return ok
-    ? <CheckCircle2 size={16} className="text-[#00FF66]" />
-    : <AlertCircle size={16} className="text-[#FF3366]" />;
+    ? <CheckCircle2 size={16} className="text-[var(--ff-success)]" />
+    : <AlertCircle size={16} className="text-[var(--ff-error)]" />;
 }
 
 function Row({ label, value, ok }) {
   return (
-    <div className="flex items-start gap-3 py-2 border-b border-zinc-800 last:border-b-0">
-      <div className="font-mono text-[10px] uppercase tracking-widest text-zinc-500 w-44 pt-0.5 shrink-0">
+    <div className="flex items-start gap-3 py-2 border-b border-[var(--ff-border)] last:border-b-0">
+      <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)] w-44 pt-0.5 shrink-0">
         {label}
       </div>
-      <div className="flex-1 text-sm text-zinc-200 break-all">{value}</div>
+      <div className="flex-1 text-sm text-[var(--ff-text)] break-all">{value}</div>
       {ok !== undefined && <StatusDot ok={ok} />}
     </div>
   );
@@ -82,7 +82,7 @@ export default function AdminDiagnosticsPage() {
     return (
       <AppShell>
         <TopBar title="Diagnostics" />
-        <div className="p-8 text-sm text-zinc-500 font-mono">Loading…</div>
+        <div className="p-8 text-sm text-[var(--ff-text-dim)] font-mono">Loading…</div>
       </AppShell>
     );
   }
@@ -90,7 +90,7 @@ export default function AdminDiagnosticsPage() {
     return (
       <AppShell>
         <TopBar title="Diagnostics" />
-        <div className="p-8 text-sm text-[#FF3366]">Failed to load.</div>
+        <div className="p-8 text-sm text-[var(--ff-error)]">Failed to load.</div>
       </AppShell>
     );
   }
@@ -111,7 +111,7 @@ export default function AdminDiagnosticsPage() {
             <button
               data-testid="diag-refresh"
               onClick={fetchOne}
-              className="flex items-center gap-1 font-mono text-[10px] uppercase tracking-widest text-zinc-400 hover:text-[#00E5FF] border border-zinc-800 hover:border-[#00E5FF] px-3 py-1.5 rounded-sm transition-colors"
+              className="flex items-center gap-1 font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-muted)] hover:text-[var(--ff-accent)] border border-[var(--ff-border)] hover:border-[var(--ff-accent)] px-3 py-1.5 rounded-sm transition-colors"
             >
               <RefreshCw size={11} /> Refresh
             </button>
@@ -119,7 +119,7 @@ export default function AdminDiagnosticsPage() {
               data-testid="diag-run-retention"
               onClick={runRetention}
               disabled={running}
-              className="flex items-center gap-1 font-mono text-[10px] uppercase tracking-widest text-zinc-300 hover:text-white border border-[#FFB020]/40 hover:border-[#FFB020] bg-[#FFB020]/10 px-3 py-1.5 rounded-sm transition-colors disabled:opacity-50"
+              className="flex items-center gap-1 font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text)] hover:text-[var(--ff-text)] border border-[#FFB020]/40 hover:border-[#FFB020] bg-[#FFB020]/10 px-3 py-1.5 rounded-sm transition-colors disabled:opacity-50"
             >
               {running ? <Loader2 size={11} className="animate-spin" /> : <HardDrive size={11} />}
               Run retention sweep
@@ -138,14 +138,14 @@ export default function AdminDiagnosticsPage() {
           }`}
         >
           {allOk
-            ? <CheckCircle2 size={22} className="text-[#00FF66] mt-0.5" />
-            : <AlertCircle size={22} className="text-[#FFB020] mt-0.5" />}
+            ? <CheckCircle2 size={22} className="text-[var(--ff-success)] mt-0.5" />
+            : <AlertCircle size={22} className="text-[var(--ff-warning)] mt-0.5" />}
           <div>
             <div className="font-mono text-[11px] uppercase tracking-widest"
-                 style={{ color: allOk ? "#00FF66" : "#FFB020" }}>
+                 style={{ color: allOk ? "var(--ff-success)" : "var(--ff-warning)" }}>
               {allOk ? "All checks pass" : "Review required"}
             </div>
-            <div className="text-sm text-zinc-300 mt-1">
+            <div className="text-sm text-[var(--ff-text)] mt-1">
               {allOk
                 ? "ffmpeg available, CORS locked to FRONTEND_URL, cookies in production mode."
                 : data.dev_mode
@@ -156,9 +156,9 @@ export default function AdminDiagnosticsPage() {
         </div>
 
         {/* Binaries */}
-        <section className="border border-zinc-800 bg-[#121212] rounded-sm p-5" data-testid="diag-binaries">
-          <h2 className="text-sm font-semibold text-white mb-3 flex items-center gap-2">
-            <Zap size={14} className="text-[#00E5FF]" /> Binaries
+        <section className="border border-[var(--ff-border)] bg-[var(--ff-surface)] rounded-sm p-5" data-testid="diag-binaries">
+          <h2 className="text-sm font-semibold text-[var(--ff-text)] mb-3 flex items-center gap-2">
+            <Zap size={14} className="text-[var(--ff-accent)]" /> Binaries
           </h2>
           <Row label="ffmpeg path" value={data.binaries.ffmpeg_path || "missing"}
                ok={!!data.binaries.ffmpeg_path} />
@@ -169,8 +169,8 @@ export default function AdminDiagnosticsPage() {
         </section>
 
         {/* Security */}
-        <section className="border border-zinc-800 bg-[#121212] rounded-sm p-5" data-testid="diag-security">
-          <h2 className="text-sm font-semibold text-white mb-3 flex items-center gap-2">
+        <section className="border border-[var(--ff-border)] bg-[var(--ff-surface)] rounded-sm p-5" data-testid="diag-security">
+          <h2 className="text-sm font-semibold text-[var(--ff-text)] mb-3 flex items-center gap-2">
             <Shield size={14} className="text-[#7B61FF]" /> Security
           </h2>
           <Row label="DEV_MODE" value={data.dev_mode ? "true" : "false"} ok={!data.dev_mode} />
@@ -184,9 +184,9 @@ export default function AdminDiagnosticsPage() {
         </section>
 
         {/* Providers */}
-        <section className="border border-zinc-800 bg-[#121212] rounded-sm p-5" data-testid="diag-providers">
-          <h2 className="text-sm font-semibold text-white mb-3 flex items-center gap-2">
-            <Database size={14} className="text-[#FFB020]" /> Providers
+        <section className="border border-[var(--ff-border)] bg-[var(--ff-surface)] rounded-sm p-5" data-testid="diag-providers">
+          <h2 className="text-sm font-semibold text-[var(--ff-text)] mb-3 flex items-center gap-2">
+            <Database size={14} className="text-[var(--ff-warning)]" /> Providers
           </h2>
           {Object.entries(data.providers).map(([key, p]) => (
             <Row
@@ -198,15 +198,15 @@ export default function AdminDiagnosticsPage() {
                     className="font-mono text-[10px] uppercase tracking-widest px-1.5 py-0.5 rounded-sm border"
                     style={
                       p.mode === "live"
-                        ? { color: "#00FF66", background: "rgba(0,255,102,0.1)", borderColor: "#00FF66" }
+                        ? { color: "var(--ff-success)", background: "rgba(0,255,102,0.1)", borderColor: "var(--ff-success)" }
                         : p.mode === "mock"
-                        ? { color: "#FFB020", background: "rgba(255,176,32,0.1)", borderColor: "#FFB020" }
-                        : { color: "#71717A", borderColor: "#71717A" }
+                        ? { color: "var(--ff-warning)", background: "rgba(255,176,32,0.1)", borderColor: "var(--ff-warning)" }
+                        : { color: "var(--ff-text-muted)", borderColor: "var(--ff-text-muted)" }
                     }
                   >
                     {p.mode}
                   </span>
-                  <span className="font-mono text-[11px] text-zinc-500">{p.provider}{p.model ? ` · ${p.model}` : ""}</span>
+                  <span className="font-mono text-[11px] text-[var(--ff-text-dim)]">{p.provider}{p.model ? ` · ${p.model}` : ""}</span>
                 </span>
               }
             />
@@ -214,9 +214,9 @@ export default function AdminDiagnosticsPage() {
         </section>
 
         {/* Storage */}
-        <section className="border border-zinc-800 bg-[#121212] rounded-sm p-5" data-testid="diag-storage">
-          <h2 className="text-sm font-semibold text-white mb-3 flex items-center gap-2">
-            <HardDrive size={14} className="text-[#00FF66]" /> Storage
+        <section className="border border-[var(--ff-border)] bg-[var(--ff-surface)] rounded-sm p-5" data-testid="diag-storage">
+          <h2 className="text-sm font-semibold text-[var(--ff-text)] mb-3 flex items-center gap-2">
+            <HardDrive size={14} className="text-[var(--ff-success)]" /> Storage
           </h2>
           <Row label="Mode" value={
             <span className="flex items-center gap-2">
@@ -224,14 +224,14 @@ export default function AdminDiagnosticsPage() {
                 className="font-mono text-[10px] uppercase tracking-widest px-1.5 py-0.5 rounded-sm border"
                 style={
                   data.storage.mode === "object"
-                    ? { color: "#00FF66", background: "rgba(0,255,102,0.1)", borderColor: "#00FF66" }
+                    ? { color: "var(--ff-success)", background: "rgba(0,255,102,0.1)", borderColor: "var(--ff-success)" }
                     : { color: "#FFB020", background: "rgba(255,176,32,0.1)", borderColor: "#FFB020" }
                 }
               >
                 {data.storage.mode}
               </span>
               {data.storage.bucket && (
-                <span className="font-mono text-[11px] text-zinc-500">{data.storage.bucket}</span>
+                <span className="font-mono text-[11px] text-[var(--ff-text-dim)]">{data.storage.bucket}</span>
               )}
             </span>
           } ok={data.storage.mode === "object" || data.dev_mode} />
@@ -261,7 +261,7 @@ export default function AdminDiagnosticsPage() {
           <Row label="Thumbnails" value={`${fmtBytes(data.storage.thumbnails.bytes)} · ${data.storage.thumbnails.files} files`} />
           <Row label="Audio" value={`${fmtBytes(data.storage.audio.bytes)} · ${data.storage.audio.files} files`} />
           {data.storage.warning && (
-            <div className="mt-3 px-3 py-2 border border-[#FFB020]/30 bg-[#FFB020]/5 rounded-sm font-mono text-[10px] text-[#FFB020] uppercase tracking-widest">
+            <div className="mt-3 px-3 py-2 border border-[#FFB020]/30 bg-[#FFB020]/5 rounded-sm font-mono text-[10px] text-[var(--ff-warning)] uppercase tracking-widest">
               {data.storage.warning}
             </div>
           )}
@@ -269,15 +269,15 @@ export default function AdminDiagnosticsPage() {
 
         {/* Render queue + counts */}
         <section className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div className="border border-zinc-800 bg-[#121212] rounded-sm p-5" data-testid="diag-render">
-            <h2 className="text-sm font-semibold text-white mb-3">Render queue</h2>
+          <div className="border border-[var(--ff-border)] bg-[var(--ff-surface)] rounded-sm p-5" data-testid="diag-render">
+            <h2 className="text-sm font-semibold text-[var(--ff-text)] mb-3">Render queue</h2>
             <Row label="Active jobs" value={String(data.render_queue.active_jobs)} />
             <Row label="Concurrency" value={data.render_queue.concurrency} />
             <Row label="Lock" value={data.render_queue.lock} />
             <Row label="Timeout" value={`${data.render_queue.timeout_seconds}s`} />
           </div>
-          <div className="border border-zinc-800 bg-[#121212] rounded-sm p-5" data-testid="diag-counts">
-            <h2 className="text-sm font-semibold text-white mb-3">Data</h2>
+          <div className="border border-[var(--ff-border)] bg-[var(--ff-surface)] rounded-sm p-5" data-testid="diag-counts">
+            <h2 className="text-sm font-semibold text-[var(--ff-text)] mb-3">Data</h2>
             <Row label="Users" value={String(data.data_counts.users)} />
             <Row label="Projects" value={String(data.data_counts.projects)} />
           </div>

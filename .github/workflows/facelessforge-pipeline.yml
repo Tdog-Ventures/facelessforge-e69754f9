@@ -46,6 +46,16 @@ jobs:
           python -m pytest -q \
             backend/tests/test_stock_query_compaction.py \
             backend/tests/test_visual_selection_gate.py \
+            backend/tests/test_security_headers_and_lock_bounds.py \
+            backend/tests/test_provider_resilience.py \
+            backend/tests/test_production_secrets.py \
+            backend/tests/test_content_authenticity_no_silent_fallback.py \
+            backend/tests/test_topology_and_oauth_isolation.py \
+            backend/tests/test_longform_correctness.py \
+            backend/tests/test_longform_async_nonblocking.py \
+            backend/tests/test_origin_footage_regression.py \
+            backend/tests/test_video_qa.py \
+            backend/tests/test_longform_ffmpeg_inputs.py \
             backend/tests/test_generation_integrity.py \
             backend/tests/test_auto_attach_assets.py \
             backend/tests/test_asset_commit_fencing.py \

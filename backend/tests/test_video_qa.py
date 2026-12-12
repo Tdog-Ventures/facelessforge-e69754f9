@@ -192,6 +192,15 @@ def test_provider_failure_is_recorded_as_a_fail_closed_qa_result(tmp_path: Path,
     assert result["escalation_reason"] == "qa_stage_error"
 
 
+def test_missing_vision_evaluator_blocks_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video")
+    monkeypatch.setattr(video_qa, "_run_media_command", _fake_media_commands(tmp_path))
+    result = video_qa.run_video_qa(video, "render-1", tmp_path / "qa", visual_evaluator=None)
+    assert result["release_eligible"] is False
+    assert result["escalation_reason"] == "visual_evaluator_not_configured"
+
+
 def test_mutation_outside_allow_list_is_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     video = tmp_path / "source.mp4"
     video.write_bytes(b"video")

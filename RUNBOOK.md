@@ -13,9 +13,13 @@
    docker compose -f /opt/facelessforge/deploy/docker-compose.facelessforge.yml up -d --force-recreate --no-deps facelessforge-app
    ```
 
-3. **Env file:** The stack reads `/opt/facelessforge/deploy/.env.facelessforge` (not `.env`). Update secrets there.
+3. **Single source of truth (AUD-07):**
+   - **Code:** All production builds must come from a clean commit on `Tdog-Ventures/Faceless-Forge` `main` (run `scripts/reconcile_source_of_truth.sh` before deploying). Never patch inside the running container without committing back to `main`.
+   - **Runtime:** Docker container `facelessforge-app` on `127.0.0.1:7001` is the sole authoritative runtime. Legacy host `facelessforge.service` (port `8081`) is retired and must remain disabled/masked (`deploy.sh --retire-legacy-systemd`).
+   - **Env file:** Use the single vault file `/opt/ethinx/deployment/secrets-vault/facelessforge-deploy.env` (`root:root`, `0600`) via `FACELESSFORGE_ENV_FILE`.
+   - **Caddy reload:** Always validate first with `caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile` before running `caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile` (or `deploy.sh --reload-caddy`).
 
-4. **Secret rotation:** After changing `.env.facelessforge`, recreate the app with `--no-deps`.
+4. **Secret rotation:** After updating the vault env file, recreate `facelessforge-app` with `--no-deps` (see `patches/AUD-03-runbook.md`).
 
 5. **Rollback:** If app is unhealthy after recreate, restore `.env.facelessforge.pre-fix` and recreate app only.
 

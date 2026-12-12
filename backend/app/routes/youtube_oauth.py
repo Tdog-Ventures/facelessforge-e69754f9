@@ -42,11 +42,7 @@ logger = logging.getLogger("facelessforge.youtube_oauth")
 
 router = APIRouter(prefix="/api/youtube-oauth", tags=["youtube-oauth"])
 
-SCOPES = [
-    "https://www.googleapis.com/auth/youtube.upload",
-    "https://www.googleapis.com/auth/youtube",
-    "https://www.googleapis.com/auth/youtube.readonly",
-]
+SCOPES = ["https://www.googleapis.com/auth/youtube"]
 REDIRECT_PATH = "/api/youtube-oauth/callback"
 JWT_ALGO = "HS256"
 DEFAULT_TENANT_KEY = "default"
@@ -443,7 +439,8 @@ async def youtube_disconnect(
 
 class AutoPublishRequest(BaseModel):
     tenant_id: str
-    video_url: str
+    render_job_id: Optional[str] = None
+    video_url: Optional[str] = None
     title: str
     description: Optional[str] = ""
     tags: Optional[list[str]] = None
@@ -468,10 +465,17 @@ async def youtube_auto_publish(body: AutoPublishRequest):
     Refreshes access_token, uploads latest video to tenant's connected channel.
     Requires X-Internal-Secret header (or service_token in body) for sovereignty.
     """
-    from fastapi import Request as Req
-    # Note: we can't easily inject Request here without changing signature, use body.service_token
-    if not _verify_service_token(body.service_token):
+    from ..db import get_db
+    from ..publishing_access import require_publishable_render, verified_local_render_path
+    if not _env("FORGE_INTERNAL_SECRET") or not _verify_service_token(body.service_token):
         raise HTTPException(status_code=401, detail="Invalid service token")
+    db = get_db()
+    job = await db.render_jobs.find_one({"id": body.render_job_id}, {"_id": 0}) if body.render_job_id else None
+    require_publishable_render(job)
+    project = await db.projects.find_one({"id": job["project_id"]}, {"_id": 0})
+    if not project or body.tenant_id not in (project.get("tenant_id"), project.get("user_id")):
+        raise HTTPException(status_code=403, detail="Render does not belong to the connected tenant")
+    master_path = await verified_local_render_path(db, job)
     r_client = _redis_client()
     if r_client is None:
         raise HTTPException(status_code=503, detail="Redis unavailable")
@@ -490,22 +494,6 @@ async def youtube_auto_publish(body: AutoPublishRequest):
     if not access_token:
         return {"ok": False, "reason": "refresh_failed", "tenant_id": body.tenant_id}
     r_client.hset(_key(body.tenant_id), mapping={"access_token": access_token, "expires_at": _now()})
-    # Download video to temp
-    import httpx, tempfile
-    tmp_path = Path(tempfile.gettempdir()) / f"forge_{body.tenant_id}_{secrets.token_hex(6)}.mp4"
-    try:
-        async with httpx.AsyncClient(timeout=300, follow_redirects=True) as client:
-            async with client.stream("GET", body.video_url) as resp:
-                if resp.status_code != 200:
-                    return {"ok": False, "reason": "video_download_failed", "status": resp.status_code}
-                with tmp_path.open("wb") as fh:
-                    async for chunk in resp.aiter_bytes(1024 * 1024):
-                        fh.write(chunk)
-    except Exception as e:
-        logger.warning("YouTube auto-publish download failed: %s", e)
-        return {"ok": False, "reason": f"video_download_error: {e}"}
-    if tmp_path.stat().st_size == 0:
-        return {"ok": False, "reason": "empty_video_file"}
     # Upload via google-api-python-client
     try:
         from google.oauth2.credentials import Credentials
@@ -534,14 +522,14 @@ async def youtube_auto_publish(body: AutoPublishRequest):
                 "selfDeclaredMadeForKids": False,
             },
         }
-        media = MediaFileUpload(str(tmp_path), mimetype="video/mp4", resumable=True, chunksize=1024 * 1024 * 4)
+        media = MediaFileUpload(str(master_path), mimetype="video/mp4", resumable=True, chunksize=1024 * 1024 * 4)
         req = service.videos().insert(part="snippet,status", body=body_payload, media_body=media)
         resp = None
         while resp is None:
             status, resp = req.next_chunk()
         youtube_video_id = (resp or {}).get("id")
         youtube_url = f"https://www.youtube.com/watch?v={youtube_video_id}"
-        r_client.hset(_key(body.tenant_id), mapping={"last_publish_at": _now(), "last_youtube_id": youtube_video_id, "last_video_url": body.video_url})
+        r_client.hset(_key(body.tenant_id), mapping={"last_publish_at": _now(), "last_youtube_id": youtube_video_id})
         # Gotify log
         try:
             from app.ops_telemetry import log_to_gotify  # type: ignore
@@ -563,8 +551,3 @@ async def youtube_auto_publish(body: AutoPublishRequest):
     except Exception as e:
         logger.exception("YOUTUBE_AUTO_PUBLISH failed: %s", e)
         return {"ok": False, "reason": f"upload_failed: {e}"}
-    finally:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except Exception:
-            pass

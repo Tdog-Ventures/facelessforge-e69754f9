@@ -326,7 +326,8 @@ async def _ensure_assets_and_render(project: dict) -> dict:
     # Thumbnail: generate concepts + images, auto-select
     try:
         script = await db.scripts.find_one({"project_id": pid}, {"_id": 0})
-        concepts = await gen_generate_thumbnail_concepts(project, script or {})
+        metadata = await db.metadata_packages.find_one({"project_id": pid}, {"_id": 0})
+        concepts = await gen_generate_thumbnail_concepts(project, script or {}, metadata)
         for c in concepts[:2]:
             await db.assets.insert_one({"id": str(uuid.uuid4()), "project_id": pid, "asset_type": "thumbnail_concept", "brief": c, "status": "ready", "created_at": _now(), "updated_at": _now()})
         # Try generate image with timeout
@@ -334,11 +335,12 @@ async def _ensure_assets_and_render(project: dict) -> dict:
             try:
                 thumb_brief = concepts[0]
                 try:
-                    imgs = await asyncio.wait_for(thumb_images.generate_thumbnail_images(project, thumb_brief, variants=1, project_id=pid), timeout=15)
+                    batch = await asyncio.wait_for(thumb_images.generate_thumbnail_images(project, thumb_brief, variants=1, project_id=pid), timeout=15)
+                    imgs = getattr(batch, "images", batch)
                 except asyncio.TimeoutError:
                     logger.debug("thumbnail image timeout")
                     imgs = []
-                for img in imgs[:1]:
+                for img in list(imgs)[:1]:
                     img["created_at"] = _now()
                     img["updated_at"] = _now()
                     img["status"] = "selected"
@@ -412,10 +414,10 @@ async def _ensure_assets_and_render(project: dict) -> dict:
         if (_now() - start).total_seconds() > timeout:
             raise TimeoutError(f"render exceeded {timeout}s project={pid} status={st}")
 
-async def gen_generate_thumbnail_concepts(project: dict, script: dict):
+async def gen_generate_thumbnail_concepts(project: dict, script: dict, metadata: dict = None):
     from .. import generation as gen
     try:
-        return await gen.generate_thumbnail_concepts(project, script)
+        return await gen.generate_thumbnail_concepts(project, script, metadata)
     except Exception:
         return [{"thumbnail_title_text": project.get("topic", "")[:40], "visual_composition": "cinematic", "emotion_angle": "curiosity", "background_idea": "gradient", "subject_focal_point": "center", "colour_direction": "teal", "click_trigger": "How?", "image_prompt": project.get("topic", "")[:120]}]
 
@@ -438,7 +440,7 @@ async def _youtube_upload(project: dict) -> dict:
     from ..routes.youtube import _resolve_video_path, _get_youtube_credentials
     import uuid as _uuid
     db = get_db()
-    from ..publishing_access import ensure_operator_project
+    from ..publishing_access import ensure_operator_project, verified_local_render_path
     await ensure_operator_project(project)
     meta = await db.metadata_packages.find_one({"project_id": project["id"]}, {"_id": 0})
     title = ((meta or {}).get("selected_title") or project.get("name") or project.get("topic") or "Untitled")[:95]
@@ -449,23 +451,11 @@ async def _youtube_upload(project: dict) -> dict:
     if forge_link not in description:
         description = f"{description}\n\nCreate your own faceless videos at {forge_link}"
     tags = (meta or {}).get("tags") or ["faceless", "AI"]
-    import asyncio as _asyncio, tempfile as _tmp, urllib.request as _ur
+    import asyncio as _asyncio
     if os.environ.get("YOUTUBE_MOCK", "false").lower() == "true":
         raise RuntimeError("YOUTUBE_MOCK=true: mock uploads are disabled in the forge pipeline")
     rj = await db.render_jobs.find_one({"project_id": project["id"], "status": {"$in": ["completed", "COMPLETED"]}}, {"_id": 0}, sort=[("created_at", -1)])
-    if not rj:
-        raise RuntimeError("no completed render job for project")
-    video_path = None
-    dl_tmp = None
-    lp = rj.get("output_path")
-    if lp and Path(lp).exists():
-        video_path = Path(lp)
-    elif str(rj.get("output_url") or "").startswith("http"):
-        dl_tmp = Path(_tmp.gettempdir()) / f"forge_{project['id']}.mp4"
-        def _dl():
-            _ur.urlretrieve(rj["output_url"], str(dl_tmp))
-        await _asyncio.to_thread(_dl)
-        video_path = dl_tmp
+    video_path = await verified_local_render_path(db, rj)
     if not video_path or not video_path.exists() or video_path.stat().st_size < 100000:
         raise RuntimeError("rendered video missing or too small to upload")
     creds = _get_youtube_credentials()
@@ -496,8 +486,6 @@ async def _youtube_upload(project: dict) -> dict:
         raise RuntimeError("YouTube upload failed - mock IDs forbidden per BOOT.md HARD RULE 3")
     youtube_url = f"https://www.youtube.com/watch?v={youtube_video_id}"
     is_mock = False
-    if dl_tmp:
-        dl_tmp.unlink(missing_ok=True)
 
     # forge_runs per spec
     run_doc = {

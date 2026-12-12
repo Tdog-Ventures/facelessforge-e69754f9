@@ -174,6 +174,10 @@ def test_expired_lease_cannot_transfer_inside_mutation_or_compensation(monkeypat
 def test_manual_attach_is_fenced_at_insert_boundary(monkeypatch):
     db = _db(assets=[_stock("original", "old", "Original selection")])
     monkeypatch.setattr(api_routes, "get_db", lambda: db)
+    async def accept(candidates, *_args, **_kwargs):
+        return ([{**candidates[0], "visual_relevance": {"accepted": True, "score": 90},
+                  "relevance_score": 90, "relevance_reason": "fixture"}], [])
+    monkeypatch.setattr(api_routes, "select_footage_candidates", accept)
     transferred = []
 
     async def transfer_before_barrier(query, update):

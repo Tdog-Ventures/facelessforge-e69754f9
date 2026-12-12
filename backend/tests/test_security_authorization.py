@@ -97,12 +97,20 @@ async def test_external_key_reads_own_job(monkeypatch):
     monkeypatch.setenv('EXTERNAL_RENDER_API_KEY', 'test-key')
     db = SimpleNamespace(
         users=SimpleNamespace(find_one=AsyncMock(return_value={'id': 'system', 'is_external_system': True})),
-        render_jobs=SimpleNamespace(find_one=AsyncMock(return_value={'id': 'job-system', 'project_id': 'p', 'status': 'completed', 'output_url': 'https://cdn.example/video.mp4'})),
+        render_jobs=SimpleNamespace(find_one=AsyncMock(return_value={
+            'id': 'job-system', 'project_id': 'p', 'status': 'completed',
+            'output_url': 'https://cdn.example/video.mp4', 'release_eligible': True,
+            'video_qa': {'status': 'PASS', 'release_eligible': True, 'qa_passes': 1},
+        })),
         projects=SimpleNamespace(find_one=AsyncMock(return_value={'id': 'p', 'user_id': 'system', 'external_source': 'external'})),
     )
     monkeypatch.setattr(external_api, 'get_db', lambda: db)
     result = await external_api.external_render_status('job-system', 'test-key')
     assert result.video_url == 'https://cdn.example/video.mp4'
+    db.render_jobs.find_one.return_value['video_qa']['qa_passes'] = 0
+    result = await external_api.external_render_status('job-system', 'test-key')
+    assert result.status == 'qa_pending'
+    assert result.video_url is None
 
 
 @pytest.mark.parametrize('source', ['', '   ', '\t\n'])

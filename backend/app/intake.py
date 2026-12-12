@@ -3,15 +3,17 @@ Intake orchestrator — chains the full pipeline behind one call.
 Reuses the real endpoint functions from routes.py so behavior stays identical
 to clicking through the UI manually; only the sequencing is new.
 """
+import json
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import JSONResponse
 
 from .auth import get_current_user
 from .db import get_db
 from .models import ProjectCreate, AutoAttachRequest, GenerateThumbnailImagesRequest, GenerateVoiceoverRequest
 from .render import queue_render
-from .routes import (
+from .routes.api import (
     create_project,
     generate_script_endpoint,
     generate_scenes_endpoint,
@@ -22,10 +24,29 @@ from .routes import (
     generate_full_voiceover,
     select_voiceover,
     auto_attach_assets,
+    await_attach_operation,
 )
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+
+def _attach_operation_id(resp) -> str:
+    """Operation id from a 202 auto-attach answer (a JSONResponse).
+
+    A replayed, already-completed run answers inline as a dict: nothing to
+    wait for, so the id is empty.
+    """
+    if isinstance(resp, dict):
+        return ""
+    try:
+        payload = json.loads(resp.body.decode())
+    except Exception:
+        payload = {}
+    operation_id = payload.get("operation_id") if isinstance(payload, dict) else None
+    if not operation_id:
+        raise HTTPException(status_code=500, detail="Auto-attach did not return an operation to follow")
+    return operation_id
 
 
 @router.post("/intake")
@@ -37,7 +58,17 @@ async def intake(body: ProjectCreate, user=Depends(get_current_user)):
         await generate_script_endpoint(project_id, user=user)
         await generate_scenes_endpoint(project_id, user=user)
         await generate_metadata_endpoint(project_id, user=user)
-        await auto_attach_assets(project_id, AutoAttachRequest(), user=user)
+        attach_resp = await auto_attach_assets(project_id, AutoAttachRequest(), user=user)
+        # The endpoint answers 202 and runs the attach in the background; the
+        # pipeline must not render until the clips actually exist.
+        attach_op_id = _attach_operation_id(attach_resp)
+        if attach_op_id:
+            attach_op = await await_attach_operation(attach_op_id)
+            if attach_op.get("status") == "failed" and attach_op.get("error") is not None:
+                detail = attach_op["error"]
+                if isinstance(detail, dict) and detail.get("code") == "credits_exhausted":
+                    raise HTTPException(status_code=402, detail=detail)
+                raise HTTPException(status_code=500, detail=detail if isinstance(detail, str) else str(detail))
 
         # Thumbnails: generate concepts, render one image, select it.
         await generate_thumbnails_endpoint(project_id, user=user)

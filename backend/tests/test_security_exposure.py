@@ -60,10 +60,12 @@ async def test_production_reset_never_returns_token(monkeypatch):
 @pytest.mark.asyncio
 async def test_youtube_provider_exception_never_leaks_secret(monkeypatch, caplog):
     import app.db
+    from app import publishing_access
     from app.adapters.posters import youtube as adapter
     from app.routes import youtube
     monkeypatch.setattr(app.db, 'get_db', lambda: SimpleNamespace(users=SimpleNamespace(find_one=AsyncMock(return_value={'role': 'admin'}))))
     monkeypatch.setattr(adapter, 'rate_limit_check', lambda *a: (True, 5))
+    monkeypatch.setattr(publishing_access, 'verified_local_render_path', AsyncMock(return_value=Path('/tmp/fake-render.mp4')))
     monkeypatch.setenv('YOUTUBE_REFRESH_TOKEN', 'configured')
     reached = []
     def credentials():
@@ -71,7 +73,10 @@ async def test_youtube_provider_exception_never_leaks_secret(monkeypatch, caplog
         raise RuntimeError('refresh_token=DO_NOT_DISCLOSE')
     monkeypatch.setattr(youtube, '_get_youtube_credentials', credentials)
     with pytest.raises(RuntimeError) as error:
-        await adapter.YoutubePoster().post({'id': 'p', 'user_id': 'admin', 'name': 'Video'}, '', {'duration': 60}, 'admin')
+        await adapter.YoutubePoster().post(
+            {'id': 'p', 'user_id': 'admin', 'name': 'Video'}, '', {'duration': 60}, 'admin',
+            render_job={'id': 'job-1', 'project_id': 'p'},
+        )
     assert reached
     assert 'DO_NOT_DISCLOSE' not in str(error.value)
     assert 'DO_NOT_DISCLOSE' not in caplog.text
@@ -82,6 +87,7 @@ def test_external_upload_provider_error_is_not_echoed(monkeypatch, caplog):
     # distinctive secret; it must not surface in logs or the persisted job error.
     import asyncio
     from app import external_api
+    from app import publishing_access
     from app.routes import youtube as _youtube_mod
     SECRET = 'SECRET_REFRESH_TOKEN_DO_NOT_DISCLOSE'
 
@@ -141,7 +147,7 @@ def test_external_upload_provider_error_is_not_echoed(monkeypatch, caplog):
 
     reached = []
     monkeypatch.setattr(_youtube_mod, '_get_youtube_credentials', lambda: BoomCreds())
-    monkeypatch.setattr(_youtube_mod, '_resolve_video_path', lambda pid: Path('/tmp/fake-render.mp4'))
+    monkeypatch.setattr(publishing_access, 'verified_local_render_path', AsyncMock(return_value=Path('/tmp/fake-render.mp4')))
     monkeypatch.setenv('EXTERNAL_RENDER_ENABLED', 'true')
     monkeypatch.setenv('EXTERNAL_RENDER_API_KEY', 'test-key')
 
@@ -160,7 +166,10 @@ def test_external_upload_provider_error_is_not_echoed(monkeypatch, caplog):
         return None
 
     async def _completed_job(_q, _p=None):
-        return {'id': 'job-1', 'status': 'completed'}
+        return {
+            'id': 'job-1', 'status': 'completed', 'release_eligible': True,
+            'video_qa': {'status': 'PASS', 'release_eligible': True, 'qa_passes': 1},
+        }
 
     async def _run():
         original_sleep = asyncio.sleep

@@ -165,6 +165,74 @@ def _vertex_response_config(types: Any) -> Any:
     )
 
 
+
+def _gemini_api_key_evaluator() -> VisionEvaluator | None:
+    """Frame QA through the Gemini API key. Production stays on Vertex unless this is selected."""
+    key = (os.getenv("GOOGLE_GENAI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+    if not key:
+        return None
+    model = (
+        os.getenv("VIDEO_QA_GEMINI_MODEL")
+        or os.getenv("DIRECTOR_GEMINI_MODEL")
+        or "gemini-3.8-flash"
+    ).strip() or "gemini-3.8-flash"
+
+    def evaluate_gemini(video_id: str, frames: list[dict[str, Any]]) -> Any:
+        from . import api_limits
+        if not api_limits.paid_call_permitted():
+            raise VisualContractError("Gemini visual evaluation is not authorised")
+        from google import genai
+        from google.genai import types
+
+        prompt = (
+            "Inspect these sampled video frames for visual-quality problems. "
+            "The first few seconds are an intro title card: the footage there is "
+            "deliberately darkened with an overlay so the title text is readable. "
+            "Do not flag the intro's lower brightness as an exposure defect, and do "
+            "not treat the intro-to-scene cut as an exposure shift within one shot. "
+            "Flag genuinely black, frozen, or unrelated footage anywhere in the video. "
+            "Return only a JSON object with no extra keys: "
+            "schema_version (string), video_id (string), status (\"PASS\" or \"FAIL\"), "
+            "score (integer 0-100), frames_analyzed (integer), and issues (array). "
+            f"Use video_id {video_id!r}, schema_version {SCHEMA_VERSION!r}, and frames_analyzed {len(frames)}. "
+            "Set status to PASS and issues to [] only when the frames form a coherent watchable video. "
+            "A PASS result must not contain issues. A FAIL result needs at least one issue object with "
+            "issue_id, category, severity (low, medium, high, or critical), confidence from 0 to 1, "
+            "timestamp_start, timestamp_end, frame_refs (array of strings), element, observation, "
+            "expected, measured (object), and remediation (object with action, target, property, "
+            "and recommended_value). "
+            "score is an integer from 0 to 100."
+        )
+        parts: list[Any] = [prompt]
+        for frame in frames:
+            image_path = frame.get("path")
+            if not image_path:
+                raise VisualContractError("frame metadata lacks an evaluator image path")
+            parts.append(f"{frame['frame_ref']} at {frame['timestamp']}s")
+            parts.append(types.Part.from_bytes(data=Path(image_path).read_bytes(), mime_type="image/png"))
+        client = genai.Client(api_key=key)
+        api_limits.record_paid_call()
+        try:
+            # The API-key client rejects response_schema values that contain
+            # additionalProperties. JSON is checked by validate_visual_result.
+            response = client.models.generate_content(
+                model=model,
+                contents=parts,
+                config=types.GenerateContentConfig(
+                    temperature=0,
+                    response_mime_type="application/json",
+                ),
+            )
+        except Exception as exc:
+            raise VisualContractError(f"Gemini visual evaluation failed: {type(exc).__name__}") from exc
+        text = (getattr(response, "text", None) or "").strip()
+        if not text:
+            raise VisualContractError("Gemini returned no textual visual-QA response")
+        return text
+
+    return evaluate_gemini
+
+
 def configured_vision_evaluator() -> VisionEvaluator | None:
     """Return the production Vertex AI vision evaluator, if configured.
 
@@ -173,6 +241,8 @@ def configured_vision_evaluator() -> VisionEvaluator | None:
     time; an unavailable credential is intentionally a release-blocking error.
     """
     provider = os.getenv("VIDEO_QA_PROVIDER", "vertex_ai").strip().lower()
+    if provider in {"gemini", "google_genai", "genai"}:
+        return _gemini_api_key_evaluator()
     if provider not in {"vertex", "vertex_ai"}:
         return None
 
@@ -184,7 +254,12 @@ def configured_vision_evaluator() -> VisionEvaluator | None:
 
     prompt = (
         "Inspect these sampled video frames for visual-quality issues. Return only JSON that "
-        "conforms to the supplied response schema. Mark PASS only when there are no issues."
+        "conforms to the supplied response schema. Mark PASS only when there are no issues. "
+        "The first few seconds are an intro title card: the footage there is deliberately "
+        "darkened with an overlay so the title text is readable. Do not flag the intro's "
+        "lower brightness as an exposure defect, and do not treat the intro-to-scene cut as "
+        "an exposure shift within one shot. Flag genuinely black, frozen, or unrelated "
+        "footage anywhere in the video."
     )
 
     def evaluate_vertex_gemini(video_id: str, frames: list[dict[str, Any]]) -> Any:
@@ -437,14 +512,12 @@ def _run_one_pass(
             return {"status": "FAIL", "reason": "deterministic_qa_failed"}, None
         frames = extract_sampled_frames(video_path, artifacts.root / "frames", deterministic["duration_seconds"])
         if evaluator is None:
-            # No visual evaluator configured (e.g., no Vertex credentials in dev/test).
-            # Deterministic technical QA (probe + audio) is sufficient for release eligibility.
-            # Visual QA is optional when evaluator is unavailable.
-            artifacts.write_json("visual_findings.json", {"status": "PASS", "reason": "visual_evaluator_not_configured", "frames_analyzed": len(frames)})
-            return {"status": "PASS", "reason": "deterministic_only", "frames_analyzed": len(frames)}, None
+            result = {"status": "FAIL", "reason": "visual_evaluator_not_configured", "frames_analyzed": 0}
+            artifacts.write_json("visual_findings.json", result)
+            return result, None
         visual = validate_visual_result(evaluator(video_id, frames), video_id=video_id, frame_count=len(frames))
         artifacts.write_json("visual_findings.json", visual.model_dump(mode="json"))
-        return {"status": visual.status, "reason": "visual_qa", "frames_analyzed": len(frames)}, visual
+        return {"status": visual.status, "reason": "visual_qa", "frames_analyzed": len(frames), "score": visual.score}, visual
     except VideoQAError as exc:
         artifacts.write_json("visual_findings.json", {"status": "FAIL", "error": str(exc)})
         return {"status": "FAIL", "reason": "qa_stage_error", "error": str(exc)}, None
@@ -521,7 +594,11 @@ def run_video_qa(
         "video_id": video_id,
         "status": final_status,
         "release_eligible": state.release_eligible and final_status == "PASS",
-        "qa_passes": attempts,
+        # qa_passes is a COUNT (publishing_access requires int >= 1); the
+        # per-attempt detail lives under "attempts". Previously this was the
+        # raw attempts list, so a real vision PASS could never count.
+        "qa_passes": sum(1 for a in attempts if a.get("status") == "PASS"),
+        "attempts": attempts,
         "escalation_reason": escalation_reason,
     }
     artifacts.write_json("final_result.json", final)

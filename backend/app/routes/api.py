@@ -4,17 +4,19 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import logging
 import math
 import re
 import os
+import time
 import uuid
 import zipfile
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, Body, UploadFile, File, Form
-from fastapi.responses import RedirectResponse, StreamingResponse, PlainTextResponse
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, Body, UploadFile, File, Form, BackgroundTasks
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse, PlainTextResponse
 
 from ..auth import (
     hash_password, verify_password,
@@ -22,7 +24,7 @@ from ..auth import (
     set_auth_cookies, clear_auth_cookies, get_current_user, require_roles,
 )
 from ..db import get_db
-from ..publishing_access import ensure_operator
+from ..publishing_access import ensure_operator, require_publishable_render
 from pydantic import BaseModel, Field
 
 from ..models import (
@@ -38,16 +40,22 @@ except Exception:
     check_credits = None  # fallback if billing not yet patched
 from ..scoring import quality_score, quality_label, compute_project_status, scenes_to_csv
 from ..grounding import CLIENT_VISUAL_TYPES
-from ..timing import build_timing_status, narration_fits_budget
+from ..timing import build_timing_status, narration_fits_budget, suggest_fitted_duration
 from ..grounding import commercial_project_errors
-from ..storage import resolve_delivery_url
+from ..storage import resolve_asset_url, resolve_delivery_url
+logger = logging.getLogger("facelessforge.routes")
 from .. import generation as gen
 from .. import stock as stock_service
 from .. import thumbnail_images as thumb_images
 from ..asset_dedupe import filter_distinct_titles
-from ..asset_relevance import relevant_candidates
-from ..scene_terms import compact_stock_query
-from .. import asset_commit, project_lease
+from ..asset_relevance import relevant_candidates, select_footage_candidates
+from ..scene_terms import (
+    PER_TERM_JUDGE_BUDGET, broaden_stock_queries, clips_to_find, compact_stock_query,
+    distinct_downloadable_clips, holds_cover, min_distinct_clips, plan_hold_durations,
+    scene_judge_cap, stock_query_tiers,
+)
+from .. import api_limits, asset_commit, project_lease
+from ..content_revision import revisions_match
 
 
 router = APIRouter(prefix="/api")
@@ -178,6 +186,24 @@ def _ser(doc: dict) -> dict:
     return doc
 
 
+def _asset_payload(asset: dict | None) -> dict | None:
+    """Serialize an asset with a preview URL that works right now.
+
+    Voiceovers, thumbnails, music and client uploads stored in R2 keep a
+    presigned URL on the document. That URL expires. Replace it in the
+    response from ``storage_key`` and leave the stored document alone.
+    """
+    if not asset:
+        return asset
+    payload = _ser(asset)
+    fresh = resolve_asset_url(asset)
+    if fresh:
+        payload["preview_url"] = fresh
+        if payload.get("url"):
+            payload["url"] = fresh
+    return payload
+
+
 def _render_job_payload(job: dict | None) -> dict | None:
     """Serialize a render job with a URL that is usable right now.
 
@@ -187,10 +213,30 @@ def _render_job_payload(job: dict | None) -> dict | None:
     if not job:
         return None
     payload = _ser(job)
+    payload["ready_for_delivery"] = render_service.has_visual_release_evidence(job)
     delivery_url = resolve_delivery_url(job)
     if delivery_url:
         payload["output_url"] = delivery_url
     return payload
+
+
+def _output_frame(project: dict | None, job: dict | None) -> dict:
+    """Pixel size for a finished render. The job's aspect wins, then the project's.
+
+    Missing both stays 16:9 so older landscape exports keep their recorded size.
+    """
+    aspect = (job or {}).get("aspect_ratio") or (project or {}).get("aspect_ratio")
+    if aspect not in ("9:16", "1:1", "16:9"):
+        aspect = "16:9"
+    width, height = render_service.get_dims(aspect)
+    return {"aspect_ratio": aspect, "width": width, "height": height}
+
+
+def _download_filename(project: dict | None) -> str:
+    """Build a friendly, header-safe MP4 filename from the project name."""
+    raw = (project or {}).get("name") or "facelessforge"
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._-")[:80]
+    return f"{stem or 'facelessforge'}.mp4"
 
 
 def _ensure_project_access(project: dict, user: dict, *, write: bool = False):
@@ -393,6 +439,11 @@ async def _attach_project_view(db, project: dict) -> dict:
         has_script=bool(script), has_scenes=bool(scenes), has_metadata=bool(metadata),
         has_assets=bool(assets), render_status=(render_job or {}).get("status"),
     )
+    if status == "COMPLETED" and (
+        render_job.get("release_eligible") is False
+        or (render_job.get("video_qa") or {}).get("qa_passes") == 0
+    ):
+        status = "QA_PENDING"
     if status != project.get("status"):
         await db.projects.update_one({"id": project["id"]}, {"$set": {"status": status, "updated_at": _now()}})
         project["status"] = status
@@ -419,9 +470,9 @@ async def _attach_project_view(db, project: dict) -> dict:
         "script": _ser(script) if script else None,
         "scenes": sorted([_ser(s) for s in scenes], key=lambda s: s.get("scene_number", 0)),
         "metadata": _ser(metadata) if metadata else None,
-        "assets": [_ser(a) for a in assets],
+        "assets": [_asset_payload(a) for a in assets],
         "render_job": _render_job_payload(render_job),
-        "music_asset": _ser(selected_music) if selected_music else None,
+        "music_asset": _asset_payload(selected_music) if selected_music else None,
         "share": _share_payload(project),
         "timing": timing,
     }
@@ -712,19 +763,34 @@ async def generate_script_endpoint(project_id: str, user=Depends(get_current_use
     db = get_db()
     project = await db.projects.find_one({"id": project_id}, {"_id": 0})
     _ensure_project_access(project, user, write=True)
+    expected_revision = int(project.get("content_revision") or 0)
     data = await gen.generate_script(project)
+    existing_script = await db.scripts.find_one({"project_id": project_id}, {"_id": 0})
+    old_text = " ".join(str((existing_script or {}).get("full_script") or "").split())
+    new_text = " ".join(str((data or {}).get("full_script") or "").split())
+    invalidated: dict = {}
     doc = {
-        "id": str(uuid.uuid4()),
+        "id": (existing_script or {}).get("id") or str(uuid.uuid4()),
         "project_id": project_id,
         **data,
         "source": "ai_generated",
-        "created_at": _now(),
+        "created_at": (existing_script or {}).get("created_at") or _now(),
         "updated_at": _now(),
     }
-    await db.scripts.replace_one({"project_id": project_id}, doc, upsert=True)
+    if existing_script and old_text != new_text:
+        invalidated = await _publish_script_change(
+            db, project, project_id, document=doc, expected_revision=expected_revision,
+        )
+    else:
+        if existing_script and "content_revision" in existing_script:
+            doc["content_revision"] = int(existing_script.get("content_revision") or 0)
+        else:
+            doc["content_revision"] = expected_revision
+        await _replace_script_if_current(db, project_id, doc, expected_revision=expected_revision)
     await _log_cost(db, project_id, "script", tokens=max(500, (data.get("word_count", 0) or 0) * 2), cost=0.08)
     await db.projects.update_one({"id": project_id}, {"$set": {"estimated_cost": float(project.get("estimated_cost", 0)) + 0.08, "updated_at": _now()}})
-    return await _attach_project_view(db, await db.projects.find_one({"id": project_id}, {"_id": 0}))
+    view = await _attach_project_view(db, await db.projects.find_one({"id": project_id}, {"_id": 0}))
+    return _script_invalidation_view(view, invalidated)
 
 
 @router.post("/projects/{project_id}/generate-scenes")
@@ -737,18 +803,20 @@ async def generate_scenes_endpoint(project_id: str, request: Request, user=Depen
     script = await db.scripts.find_one({"project_id": project_id}, {"_id": 0})
     if not script:
         raise HTTPException(status_code=400, detail="Generate a script before scenes")
-    # Check preserveSceneCount flag from body (regeneration must preserve count)
+    if not revisions_match(project, script):
+        raise HTTPException(status_code=409, detail="Script and derived scenes are not one revision. Retry after the script change finishes.")
+    expected_revision = int(script.get("content_revision") if "content_revision" in script else project.get("content_revision") or 0)
+    # preserveSceneCount is accepted and ignored. Scene count follows the
+    # selected narration budget; telling the client the old count was kept was a lie.
     try:
         body = await request.json()
-        preserve = bool(body.get("preserveSceneCount"))
     except Exception:
-        preserve = False
-    # If preserve and scenes already exist and target_duration unchanged, we will let generation lock handle it (it already locks to ceil)
-    # But log for audit
-    if preserve:
-        existing = await db.scenes.count_documents({"project_id": project_id})
-        logger = __import__("logging").getLogger("facelessforge.routes")
-        logger.info("Regenerating scenes preserve count project=%s existing=%s target=%s", project_id, existing, project.get("target_duration"))
+        body = {}
+    if isinstance(body, dict) and body.get("preserveSceneCount"):
+        __import__("logging").getLogger("facelessforge.routes").info(
+            "preserveSceneCount ignored; scene count follows target duration project=%s target=%s",
+            project_id, project.get("target_duration"),
+        )
     try:
         scenes = await gen.generate_scene_plan(project, script)
     except Exception as e:  # noqa: BLE001
@@ -758,13 +826,49 @@ async def generate_scenes_endpoint(project_id: str, request: Request, user=Depen
     for sc in scenes:
         sc["id"] = str(uuid.uuid4())
         sc["project_id"] = project_id
+        sc["content_revision"] = expected_revision
         sc["created_at"] = _now()
         sc["updated_at"] = _now()
-    await db.scenes.delete_many({"project_id": project_id})
-    if scenes:
-        await db.scenes.insert_many([dict(sc) for sc in scenes])
+    await _commit_scene_plan(db, project_id, scenes, expected_revision)
     await _log_cost(db, project_id, "scenes", tokens=len(scenes) * 200, cost=0.06)
     await db.projects.update_one({"id": project_id}, {"$set": {"estimated_cost": float(project.get("estimated_cost", 0)) + 0.06, "updated_at": _now()}})
+    return await _attach_project_view(db, await db.projects.find_one({"id": project_id}, {"_id": 0}))
+
+
+@router.post("/projects/{project_id}/scenes/repair-timeline")
+async def repair_scene_timeline(project_id: str, user=Depends(get_current_user)):
+    """Make stored scene ranges contiguous from their durations.
+
+    Does not change the selected target duration, narration text, or call a provider.
+    """
+    from .. import render as render_service
+    from ..timing import contiguous_timeline_from_durations
+
+    db = get_db()
+    project = await db.projects.find_one({"id": project_id}, {"_id": 0})
+    _ensure_project_access(project, user, write=True)
+    if user["role"] == "viewer":
+        raise HTTPException(status_code=403, detail="Viewer cannot repair scene timing")
+    if await render_service.is_render_active(project_id):
+        raise HTTPException(status_code=409, detail="A render is in progress for this project.")
+    scenes = await db.scenes.find({"project_id": project_id}, {"_id": 0}).sort("scene_number", 1).to_list(500)
+    repaired = contiguous_timeline_from_durations(scenes)
+    now = _now()
+    for scene in repaired:
+        if not scene.get("id"):
+            continue
+        await db.scenes.update_one(
+            {"id": scene["id"], "project_id": project_id},
+            {"$set": {
+                "start_time": scene["start_time"],
+                "end_time": scene["end_time"],
+                "duration": scene["duration"],
+                "start_frame": scene["start_frame"],
+                "end_frame": scene["end_frame"],
+                "duration_frames": scene["duration_frames"],
+                "updated_at": now,
+            }},
+        )
     return await _attach_project_view(db, await db.projects.find_one({"id": project_id}, {"_id": 0}))
 
 
@@ -848,6 +952,9 @@ async def generate_metadata_endpoint(project_id: str, user=Depends(get_current_u
     if not script:
         raise HTTPException(status_code=400, detail="Generate a script before metadata")
     data = await gen.generate_metadata(project, script, scenes)
+    data["chapters"] = gen.normalize_chapters(data.get("chapters"))
+    if not data["chapters"]:
+        data["chapters"] = gen.chapters_from_scenes(scenes)
     doc = {
         "id": str(uuid.uuid4()),
         "project_id": project_id,
@@ -861,7 +968,7 @@ async def generate_metadata_endpoint(project_id: str, user=Depends(get_current_u
 
     # Auto-create thumbnail briefs
     try:
-        concepts = await gen.generate_thumbnail_concepts(project, script)
+        concepts = await gen.generate_thumbnail_concepts(project, script, data)
         await db.assets.delete_many({"project_id": project_id, "asset_type": "thumbnail_concept"})
         for concept in concepts:
             await db.assets.insert_one({
@@ -885,7 +992,8 @@ async def generate_thumbnails_endpoint(project_id: str, user=Depends(get_current
     project = await db.projects.find_one({"id": project_id}, {"_id": 0})
     _ensure_project_access(project, user, write=True)
     script = await db.scripts.find_one({"project_id": project_id}, {"_id": 0}) or {}
-    concepts = await gen.generate_thumbnail_concepts(project, script)
+    metadata = await db.metadata_packages.find_one({"project_id": project_id}, {"_id": 0})
+    concepts = await gen.generate_thumbnail_concepts(project, script, metadata)
     # Upsert as assets (type=thumbnail_concept)
     await db.assets.delete_many({"project_id": project_id, "asset_type": "thumbnail_concept"})
     for i, c in enumerate(concepts, start=1):
@@ -907,8 +1015,16 @@ async def generate_thumbnails_endpoint(project_id: str, user=Depends(get_current
     return await _attach_project_view(db, await db.projects.find_one({"id": project_id}, {"_id": 0}))
 
 
+@router.post("/projects/{project_id}/render/validate")
 @router.post("/projects/{project_id}/render")
 async def prepare_render(project_id: str, user=Depends(get_current_user)):
+    """Validate render prerequisites only — this endpoint never renders.
+
+    Canonical path is /render/validate; /render is kept as a legacy alias.
+    The validation record it writes is NOT a render job: it carries no
+    output_path and is never marked COMPLETED. Real renders go through
+    POST /projects/{project_id}/render/start (or /render/full).
+    """
     db = get_db()
     project = await db.projects.find_one({"id": project_id}, {"_id": 0})
     _ensure_project_access(project, user, write=True)
@@ -941,14 +1057,14 @@ async def prepare_render(project_id: str, user=Depends(get_current_user)):
         await db.render_jobs.insert_one(job)
         return await _attach_project_view(db, await db.projects.find_one({"id": project_id}, {"_id": 0}))
 
-    status = "COMPLETED" if assets else "READY_TO_RENDER"
     job = {
         "id": job_id,
         "project_id": project_id,
-        "status": status,
-        "progress": 100 if status == "COMPLETED" else 80,
-        "current_step": "ready_to_render" if status == "READY_TO_RENDER" else "completed",
-        "output_path": f"/exports/{project_id}.package.json",
+        "kind": "validation",
+        "status": "READY_TO_RENDER",
+        "progress": 80,
+        "current_step": "ready_to_render",
+        "output_path": None,
         "error_message": None,
         "started_at": _now(),
         "completed_at": _now(),
@@ -976,8 +1092,8 @@ async def update_script(project_id: str, body: ScriptUpdate, user=Depends(get_cu
     if "full_script" in patch:
         import re as _re
         cleaned = (patch["full_script"] or "").replace("\x00", "").strip()
-        if len(cleaned) > 20000:
-            raise HTTPException(status_code=422, detail="Script exceeds 20000 characters")
+        if len(cleaned) > 60000:
+            raise HTTPException(status_code=422, detail="Script exceeds 60000 characters")
         words = len(_re.findall(r"\b\w+\b", cleaned))
         existing = await db.scripts.find_one({"project_id": project_id}, {"_id": 0})
         if not existing:
@@ -1004,42 +1120,300 @@ async def update_script(project_id: str, body: ScriptUpdate, user=Depends(get_cu
         patch["source"] = source
     patch["updated_at"] = _now()
     invalidated: dict = {}
+    script_changed = False
+    previous_script = None
     if "full_script" in patch:
-        existing = await db.scripts.find_one({"project_id": project_id}, {"_id": 0})
-        old_text = " ".join(str((existing or {}).get("full_script") or "").split())
+        previous_script = await db.scripts.find_one({"project_id": project_id}, {"_id": 0})
+        previous_text = " ".join(str((previous_script or {}).get("full_script") or "").split())
         new_text = " ".join(str(patch["full_script"] or "").split())
-        if existing and old_text != new_text:
-            # Material change: dependent drafts derived from the old script go
-            # stale (scenes, metadata, thumbnail briefs, voiceover audio).
-            # The old hook/beats/CTA must not survive as claims the new script
-            # no longer supports; callers may still send replacements explicitly.
+        script_changed = bool(previous_script) and previous_text != new_text
+        if script_changed:
+            # Dependent drafts quote the old script. Clear hook fields in the
+            # same write; delete those drafts only after the write succeeds.
             patch.setdefault("selected_hook", "")
             patch.setdefault("cta_block", "")
             patch.setdefault("retention_beats", [])
-            # History is preserved: render_jobs / master MP4 rows are never touched.
-            scenes_res = await db.scenes.delete_many({"project_id": project_id})
-            meta_res = await db.metadata_packages.delete_many({"project_id": project_id})
-            assets_res = await db.assets.delete_many({
-                "project_id": project_id,
-                "asset_type": {"$in": ["stock_video", "stock_image", "thumbnail_concept", "voiceover_audio"]},
-            })
-            await db.projects.update_one(
-                {"id": project_id},
-                {"$set": {"selected_voiceover_asset_id": None, "updated_at": _now()},
-                 "$unset": {"voice_fit": ""}},
-            )
-            project["selected_voiceover_asset_id"] = None
-            invalidated = {
-                "scenes": getattr(scenes_res, "deleted_count", 0),
-                "metadata": getattr(meta_res, "deleted_count", 0),
-                "assets": getattr(assets_res, "deleted_count", 0),
-            }
-    await db.scripts.update_one(
-        {"project_id": project_id},
-        {"$set": patch, "$setOnInsert": {"id": str(uuid.uuid4()), "project_id": project_id, "created_at": _now()}},
-        upsert=True,
-    )
+    if "full_script" not in patch:
+        previous_script = await db.scripts.find_one({"project_id": project_id}, {"_id": 0})
+    expected_revision = int(project.get("content_revision") or 0)
+    if script_changed:
+        invalidated = await _publish_script_change(
+            db, project, project_id, patch=patch, expected_revision=expected_revision,
+        )
+    elif previous_script is not None and not revisions_match(project, previous_script):
+        await _finish_open_revision(db, project, project_id)
+        await db.scripts.update_one(
+            {"project_id": project_id},
+            {"$set": patch},
+        )
+    else:
+        await db.scripts.update_one(
+            {"project_id": project_id},
+            {"$set": patch, "$setOnInsert": {"id": str(uuid.uuid4()), "project_id": project_id, "created_at": _now()}},
+            upsert=True,
+        )
     view = await _attach_project_view(db, project)
+    return _script_invalidation_view(view, invalidated)
+
+
+async def _content_leases(db, project_id: str):
+    """Hold render and asset leases for the whole script publish.
+
+    Render submission and stock attachment take these same leases, so they
+    cannot read a new script beside old scenes.
+    """
+    render_lease = await project_lease.acquire(
+        db, project_id, project_lease.RENDER_LEASE, ttl_seconds=project_lease.RENDER_LEASE_TTL_SECONDS,
+    )
+    if render_lease is None:
+        raise HTTPException(status_code=409, detail="A render is being submitted; retry the script change.")
+    asset_lease = await project_lease.acquire(
+        db, project_id, project_lease.ASSET_LEASE, ttl_seconds=project_lease.ASSET_LEASE_TTL_SECONDS,
+    )
+    if asset_lease is None:
+        await project_lease.release(db, render_lease)
+        raise HTTPException(
+            status_code=409,
+            detail="Assets are being attached; retry the script change before replacing dependent drafts.",
+        )
+    return render_lease, asset_lease
+
+
+async def _clear_script_derivatives(db, project: dict, project_id: str) -> dict:
+    """Unassign client uploads and delete generated drafts. Caller holds the leases."""
+    client_types = sorted(CLIENT_VISUAL_TYPES | {"brand_logo"})
+    await db.assets.update_many(
+        {"project_id": project_id, "asset_type": {"$in": client_types}},
+        {"$set": {"scene_id": None, "updated_at": _now()}},
+    )
+    scenes_res = await db.scenes.delete_many({"project_id": project_id})
+    meta_res = await db.metadata_packages.delete_many({"project_id": project_id})
+    assets_res = await db.assets.delete_many({
+        "project_id": project_id,
+        "asset_type": {"$in": [
+            "stock_video", "stock_image", "thumbnail_concept",
+            "voiceover_audio", "generated_thumbnail",
+        ]},
+    })
+    return {
+        "scenes": getattr(scenes_res, "deleted_count", 0),
+        "metadata": getattr(meta_res, "deleted_count", 0),
+        "assets": getattr(assets_res, "deleted_count", 0),
+    }
+
+
+_STALE_SCRIPT = "The script changed while this was being prepared. The newer script was kept."
+
+
+def _seen_revision(doc: Optional[dict]) -> int:
+    return int((doc or {}).get("content_revision") or 0)
+
+
+def _script_revision(script: Optional[dict], fallback: int) -> int:
+    if script and "content_revision" in script:
+        return int(script.get("content_revision") or 0)
+    return fallback
+
+
+def _lease_guard(render_lease, asset_lease) -> dict:
+    return {**render_lease.guard(), **asset_lease.guard()}
+
+
+async def _replace_script_if_current(db, project_id: str, document: dict, *, expected_revision: int) -> None:
+    """Write a script that does not change narration, without dropping its revision.
+
+    Refuses when the published revision moved. A newer edit is left in place.
+    """
+    render_lease, asset_lease = await _content_leases(db, project_id)
+    try:
+        async def mutate(fenced):
+            fresh = await fenced.projects.find_one({"id": project_id}, {"_id": 0})
+            script = await fenced.scripts.find_one({"project_id": project_id}, {"_id": 0})
+            if fresh is None or _seen_revision(fresh) != int(expected_revision):
+                raise HTTPException(status_code=409, detail=_STALE_SCRIPT)
+            if script and "content_revision" in script and _script_revision(script, expected_revision) != int(expected_revision):
+                raise HTTPException(status_code=409, detail=_STALE_SCRIPT)
+            stored = dict(document)
+            stored["content_revision"] = _script_revision(script, expected_revision)
+            await fenced.scripts.replace_one({"project_id": project_id}, stored, upsert=True)
+
+        await asset_commit.run(db, asset_lease, mutate)
+    finally:
+        await project_lease.release(db, asset_lease)
+        await project_lease.release(db, render_lease)
+
+
+async def _commit_scene_plan(db, project_id: str, scenes: list, expected_revision: int) -> None:
+    """Store a scene plan only while it still belongs to the script it was built from."""
+    render_lease, asset_lease = await _content_leases(db, project_id)
+    try:
+        async def mutate(fenced):
+            fresh = await fenced.projects.find_one({"id": project_id}, {"_id": 0})
+            script = await fenced.scripts.find_one({"project_id": project_id}, {"_id": 0})
+            if fresh is None or _seen_revision(fresh) != int(expected_revision) or not revisions_match(fresh, script):
+                raise HTTPException(
+                    status_code=409,
+                    detail="The script changed while scenes were being planned. The newer script was kept.",
+                )
+            if _script_revision(script, expected_revision) != int(expected_revision):
+                raise HTTPException(
+                    status_code=409,
+                    detail="The script changed while scenes were being planned. The newer script was kept.",
+                )
+            await fenced.scenes.delete_many({"project_id": project_id})
+            if scenes:
+                await fenced.scenes.insert_many([dict(scene) for scene in scenes])
+            owned = await fenced.projects.update_one(
+                {"id": project_id, **_lease_guard(render_lease, asset_lease)},
+                {"$set": {"scene_plan_revision": int(expected_revision), "updated_at": _now()}},
+            )
+            if getattr(owned, "matched_count", 0) != 1:
+                raise HTTPException(status_code=409, detail="Scene planning lost its lease. Generate scenes again.")
+
+        await asset_commit.run(db, asset_lease, mutate)
+    finally:
+        await project_lease.release(db, asset_lease)
+        await project_lease.release(db, render_lease)
+
+
+async def _finish_open_revision(db, project: dict, project_id: str) -> None:
+    """Close a publish that stored the script and then stopped.
+
+    The script document already on disk stays. If the only problem is a missing
+    revision stamp, that stamp is restored and drafts are kept. A real interrupted
+    publish clears derived drafts, then the project revision catches up.
+    """
+    render_lease, asset_lease = await _content_leases(db, project_id)
+    try:
+        async def mutate(fenced):
+            fresh = await fenced.projects.find_one({"id": project_id}, {"_id": 0}) or {}
+            script = await fenced.scripts.find_one({"project_id": project_id}, {"_id": 0})
+            if revisions_match(fresh, script):
+                return
+            project_rev = _seen_revision(fresh)
+            derivatives = fresh.get("derivatives_revision")
+            derivatives_match = derivatives is None or int(derivatives) == project_rev
+            if script and "content_revision" not in script and fresh.get("content_consistent") is not False and derivatives_match:
+                await fenced.scripts.update_one(
+                    {"project_id": project_id},
+                    {"$set": {"content_revision": project_rev}},
+                )
+                project["content_revision"] = project_rev
+                project["content_consistent"] = True
+                return
+            if script and "content_revision" in script:
+                revision = int(script.get("content_revision") or 0)
+            else:
+                revision = project_rev
+                if script is not None:
+                    await fenced.scripts.update_one(
+                        {"project_id": project_id},
+                        {"$set": {"content_revision": revision}},
+                    )
+            await _clear_script_derivatives(fenced, project, project_id)
+            owned = await fenced.projects.update_one(
+                {"id": project_id, **_lease_guard(render_lease, asset_lease)},
+                {"$set": {
+                    "content_revision": revision,
+                    "derivatives_revision": revision,
+                    "content_consistent": True,
+                    "selected_voiceover_asset_id": None,
+                    "selected_thumbnail_asset_id": None,
+                    "updated_at": _now(),
+                }, "$unset": {"voice_fit": ""}},
+            )
+            if getattr(owned, "matched_count", 0) != 1:
+                raise HTTPException(status_code=409, detail="Script recovery lost its lease. Save the script again.")
+            project["content_revision"] = revision
+            project["derivatives_revision"] = revision
+            project["content_consistent"] = True
+            project["selected_voiceover_asset_id"] = None
+            project["selected_thumbnail_asset_id"] = None
+            project.pop("voice_fit", None)
+
+        await asset_commit.run(db, asset_lease, mutate)
+    finally:
+        await project_lease.release(db, asset_lease)
+        await project_lease.release(db, render_lease)
+
+
+async def _publish_script_change(
+    db, project: dict, project_id: str, *, document: dict = None, patch: dict = None, expected_revision: int,
+) -> dict:
+    """Store a new script and drop old drafts before either is visible together.
+
+    The caller passes the revision it read before any slow work. Under the
+    asset-commit barrier that revision is compared again. A newer script is
+    kept and this result is refused. Lease expiry cannot let another publisher
+    in until the barrier is released, and every project write also requires
+    the lease tokens captured for this attempt.
+    """
+    from .. import render as render_service
+
+    render_lease, asset_lease = await _content_leases(db, project_id)
+    try:
+        active_render = await db.render_jobs.find_one(
+            {"project_id": project_id, "status": {"$in": list(render_service.ACTIVE_RENDER_STATUS_VALUES)}},
+            {"_id": 0, "id": 1},
+        )
+        if active_render:
+            raise HTTPException(status_code=409, detail="A render is in progress; the script change was not kept.")
+
+        async def mutate(fenced):
+            fresh = await fenced.projects.find_one({"id": project_id}, {"_id": 0})
+            script = await fenced.scripts.find_one({"project_id": project_id}, {"_id": 0})
+            if fresh is None or _seen_revision(fresh) != int(expected_revision):
+                raise HTTPException(status_code=409, detail=_STALE_SCRIPT)
+            if script and "content_revision" in script and _script_revision(script, expected_revision) != int(expected_revision):
+                raise HTTPException(status_code=409, detail=_STALE_SCRIPT)
+            new_rev = int(expected_revision) + 1
+            if document is not None:
+                stored = dict(document)
+                stored["content_revision"] = new_rev
+                await fenced.scripts.replace_one({"project_id": project_id}, stored, upsert=True)
+            else:
+                stored_patch = dict(patch or {})
+                stored_patch["content_revision"] = new_rev
+                await fenced.scripts.update_one(
+                    {"project_id": project_id},
+                    {"$set": stored_patch, "$setOnInsert": {"id": str(uuid.uuid4()), "project_id": project_id, "created_at": _now()}},
+                    upsert=True,
+                )
+            owned = await fenced.projects.update_one(
+                {"id": project_id, **_lease_guard(render_lease, asset_lease)},
+                {"$set": {"content_consistent": False, "updated_at": _now()}},
+            )
+            if getattr(owned, "matched_count", 0) != 1:
+                raise HTTPException(status_code=409, detail="Script publish lost its lease. Save the script again to finish.")
+            invalidated = await _clear_script_derivatives(fenced, project, project_id)
+            published = await fenced.projects.update_one(
+                {"id": project_id, **_lease_guard(render_lease, asset_lease)},
+                {"$set": {
+                    "content_revision": new_rev,
+                    "derivatives_revision": new_rev,
+                    "content_consistent": True,
+                    "selected_voiceover_asset_id": None,
+                    "selected_thumbnail_asset_id": None,
+                    "updated_at": _now(),
+                }, "$unset": {"voice_fit": ""}},
+            )
+            if getattr(published, "matched_count", 0) != 1:
+                raise HTTPException(status_code=409, detail="Script publish lost its lease. Save the script again to finish.")
+            project["content_revision"] = new_rev
+            project["derivatives_revision"] = new_rev
+            project["content_consistent"] = True
+            project["selected_voiceover_asset_id"] = None
+            project["selected_thumbnail_asset_id"] = None
+            project.pop("voice_fit", None)
+            return invalidated
+
+        return await asset_commit.run(db, asset_lease, mutate)
+    finally:
+        await project_lease.release(db, asset_lease)
+        await project_lease.release(db, render_lease)
+
+
+def _script_invalidation_view(view: dict, invalidated: dict) -> dict:
     if invalidated and any(invalidated.values()):
         view["script_invalidated"] = invalidated
         view["script_notice"] = (
@@ -1055,6 +1429,9 @@ async def update_metadata(project_id: str, body: MetadataUpdate, user=Depends(ge
     project = await db.projects.find_one({"id": project_id}, {"_id": 0})
     _ensure_project_access(project, user, write=True)
     patch = {k: v for k, v in body.model_dump(exclude_unset=True).items() if v is not None}
+    if "chapters" in patch:
+        from ..generation import normalize_chapters
+        patch["chapters"] = normalize_chapters(patch.get("chapters"))
     patch["updated_at"] = _now()
     await db.metadata_packages.update_one({"project_id": project_id}, {"$set": patch})
     return await _attach_project_view(db, project)
@@ -1351,7 +1728,7 @@ async def update_asset_status(project_id: str, asset_id: str, body: AssetStatusU
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="Asset not found")
     asset = await db.assets.find_one({"id": asset_id, "project_id": project_id}, {"_id": 0})
-    return _ser(asset)
+    return _asset_payload(asset)
 
 
 # ============================ STOCK / PEXELS ============================
@@ -1448,6 +1825,22 @@ async def find_scene_assets(project_id: str, scene_id: str, body: FindAssetsRequ
     return await stock_service.search_stock(query, body.media_type, body.per_page)
 
 
+async def _asset_update_busy_detail(db, project_id: str) -> str:
+    """409 detail for a busy asset lease that names the running operation,
+    so a long auto-attach is distinguishable from a stuck lock."""
+    base = "Another asset update is running for this project; retry shortly."
+    try:
+        op = await db.asset_operations.find_one(
+            {"_id": {"$regex": f"^{project_id}:"}, "status": "running"},
+            {"_id": 1},
+        )
+        if op:
+            return f"{base} (running operation {op.get('_id')})"
+    except Exception:  # noqa: BLE001 - never break the 409 path
+        pass
+    return base
+
+
 @router.post("/projects/{project_id}/scenes/{scene_id}/attach-asset")
 async def attach_scene_asset(project_id: str, scene_id: str, body: StockAttachRequest, user=Depends(get_current_user)):
     db = get_db()
@@ -1461,11 +1854,47 @@ async def attach_scene_asset(project_id: str, scene_id: str, body: StockAttachRe
     if not scene:
         raise HTTPException(status_code=404, detail="Scene not found")
 
+    # This endpoint is used by the normal UI after find-assets. Provider search
+    # results are candidates, not relevance evidence: inspect the actual media
+    # before it can enter a renderable scene. This closes the manual/UI bypass
+    # that accepted client-supplied query tags for unrelated footage.
+    candidate = {
+        "source": body.source,
+        "external_id": body.external_id,
+        "title": body.title,
+        "name": body.title,
+        "media_type": body.media_type,
+        "asset_type": body.media_type,
+        "preview_url": body.preview_url,
+        "source_url": body.source_url,
+        "download_url": body.download_url,
+        "attribution_name": body.attribution_name,
+        "attribution_url": body.attribution_url,
+        "width": body.width,
+        "height": body.height,
+        "duration": body.duration,
+        "tags": body.tags or [],
+        "query": body.query,
+    }
+    inspection_scene = {
+        **scene,
+        "_target_aspect": project.get("aspect_ratio") or "9:16",
+        "_project_context": " | ".join(str(project.get(k) or "") for k in ("niche", "topic", "structured_brief")),
+    }
+    scene_query = _build_scene_stock_query(scene, project)
+    accepted, rejected = await select_footage_candidates([candidate], inspection_scene, scene_query, needed=1)
+    if not accepted:
+        reason = "irrelevant_or_unverified"
+        if rejected and isinstance(rejected[0], dict):
+            reason = str(rejected[0].get("relevance_reason") or rejected[0].get("reject_reason") or reason)
+        raise HTTPException(status_code=422, detail=f"Footage relevance check failed: {reason[:120]}")
+    verified_candidate = accepted[0]
+
     lease = await project_lease.acquire(
         db, project_id, project_lease.ASSET_LEASE, ttl_seconds=project_lease.ASSET_LEASE_TTL_SECONDS,
     )
     if lease is None:
-        raise HTTPException(status_code=409, detail="Another asset update is running for this project; retry shortly.")
+        raise HTTPException(status_code=409, detail=await _asset_update_busy_detail(db, project_id))
     async def commit(db):
         # Idempotency: reject duplicates by (project_id, scene_id, external_id, source)
         existing = await db.assets.find_one({
@@ -1491,9 +1920,17 @@ async def attach_scene_asset(project_id: str, scene_id: str, body: StockAttachRe
             "download_url": body.download_url,
             "attribution_name": body.attribution_name,
             "attribution_url": body.attribution_url,
-            "width": body.width,
-            "height": body.height,
+            "width": verified_candidate.get("width"),
+            "height": verified_candidate.get("height"),
             "duration": body.duration,
+            "probed_duration": verified_candidate.get("probed_duration"),
+            "file_size": verified_candidate.get("file_size"),
+            "visual_relevance": verified_candidate.get("visual_relevance"),
+            "relevance_score": verified_candidate.get("relevance_score"),
+            "relevance_reason": verified_candidate.get("relevance_reason"),
+            "inspection_aspect": inspection_scene["_target_aspect"],
+            "matched_query": scene_query,
+            "inspected_timestamps": verified_candidate.get("inspected_timestamps"),
             "tags": body.tags or [],
             "query": body.query,
             "status": "attached",
@@ -1533,22 +1970,9 @@ async def attach_scene_asset(project_id: str, scene_id: str, body: StockAttachRe
         await project_lease.release(db, lease)
     # Archive licence at acquisition (Agent 3 spec: rights_registry + filesystem)
     try:
-        await db.rights_registry.insert_one({
-            "id": str(uuid.uuid4()),
-            "project_id": project_id,
-            "scene_id": scene_id,
-            "asset_id": doc["id"],
-            "external_id": body.external_id,
-            "source": body.source,
-            "source_url": body.source_url,
-            "download_url": body.download_url,
-            "license": "pexels" if body.source == "pexels" else body.source,
-            "attribution_name": body.attribution_name,
-            "attribution_url": body.attribution_url,
-            "archive_license": True,
-            "acquired_at": _now().isoformat(),
-            "acquired_by": user["id"],
-        })
+        await _record_stock_rights(
+            db, project_id=project_id, scene_id=scene_id, doc=doc, user_id=user["id"],
+        )
         # filesystem archive
         import pathlib as _pl
         lic_dir = _pl.Path("/opt/facelessforge/licenses") / project_id
@@ -1562,6 +1986,44 @@ async def attach_scene_asset(project_id: str, scene_id: str, body: StockAttachRe
     except Exception:
         pass
     return _ser(doc)
+
+
+def _stock_licence(doc: dict) -> str:
+    source = str(doc.get("source") or "").strip()
+    explicit = str(doc.get("license") or doc.get("licence") or "").strip()
+    if explicit:
+        return explicit
+    if source == "pexels":
+        return "pexels"
+    return source or "stock"
+
+
+async def _record_stock_rights(db, *, project_id: str, scene_id: str, doc: dict, user_id: str) -> None:
+    """Record acquisition rights. A ledger failure must not roll back the attachment."""
+    licence = _stock_licence(doc)
+    record = {
+        "id": str(uuid.uuid4()),
+        "project_id": project_id,
+        "scene_id": scene_id,
+        "asset_id": doc.get("id"),
+        "external_id": doc.get("external_id"),
+        "source": doc.get("source"),
+        "source_url": doc.get("source_url"),
+        "download_url": doc.get("download_url"),
+        "license": licence,
+        "licence": licence,
+        "attribution_name": doc.get("attribution_name"),
+        "attribution_url": doc.get("attribution_url"),
+        "archive_license": True,
+        "acquired_at": _now().isoformat(),
+        "acquired_by": user_id,
+    }
+    try:
+        await db.rights_registry.insert_one(record)
+    except Exception:
+        __import__("logging").getLogger("facelessforge.routes").warning(
+            "rights registry insert failed project=%s asset=%s", project_id, doc.get("id"), exc_info=True,
+        )
 
 
 # ---- Auto-attach 3-second rule: 10 assets per 30s scene ----
@@ -1756,8 +2218,187 @@ async def _debit_scene(db, *, store: dict, user_id: str, asset_ids: list, reason
     return charged
 
 
-def _auto_stock_query(project: dict, scene: dict) -> str:
-    return _build_scene_stock_query(scene, project)
+def _auto_stock_query(project: dict, scene: dict, override: str | None = None) -> str:
+    return _build_scene_stock_query(scene, project, override=override)
+
+
+# Reasons whose clips must not be downloaded or judged again on a resume.
+_STOCK_SKIP_AGAIN = frozenset({
+    "vision_rejected", "vision_failed", "probe_failed", "download_failed",
+    "frame_unavailable", "unusable", "irrelevant_or_unverified", "near_duplicate",
+    "rejected", "no_relevant_stock",
+})
+# Page / fetch / judge / paid-call ceilings now come from
+# backend/app/api_limits.py (FF_MAX_* env vars) and are enforced by the
+# per-operation OperationBudget bound in auto_attach_assets().
+
+
+def _remember_stock(known: set[str], item: dict, *, title: bool = False) -> None:
+    for field in ("external_id", "preview_url"):
+        value = item.get(field)
+        if value:
+            known.add(str(value))
+    if title:
+        label = str(item.get("title") or item.get("name") or "").strip().casefold()
+        if label:
+            known.add("title:" + label)
+
+
+def _stock_already_seen(item: dict, known: set[str]) -> bool:
+    external_id = str(item.get("external_id") or "")
+    preview = str(item.get("preview_url") or "")
+    label = str(item.get("title") or item.get("name") or "").strip().casefold()
+    if external_id and external_id in known:
+        return True
+    if preview and preview in known:
+        return True
+    return bool(label) and ("title:" + label) in known
+
+
+# --- Persistent stock clip cache -------------------------------------------
+# Every clip auto-attach fetches is cached once (source + external_id) and
+# reused first on later attaches, so the same footage is never searched or
+# paid for twice. A cached clip committed to a project is free: it was
+# already paid for when first fetched. Until the credit reset, auto-attach
+# serves from the cache only when the balance cannot cover a live search.
+STOCK_CLIP_CACHE_COLLECTION = "stock_clip_cache"
+
+_MEDIA_TYPE_ALIASES = {
+    "videos": {"video", "stock_video"},
+    "images": {"image", "photo", "stock_image", "stock_photo"},
+    "both": {"video", "stock_video", "image", "photo", "stock_image", "stock_photo"},
+}
+
+
+def _clip_media_matches(stored: object, wanted: str) -> bool:
+    """A cached clip matches the requested media type (videos/images/both)."""
+    if not stored:
+        return True
+    allowed = _MEDIA_TYPE_ALIASES.get(str(wanted or "both").lower())
+    if allowed is None:
+        return True
+    return str(stored).lower() in allowed
+
+
+def _chargeable_asset_ids(committed: list[dict]) -> list[str]:
+    """Asset ids that cost a credit: cached clips were already paid for once."""
+    return [str(d["id"]) for d in committed if d.get("id") and not d.get("cached")]
+
+
+async def _cache_stock_clip(db, item: dict, query: str | None) -> None:
+    """Record one fetched clip in the persistent cache. Never fails the caller."""
+    source = str(item.get("source") or "pexels")
+    external_id = str(item.get("external_id") or "")
+    if not external_id:
+        return
+    now = _now()
+    update: dict = {
+        "$setOnInsert": {
+            "source": source,
+            "external_id": external_id,
+            "preview_url": item.get("preview_url"),
+            "source_url": item.get("source_url"),
+            "download_url": item.get("download_url"),
+            "title": item.get("title") or item.get("name"),
+            "name": item.get("title") or item.get("name"),
+            "media_type": item.get("media_type") or item.get("asset_type"),
+            "width": item.get("width"),
+            "height": item.get("height"),
+            "duration": item.get("duration") if isinstance(item.get("duration"), (int, float)) and not isinstance(item.get("duration"), bool) else None,
+            "tags": list(item.get("tags") or []),
+            "visual_relevance": item.get("visual_relevance"),
+            "inspection_aspect": item.get("inspection_aspect"),
+            "relevance_score": item.get("relevance_score"),
+            "relevance_reason": item.get("relevance_reason"),
+            "probed_duration": item.get("probed_duration"),
+            "file_size": item.get("file_size"),
+            # NOTE: `queries` is NOT in $setOnInsert: it is grown by the
+            # $addToSet below, and Mongo rejects updating one path with two
+            # operators in a single update.
+            "first_seen_at": now,
+        },
+        "$set": {"last_used_at": now},
+    }
+    if query:
+        update["$addToSet"] = {"queries": str(query)}
+    try:
+        await db.stock_clip_cache.update_one(
+            {"source": source, "external_id": external_id}, update, upsert=True,
+        )
+    except Exception:  # noqa: BLE001 - the cache must never break an attach
+        logging.getLogger("facelessforge.routes").warning(
+            "stock clip cache write failed source=%s external_id=%s", source, external_id, exc_info=True,
+        )
+
+
+async def _cached_clips_for_terms(db, terms: list[str], exclude: set[str], limit: int, media_type: str = "both") -> list[dict]:
+    """Cached clips found under any of `terms`, most recently used first.
+
+    Matches on the stored `queries` array with plain equality, which Mongo
+    (and the in-memory test fake) evaluate as array-contains. Cached clips
+    were judged on first fetch, so they carry `_from_cache` and skip the
+    judge; the commit-time relevance filter still applies to them.
+    """
+    clean_terms = [str(t).strip() for t in (terms or []) if str(t or "").strip()]
+    if not clean_terms or limit <= 0:
+        return []
+    query: dict = {"$or": [{"queries": term} for term in clean_terms]}
+    exclude_ids = {str(e) for e in (exclude or set()) if e}
+    if exclude_ids:
+        query["external_id"] = {"$nin": sorted(exclude_ids)}
+    try:
+        docs = await db.stock_clip_cache.find(query, {"_id": 0}).sort("last_used_at", -1).to_list(limit * 4)
+    except Exception:  # noqa: BLE001 - a cache read failure degrades to live search
+        logging.getLogger("facelessforge.routes").warning("stock clip cache read failed", exc_info=True)
+        return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for doc in docs:
+        external_id = str(doc.get("external_id") or "")
+        if not external_id or external_id in seen or external_id in exclude_ids:
+            continue
+        if not _clip_media_matches(doc.get("media_type"), media_type):
+            continue
+        seen.add(external_id)
+        matched = next((t for t in clean_terms if t in (doc.get("queries") or [])), clean_terms[0])
+        out.append({
+            **{k: v for k, v in doc.items() if k not in ("queries", "first_seen_at", "last_used_at")},
+            "matched_query": matched,
+            "_found_query": matched,
+            "_from_cache": True,
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+async def _cache_covers_scene(db, *, scene: dict, project: dict, needed: int, have: int, exclude: set[str]) -> bool:
+    """True when the clip cache alone can cover a scene's remaining shortfall."""
+    shortfall = max(0, int(needed) - int(have))
+    if shortfall <= 0:
+        return True
+    query = _auto_stock_query(project, scene)
+    tiers = stock_query_tiers(scene, project, query)
+    terms = [t for tier in tiers for t in tier] or [query]
+    found = await _cached_clips_for_terms(db, terms, exclude, shortfall)
+    return len(found) >= shortfall
+
+
+async def _cache_covers_all_scenes(db, *, project: dict, scenes: list, resumed: dict, body) -> bool:
+    """True when the clip cache alone can cover every unfinished scene's shortfall."""
+    for scene in scenes:
+        scene_id = str(scene.get("id") or scene.get("_id"))
+        if (resumed.get(scene_id) or {}).get("status") in ("attached", "skipped", "partial"):
+            continue
+        duration = _get_scene_duration(scene)
+        needed = clips_to_find(duration)
+        count = await db.assets.count_documents(_stock_scene_query(project["id"], scene_id))
+        if not body.replace_existing and count >= needed:
+            continue
+        have = 0 if body.replace_existing else count
+        if not await _cache_covers_scene(db, scene=scene, project=project, needed=needed, have=have, exclude=set()):
+            return False
+    return True
 
 
 async def _asset_write(db, lease, collection, method, *args, **kwargs):
@@ -1766,66 +2407,304 @@ async def _asset_write(db, lease, collection, method, *args, **kwargs):
     return await asset_commit.run(db, lease, write)
 
 
+def _coverage_status(count: int, ideal: int) -> str:
+    """Covered footage is success. Fewer cuts than the 3-second ideal is partial."""
+    if count <= 0:
+        return "failed"
+    if count >= ideal:
+        return "attached"
+    return "partial"
+
+
+async def _retile_scene_holds(db, project_id: str, clips: list, duration: float) -> list:
+    """Give the clips we have holds that sum to the scene, never a fixed 3 seconds."""
+    ordered = sorted(clips, key=lambda clip: (clip.get("order") if clip.get("order") is not None else 0, str(clip.get("id") or "")))
+    holds = plan_hold_durations(duration, len(ordered))
+    cursor = 0.0
+    for clip, hold in zip(ordered, holds):
+        offset = round(cursor, 3)
+        clip["duration"] = hold
+        clip["start_offset"] = offset
+        clip["scene_duration"] = duration
+        await db.assets.update_one(
+            {"id": clip["id"], "project_id": project_id},
+            {"$set": {
+                "duration": hold, "start_offset": offset, "scene_duration": duration, "updated_at": _now(),
+            }},
+        )
+        cursor += hold
+    return ordered
+
+
 async def _attach_scene_stock(db, *, lease, project, scene, replace_existing, user, store,
-                              visual_titles, media_type, op_id=None):
+                              visual_titles, media_type, op_id=None, query_override: str | None = None,
+                              used_external_ids=None, cache_only: bool = False):
     """Slow lookup is revocable; the entire mutation/compensation phase is pinned."""
     originals = await db.assets.find(
         _stock_scene_query(project["id"], str(scene.get("id") or scene.get("_id"))), {"_id": 0},
     ).to_list(500)
     carried = [o for o in originals if op_id and o.get("attach_op") == op_id]
-    needed = max(1, math.ceil(_get_scene_duration(scene) / 3))
-    needs_search = not (
-        (replace_existing and carried and len(carried) == len(originals))
-        or (not replace_existing and len(originals) >= needed)
+    duration = _get_scene_duration(scene)
+    floor = min_distinct_clips(duration)
+    # One distinct shot about every 3 seconds, and never under the floor.
+    needed = max(floor, math.ceil(duration / 3))
+    have = distinct_downloadable_clips(originals)
+    blocked = {str(item) for item in (used_external_ids or set()) if item}
+    for original in originals:
+        if original.get("external_id"):
+            blocked.add(str(original.get("external_id")))
+    carried_done = (
+        replace_existing and carried and len(carried) == len(originals)
+        and distinct_downloadable_clips(carried) >= floor and len(carried) >= len(originals)
     )
+    needs_search = not (carried_done or (not replace_existing and have >= needed))
+    # A long hold, a Ken Burns repeat, or a borrowed neighbour never satisfies the floor.
+    if holds_cover(duration, originals) and have < floor:
+        needs_search = True
     result, search_error = None, None
     if needs_search:
-        remaining = needed if replace_existing else max(1, needed - len(originals))
-        per_page = min(max(remaining * 2, remaining + 5), 40)
-        query = _auto_stock_query(project, scene)
-        # Stock providers can return only one result for an over-specific query.
-        # Search alternative scene terms before accepting a partial selection.
-        # The commit phase still deduplicates, fences writers and retains old assets.
-        candidates = []
-        attempted = set()
-        fallbacks = list(scene.get("search_terms") or []) if isinstance(scene.get("search_terms"), list) else []
-        fallbacks.append(scene.get("visual_direction") or "")
-        fallbacks.append(project.get("topic") or "")
-        for term in [query, *fallbacks]:
-            term = compact_stock_query(term)
-            if not term or term.casefold() in attempted:
-                continue
-            attempted.add(term.casefold())
+        limits = api_limits.current_limits()
+        # Request volume is capped per scene; paid-call and spend caps are
+        # enforced by the shared operation budget bound in auto_attach_assets.
+        scene_budget = api_limits.OperationBudget(limits)
+        remaining = needed if replace_existing else max(1, needed - have)
+        query = _auto_stock_query(project, scene, override=query_override)
+        # One provider page is not a scene. Keep the clips already paid for,
+        # skip frames this operation already rejected, and ask for the next page
+        # until the distinct-clip floor is met or every query tier is exhausted.
+        known: set[str] = set()
+        carried_rejections: list[dict] = []
+        for asset in originals:
+            _remember_stock(known, asset)
+        # PR #33: a clip already attached elsewhere in the project is never
+        # re-judged or re-attached to this scene.
+        for external_id in blocked:
+            known.add(str(external_id))
+        scene_key = str(scene.get("id") or scene.get("_id"))
+        if op_id:
+            prior = await db.asset_operations.find_one({"_id": op_id}, {"_id": 0, "scene_results": 1})
+            previous = ((prior or {}).get("scene_results") or {}).get(scene_key) or {}
+            for detail in previous.get("details") or []:
+                if not isinstance(detail, dict):
+                    continue
+                if str(detail.get("reason") or "") not in _STOCK_SKIP_AGAIN:
+                    continue
+                carried_rejections.append(dict(detail))
+                _remember_stock(known, detail, title=True)
+        # PR #33 broadens from the specific query to shorter nouns, the topic
+        # and a generic fallback. Director/override queries enter via `query`
+        # and scene.search_terms, so both feature sets keep their queries.
+        # Round-robin every scene term (about 8 judged frames each) before
+        # escalating through broaden_stock_queries: narration, topic, generic.
+        tiers = stock_query_tiers(scene, project, query)
+        if not tiers:
+            flat = broaden_stock_queries(scene, project, query)
+            tiers = [flat] if flat else []
+        orientation = "portrait" if project.get("aspect_ratio") == "9:16" else None
+        inspect_cap = scene_judge_cap(duration, configured_cap=limits.max_judged_candidates)
+        accepted_all: list[dict] = []
+        rejected_all: list[dict] = []
+        # Cache first: clips already fetched for these terms are reused before
+        # any live search, so a re-attach never re-searches or re-pays for the
+        # same footage. Cached clips were judged on first fetch; the
+        # commit-time relevance filter still applies to them.
+        cached = await _cached_clips_for_terms(
+            db, [t for tier in tiers for t in tier], known, min(remaining, inspect_cap), media_type or "both",
+        )
+        spent = 0
+        fetches = 0
+        fetches_ok = 0
+        rate_limited = False
+        attach_deadline = time.monotonic() + project_lease.AUTO_ATTACH_MAX_WALL_SECONDS
+
+        async def _renew_attach_lease() -> bool:
+            if time.monotonic() >= attach_deadline:
+                logger.warning(
+                    "Auto-attach wall-clock cap (%ss) reached for project=%s; stopping lease renewal",
+                    project_lease.AUTO_ATTACH_MAX_WALL_SECONDS,
+                    project.get("id"),
+                )
+                return False
+            return await project_lease.renew(
+                db, lease, ttl_seconds=project_lease.ASSET_LEASE_TTL_SECONDS,
+            )
+
+        inspection_scene = {
+            **scene,
+            "_target_aspect": project.get("aspect_ratio") or "9:16",
+            "_project_context": " | ".join(str(project.get(k) or "") for k in ("niche", "topic", "structured_brief")),
+        }
+        if cached:
+            accepted_all, rejected_all = await select_footage_candidates(
+                cached, inspection_scene, query, needed=remaining, renew=_renew_attach_lease,
+            )
+            spent = len(accepted_all) + len(rejected_all)
+            for item in [*accepted_all, *rejected_all]:
+                _remember_stock(known, item, title=True)
+
+        def _judged_identity(item: dict) -> str:
+            return str(item.get("external_id") or item.get("preview_url") or item.get("title") or "")
+
+        async def _fetch_page(cursor: dict) -> bool:
+            nonlocal fetches, fetches_ok, search_error, rate_limited
+            if time.monotonic() >= attach_deadline:
+                cursor["done"] = True
+                return False
+            if cursor["done"] or cursor["page"] > limits.max_pages_per_query:
+                cursor["done"] = True
+                return False
+            if not scene_budget.take_request():
+                cursor["done"] = True
+                return False
+            if not await _renew_attach_lease():
+                cursor["done"] = True
+                return False
+            term = cursor["term"]
+            page = cursor["page"]
             try:
                 if hasattr(stock_service, "search_stock_aggregated"):
                     found = await stock_service.search_stock_aggregated(
-                        query=term, media_type="both", per_page=per_page,
-                        orientation="portrait" if project.get("aspect_ratio") == "9:16" else None,
+                        query=term, media_type=media_type or "both", per_page=40,
+                        orientation=orientation, page=page,
                     )
+                elif page > 1:
+                    found = {"results": []}
                 else:
-                    found = await stock_service.search_stock(term, "both", per_page)
-                candidates.extend((found or {}).get("results") or [])
-                # Leave headroom for duplicates already used in the scene/project.
-                if len(_dedup_by_preview(candidates)) >= remaining * 2:
-                    break
+                    found = await stock_service.search_stock(term, "both", 40)
+                fetches += 1
+                fetches_ok += 1
             except Exception as exc:  # noqa: BLE001
                 search_error = exc
-            # A stock lookup may outlive its lease. Stop issuing fallback
-            # provider requests immediately when ownership has transferred.
-            if not await project_lease.renew(
-                db, lease, ttl_seconds=project_lease.ASSET_LEASE_TTL_SECONDS,
-            ):
+                fetches += 1
+                if "rate" in str(exc).lower():
+                    rate_limited = True
+                    cursor["done"] = True
+                else:
+                    cursor["page"] += 1
+                    if cursor["page"] > limits.max_pages_per_query:
+                        cursor["done"] = True
+                return False
+            raw = [item for item in ((found or {}).get("results") or []) if isinstance(item, dict)]
+            if (found or {}).get("mock"):
+                raw = []
+            cursor["page"] += 1
+            if not raw:
+                cursor["done"] = True
+                return False
+            fresh = []
+            for item in raw:
+                if _stock_already_seen(item, known):
+                    continue
+                _remember_stock(known, item)
+                fresh.append({**item, "matched_query": term, "_found_query": term})
+            if not fresh:
+                if cursor["page"] > limits.max_pages_per_query:
+                    cursor["done"] = True
+                return False
+            cursor["pending"].extend(fresh)
+            return True
+
+        if cache_only:
+            # Cache-only run (credits cannot cover a live search until the
+            # reset): the cache seed above is the whole result; never hit
+            # live stock.
+            tiers = []
+        for tier in tiers:
+            if len(accepted_all) >= remaining or spent >= inspect_cap or rate_limited:
                 break
-        if candidates:
-            result = {"results": candidates}
+            cursors = [
+                {"term": term, "page": 1, "pending": [], "judged_pass": 0, "done": False}
+                for term in tier
+            ]
+            while len(accepted_all) < remaining and spent < inspect_cap and not rate_limited:
+                if not any(not cursor["done"] for cursor in cursors):
+                    break
+                moved = False
+                advanced = False
+                for cursor in cursors:
+                    if cursor["done"] or len(accepted_all) >= remaining or spent >= inspect_cap or rate_limited:
+                        continue
+                    if cursor["judged_pass"] >= PER_TERM_JUDGE_BUDGET:
+                        continue
+                    if not cursor["pending"]:
+                        page_before = cursor["page"]
+                        await _fetch_page(cursor)
+                        if cursor["page"] != page_before:
+                            advanced = True
+                        if not cursor["pending"]:
+                            continue
+                    room = min(
+                        PER_TERM_JUDGE_BUDGET - cursor["judged_pass"],
+                        inspect_cap - spent,
+                        len(cursor["pending"]),
+                    )
+                    if room <= 0:
+                        continue
+                    batch = cursor["pending"][:room]
+                    cursor["pending"] = cursor["pending"][room:]
+                    still = remaining - len(accepted_all)
+                    accepted, rejected = await select_footage_candidates(
+                        batch, inspection_scene, cursor["term"], needed=still, renew=_renew_attach_lease,
+                    )
+                    judged_ids = {
+                        _judged_identity(item) for item in [*accepted, *rejected] if isinstance(item, dict)
+                    }
+                    unjudged = [
+                        item for item in batch
+                        if _judged_identity(item) not in judged_ids
+                    ]
+                    if not accepted and not rejected:
+                        # Nothing was classified. Drop the batch so a judge that
+                        # returns no rows cannot spin on the same frames.
+                        unjudged = []
+                    cursor["pending"] = unjudged + cursor["pending"]
+                    judged = 0
+                    for item in accepted:
+                        judged += 1
+                        if isinstance(item, dict):
+                            _remember_stock(known, item, title=True)
+                    for item in rejected:
+                        if not isinstance(item, dict):
+                            continue
+                        _remember_stock(known, item, title=True)
+                        if item.get("reject_reason") != "unusable":
+                            judged += 1
+                    if judged == 0 and batch and not unjudged:
+                        judged = len(batch)
+                    cursor["judged_pass"] += judged
+                    spent += judged
+                    accepted_all.extend(accepted)
+                    rejected_all.extend(rejected)
+                    moved = True
+                if moved or advanced:
+                    continue
+                reopened = False
+                for cursor in cursors:
+                    if cursor["done"] or cursor["judged_pass"] < PER_TERM_JUDGE_BUDGET:
+                        continue
+                    if cursor["pending"] or cursor["page"] <= limits.max_pages_per_query:
+                        cursor["judged_pass"] = 0
+                        reopened = True
+                    else:
+                        cursor["done"] = True
+                if not reopened:
+                    break
+        if fetches_ok:
             search_error = None
+        if accepted_all or rejected_all or carried_rejections:
+            result = {
+                "results": accepted_all,
+                "rejected": rejected_all,
+                "carried_rejections": carried_rejections,
+            }
 
 
     async def commit(fenced_db):
         return await _attach_scene_stock_committing(
             fenced_db, project=project, scene=scene, replace_existing=replace_existing, user=user,
             store=store, visual_titles=visual_titles, media_type=media_type, op_id=op_id,
-            stock_result=result, search_error=search_error,
+            stock_result=result, search_error=search_error, query_override=query_override,
+            used_external_ids=used_external_ids,
         )
     return await asset_commit.run(db, lease, commit)
 
@@ -1833,6 +2712,7 @@ async def _attach_scene_stock(db, *, lease, project, scene, replace_existing, us
 async def _attach_scene_stock_committing(
     db, *, project: dict, scene: dict, replace_existing: bool, user: dict, store: dict,
     visual_titles: list, media_type: str, stock_result, search_error, op_id: Optional[str] = None,
+    query_override: str | None = None, used_external_ids: Optional[set] = None,
 ) -> dict:
     """Select and commit stock assets for one scene. Never raises for scene-level failures.
 
@@ -1846,7 +2726,8 @@ async def _attach_scene_stock_committing(
     project_id = project["id"]
     scene_id = str(scene.get("id") or scene.get("_id"))
     duration = _get_scene_duration(scene)
-    num_needed = max(1, math.ceil(duration / 3))
+    num_needed = clips_to_find(duration)
+    floor = min_distinct_clips(duration)
     outcome: dict = {
         "scene_id": scene_id, "status": "failed", "attached": 0, "charged": 0, "skipped": 0,
         "near_duplicates": 0, "details": [], "reason": None,
@@ -1870,11 +2751,16 @@ async def _attach_scene_stock_committing(
         # Replacement: every original is ours, so the earlier attempt had already removed
         # the old selection and written the whole replacement. Top-up: these rows are
         # committed attachments that stay. Either way they are paid for exactly once.
+        # Cached clips were already paid for when first fetched: they cost
+        # nothing to re-attach, so they are not debited again here either.
+        carried_chargeable = [str(o["id"]) for o in carried if o.get("id") and not o.get("cached")]
+        charged_now = 0
         try:
-            charged_now = await _debit_scene(
-                db, store=store, user_id=user["id"], asset_ids=[o["id"] for o in carried],
-                reason=f"auto-attach scene {scene.get('scene_number')} {duration}s",
-            )
+            if carried_chargeable:
+                charged_now = await _debit_scene(
+                    db, store=store, user_id=user["id"], asset_ids=carried_chargeable,
+                    reason=f"auto-attach scene {scene.get('scene_number')} {duration}s",
+                )
         except _CreditsExhausted:
             # Carried rows belong to an earlier committed attempt, and may already
             # be paid. Never delete them on a resume failure (top-up OR replacement).
@@ -1893,19 +2779,33 @@ async def _attach_scene_stock_committing(
             visual_titles.append(str(doc.get("name") or ""))
             _detail("attached", asset_id=doc["id"], order=doc.get("order"), start_offset=doc.get("start_offset"))
         outcome.update(attached=len(carried), charged=charged_now)
-        if replace_existing:
-            outcome["status"] = "attached"
+        # A finished replacement is not selected again. A top-up stops only when
+        # the scene already has enough distinct clips. A long hold does not.
+        enough_distinct = distinct_downloadable_clips(originals) >= num_needed
+        if replace_existing or enough_distinct:
+            target = carried if replace_existing else originals
+            if target and len(target) < num_needed and not holds_cover(duration, target):
+                await _retile_scene_holds(db, project_id, target, duration)
+            outcome["status"] = _coverage_status(len(target), num_needed)
+            if outcome["status"] == "partial":
+                outcome["reason"] = "stretched_holds"
+                _detail("partial", reason="stretched_holds", available=len(target), required=num_needed)
+            if used_external_ids is not None:
+                for clip in target:
+                    if clip.get("external_id"):
+                        used_external_ids.add(str(clip["external_id"]))
             return outcome
         carried_committed = True
     if originals and not replace_existing:
-        if len(originals) >= num_needed:
+        owned = distinct_downloadable_clips(originals)
+        if owned >= num_needed:
             if carried_committed:
-                outcome["status"] = "attached"
+                outcome["status"] = _coverage_status(len(originals), num_needed)
             else:
                 outcome.update(status="skipped", skipped=1)
                 _detail("skipped", reason="already_has_stock")
             return outcome
-        remaining = num_needed - len(originals)
+        remaining = max(1, num_needed - owned)
         start_order = len(originals)
         excluded = originals
     else:
@@ -1916,31 +2816,66 @@ async def _attach_scene_stock_committing(
         # still exists, and that would be indistinguishable from a real duplicate.
         excluded = originals if replace_existing else []
 
-    query = _auto_stock_query(project, scene)
+    query = _auto_stock_query(project, scene, override=query_override)
 
     excluded_ids: set[str] = set()
+    project_blocked = {str(item) for item in (used_external_ids or set()) if item}
     for ea in excluded:
         if ea.get("external_id"):
             excluded_ids.add(str(ea.get("external_id")))
         if ea.get("preview_url"):
             excluded_ids.add(str(ea.get("preview_url")))
 
+    async def _keep_existing_footage(reason: str):
+        """Footage already on the scene covers it. Never fail that scene for a short search."""
+        if not originals or replace_existing:
+            return False
+        if len(originals) < num_needed and not holds_cover(duration, originals):
+            await _retile_scene_holds(db, project_id, originals, duration)
+        outcome["status"] = _coverage_status(len(originals), num_needed)
+        outcome["reason"] = reason if outcome["status"] == "partial" else None
+        _detail(outcome["status"], reason=reason, available=len(originals), required=num_needed)
+        if used_external_ids is not None:
+            for clip in originals:
+                if clip.get("external_id"):
+                    used_external_ids.add(str(clip["external_id"]))
+        return True
+
     if search_error is not None:
         logger.warning("auto-attach search failed scene=%s: %s", scene_id, search_error)
+        if await _keep_existing_footage("search_failed"):
+            return outcome
         outcome["reason"] = "search_failed"
         _detail("failed", reason=str(search_error)[:120])
         return outcome
 
+    for previous in (stock_result or {}).get("carried_rejections") or []:
+        if isinstance(previous, dict):
+            outcome["details"].append(dict(previous))
+    for rejected in (stock_result or {}).get("rejected") or []:
+        if isinstance(rejected, dict):
+            _detail(
+                "skipped",
+                reason=str(rejected.get("reject_reason") or "rejected")[:80],
+                title=rejected.get("title") or rejected.get("name"),
+                external_id=rejected.get("external_id"),
+                preview_url=rejected.get("preview_url"),
+            )
     results = (stock_result.get("results") or []) if stock_result else []
     filtered = []
     for r in results:
         ext = str(r.get("external_id") or "")
         prev = str(r.get("preview_url") or "")
-        if ext in excluded_ids or prev in excluded_ids:
+        if ext in excluded_ids or prev in excluded_ids or (ext and ext in project_blocked):
             continue
         filtered.append(r)
     unique = _dedup_by_preview(filtered)
-    unique, irrelevant = relevant_candidates(unique, scene, query)
+    inspection_scene = {
+        **scene,
+        "_target_aspect": project.get("aspect_ratio") or "9:16",
+        "_project_context": " | ".join(str(project.get(k) or "") for k in ("niche", "topic", "structured_brief")),
+    }
+    unique, irrelevant = relevant_candidates(unique, inspection_scene, query)
     for rejected in irrelevant:
         _detail("skipped", reason="irrelevant_or_unverified", title=rejected.get("title") or rejected.get("name"))
     unique, near_duplicates = filter_distinct_titles(unique, visual_titles)
@@ -1949,7 +2884,10 @@ async def _attach_scene_stock_committing(
         _detail("skipped", reason="near_duplicate", title=dup.get("title") or dup.get("name"))
     unique = unique[:remaining]
     if not unique:
-        # Nothing usable: the scene keeps its current selection untouched.
+        # Nothing new. Keep footage the scene already has and stretch it.
+        # A replacement that found nothing leaves the previous selection untouched.
+        if await _keep_existing_footage("stretched_holds"):
+            return outcome
         outcome["reason"] = "no_relevant_stock"
         _detail("failed", reason="no_relevant_stock")
         return outcome
@@ -1973,7 +2911,15 @@ async def _attach_scene_stock_committing(
             "attribution_url": asset.get("attribution_url"),
             "width": asset.get("width"),
             "height": asset.get("height"),
-            "duration": 3,
+            "duration": asset.get("probed_duration") if isinstance(asset.get("probed_duration"), (int, float)) and not isinstance(asset.get("probed_duration"), bool) else 3,
+            "probed_duration": asset.get("probed_duration"),
+            "file_size": asset.get("file_size"),
+            "relevance_score": asset.get("relevance_score"),
+            "relevance_reason": asset.get("relevance_reason"),
+            "visual_relevance": asset.get("visual_relevance"),
+            "inspection_aspect": asset.get("inspection_aspect"),
+            "inspected_timestamps": asset.get("inspected_timestamps"),
+            "matched_query": asset.get("matched_query"),
             "tags": asset.get("tags") or [],
             "query": query,
             "status": "attached",
@@ -1981,6 +2927,9 @@ async def _attach_scene_stock_committing(
             "start_offset": order * 3,  # 0,3,6,9...
             "scene_duration": duration,
             "attach_op": op_id,
+            # Cached clips were already paid for when first fetched: they
+            # cost nothing to re-attach.
+            "cached": bool(asset.get("_from_cache")),
             "created_at": _now(),
             "updated_at": _now(),
         })
@@ -2003,6 +2952,20 @@ async def _attach_scene_stock_committing(
         committed.append(doc)
 
     if committed and replace_existing and originals:
+        # Never shrink. The previous selection stays unless the new set is at
+        # least as large and meets the distinct-clip floor.
+        if len(committed) < len(originals) or len(committed) < floor:
+            await _rollback_scene_assets(db, project_id, committed, restore=[])
+            outcome.update(reason="replacement_below_minimum", attached=0, status=_coverage_status(len(originals), num_needed))
+            _detail(
+                "skipped", reason="replacement_below_minimum",
+                available=len(originals), required=floor, found=len(committed),
+            )
+            if used_external_ids is not None:
+                for clip in originals:
+                    if clip.get("external_id"):
+                        used_external_ids.add(str(clip["external_id"]))
+            return outcome
         # Originals go only now that the replacement is fully written. Delete by
         # captured id, never by scene, so another writer's rows are never removed.
         try:
@@ -2015,11 +2978,16 @@ async def _attach_scene_stock_committing(
             return outcome
 
     if committed:
+        # Cached clips were already paid for when first fetched: they cost
+        # nothing to re-attach. Only newly fetched clips are debited.
+        chargeable_ids = _chargeable_asset_ids(committed)
+        charged_now = 0
         try:
-            charged_now = await _debit_scene(
-                db, store=store, user_id=user["id"], asset_ids=[d["id"] for d in committed],
-                reason=f"auto-attach scene {scene.get('scene_number')} {duration}s",
-            )
+            if chargeable_ids:
+                charged_now = await _debit_scene(
+                    db, store=store, user_id=user["id"], asset_ids=chargeable_ids,
+                    reason=f"auto-attach scene {scene.get('scene_number')} {duration}s",
+                )
         except _CreditsExhausted:
             await _rollback_scene_assets(db, project_id, committed, restore=originals if replace_existing else [])
             outcome.update(reason="credits_exhausted", attached=0)
@@ -2033,21 +3001,39 @@ async def _attach_scene_stock_committing(
             return outcome
         outcome["charged"] += charged_now
 
+    final_clips = list(committed if replace_existing else [*originals, *committed])
+    if not final_clips:
+        outcome["status"] = "failed"
+        outcome["reason"] = "no_relevant_stock"
+        _detail("failed", reason="no_relevant_stock")
+        return outcome
+    # Few distinct clips still cover the scene: each hold gets longer.
+    # One clip is held for the whole scene. Two or more are never the same
+    # clip back to back; the renderer alternates them and loops a short file.
+    if len(final_clips) < num_needed and not holds_cover(duration, final_clips):
+        await _retile_scene_holds(db, project_id, final_clips, duration)
     for doc in committed:
         visual_titles.append(doc["name"])
+        await _record_stock_rights(db, project_id=project_id, scene_id=scene_id, doc=doc, user_id=user["id"])
+        # Cache every fetched clip so the next attach reuses it first and
+        # never re-searches or re-pays for the same footage.
+        await _cache_stock_clip(db, doc, query)
         _detail("attached", asset_id=doc["id"], order=doc["order"], start_offset=doc["start_offset"])
     outcome["attached"] += len(committed)
-    # Successful API writes do not imply the scene meets the 3-second pacing rule.
-    # Keep any good clips as a resumable top-up, but report incomplete coverage.
-    final_count = (0 if replace_existing else len(originals)) + len(committed)
-    if final_count < num_needed:
-        outcome["status"] = "failed"
-        outcome["reason"] = "incomplete_visual_coverage"
-        _detail("failed", reason="incomplete_visual_coverage", required=num_needed, available=final_count)
-    elif carried_committed or committed:
-        outcome["status"] = "attached"
-    else:
+    outcome["status"] = _coverage_status(len(final_clips), num_needed)
+    if outcome["status"] == "partial":
+        outcome["reason"] = "stretched_holds"
+        _detail("partial", reason="stretched_holds", available=len(final_clips), required=num_needed)
+    elif not (carried_committed or committed):
         outcome["status"] = "skipped"
+    if used_external_ids is not None:
+        if replace_existing:
+            for original in originals:
+                if original.get("external_id"):
+                    used_external_ids.discard(str(original["external_id"]))
+        for clip in final_clips:
+            if clip.get("external_id"):
+                used_external_ids.add(str(clip["external_id"]))
     logger.info(
         "auto-attach scene %s duration=%s num_needed=%s committed=%d skipped=%d status=%s",
         scene.get("scene_number"), duration, num_needed, len(committed), outcome["skipped"], outcome["status"],
@@ -2062,6 +3048,7 @@ def _auto_attach_summary(*, total: int, ordered: list, mock: bool, aborted: Opti
         "skipped": sum(r["skipped"] for r in ordered),
         "near_duplicates_skipped": sum(r["near_duplicates"] for r in ordered),
         "failed": sum(1 for r in ordered if r["status"] == "failed"),
+        "partial": sum(1 for r in ordered if r["status"] == "partial"),
         "credits_charged": sum(r["charged"] for r in ordered),
         "details": [d for r in ordered for d in r["details"]],
         "mock": mock,
@@ -2070,9 +3057,22 @@ def _auto_attach_summary(*, total: int, ordered: list, mock: bool, aborted: Opti
     }
 
 
+# Background auto-attach runs, keyed by operation id. The event loop keeps a
+# strong reference so a run is never garbage-collected mid-flight (same
+# pattern as render._ACTIVE_TASKS); the done callback drops it on completion.
+_ACTIVE_ATTACH_TASKS: dict[str, asyncio.Task] = {}
+
+
 @router.post("/projects/{project_id}/auto-attach-assets")
 async def auto_attach_assets(project_id: str, body: AutoAttachRequest, user=Depends(get_current_user)):
-    """3-second rule: ceil(duration/3) assets per scene (10 for 30s), 3s each, order/start_offset.
+    """Start an auto-attach run and answer 202 immediately.
+
+    The stock search walks every scene across Pixabay, Unsplash and Pexels and
+    takes minutes — far longer than the 120s proxy read timeout — so the
+    request must never be held open for the whole run. The run executes as a
+    background task (the same ``asyncio.create_task`` pattern render uses) and
+    its progress lives in the ``asset_operations`` record, polled via
+    ``GET /projects/{id}/asset-operations/{operation_id}``.
 
     Writers of a project's stock selection (this route, manual scene attach) share
     one fenced asset lease, so a replacement, top-up or manual attach can never
@@ -2085,6 +3085,9 @@ async def auto_attach_assets(project_id: str, body: AutoAttachRequest, user=Depe
     db = get_db()
     project = await db.projects.find_one({"id": project_id}, {"_id": 0})
     _ensure_project_access(project, user, write=True)
+    script = await db.scripts.find_one({"project_id": project_id}, {"_id": 0})
+    if not revisions_match(project, script):
+        raise HTTPException(status_code=409, detail="Script and derived scenes are not one revision. Retry after the script change finishes.")
     if user["role"] == "viewer":
         raise HTTPException(status_code=403, detail="Viewer cannot attach assets")
     if body.replace_existing and not body.idempotency_key:
@@ -2092,8 +3095,11 @@ async def auto_attach_assets(project_id: str, body: AutoAttachRequest, user=Depe
             status_code=422,
             detail="replace_existing requires an idempotency_key so a repeated request cannot replace or charge twice.",
         )
-    op_id = f"{project_id}:{body.idempotency_key}" if body.idempotency_key else None
-    if op_id:
+    # The operation id is the poll key. A client key makes the run resumable and
+    # replayable; without one the server mints an id so the run is still
+    # observable instead of anonymous.
+    op_id = f"{project_id}:{body.idempotency_key}" if body.idempotency_key else f"{project_id}:aa-{uuid.uuid4()}"
+    if body.idempotency_key:
         prior = await db.asset_operations.find_one({"_id": op_id}, {"_id": 0})
         if prior and prior.get("status") == "completed":
             return {**(prior.get("summary") or {}), "replayed": True}
@@ -2102,15 +3108,197 @@ async def auto_attach_assets(project_id: str, body: AutoAttachRequest, user=Depe
         db, project_id, project_lease.ASSET_LEASE, ttl_seconds=project_lease.ASSET_LEASE_TTL_SECONDS,
     )
     if lease is None:
-        raise HTTPException(status_code=409, detail="Another asset update is running for this project; retry shortly.")
+        # A retry while the first run is still working re-attaches to that run
+        # instead of erroring: the user sees progress, not a 409.
+        running = await _running_asset_operation(db, project_id)
+        if running is not None:
+            return JSONResponse(status_code=202, content={
+                "status": "running",
+                "operation_id": str(running.get("_id")),
+                "message": "An asset update is already running for this project; following that run.",
+            })
+        raise HTTPException(status_code=409, detail=await _asset_update_busy_detail(db, project_id))
+    task = asyncio.create_task(_run_auto_attach_safe(db, lease, project_id, project, body, user, op_id))
+    _ACTIVE_ATTACH_TASKS[op_id] = task
+    task.add_done_callback(lambda _t, _op_id=op_id: _drop_attach_task(_t, _op_id))
+    return JSONResponse(status_code=202, content={
+        "status": "running",
+        "operation_id": op_id,
+        "message": "Attaching your clips — this takes a couple of minutes.",
+    })
+
+
+def _drop_attach_task(task: asyncio.Task, op_id: str) -> None:
+    """Forget a finished run. Retrieving a raised exception keeps a
+    fire-and-forget run from logging "Task exception was never retrieved"."""
+    _ACTIVE_ATTACH_TASKS.pop(op_id, None)
+    if not task.cancelled():
+        try:
+            task.exception()
+        except Exception:  # noqa: BLE001 - the outcome is already recorded
+            pass
+
+
+async def _running_asset_operation(db, project_id: str) -> dict | None:
+    """The in-flight auto-attach operation for a project, if one is recorded."""
+    return await db.asset_operations.find_one({"project_id": project_id, "status": "running"})
+
+
+def _attach_error_detail(exc: HTTPException):
+    """Detail worth showing for a failed attach run: a string or a JSON dict."""
+    detail = getattr(exc, "detail", None)
+    return detail if isinstance(detail, (str, dict)) else str(exc)
+
+
+async def _mark_attach_operation(db, op_id: str, project_id: str, *, status: str, summary: dict | None = None, error=None, error_status: int | None = None) -> None:
+    """Best-effort terminal write for an auto-attach operation record.
+
+    Creates the record when the run died before ``_auto_attach_under_lease``
+    wrote it (e.g. the revision check in the background worker), so the status
+    endpoint always has something to answer with. Uses plain writes, not the
+    lease-fenced ``_asset_write``: the mark must succeed even after the lease
+    is lost, and the record is single-writer by operation id. Never raises:
+    bookkeeping must not mask the outcome it records.
+    """
+    update: dict = {"status": status, "updated_at": _now()}
+    if summary is not None:
+        update["summary"] = summary
+    if error is not None:
+        update["error"] = error
+    if error_status is not None:
+        update["error_status"] = error_status
     try:
-        return await _auto_attach_under_lease(db, lease, project_id, project, body, user, op_id)
+        existing = await db.asset_operations.find_one({"_id": op_id}, {"_id": 0, "summary": 1, "status": 1})
+        if (existing or {}).get("status") == "completed":
+            # A takeover run with the same idempotency key already finished
+            # this operation: a stale writer's failure must not clobber it,
+            # or the replay would see "failed" instead of "completed".
+            return
+        if summary is None and not (existing or {}).get("summary"):
+            update["summary"] = {
+                "total": 0, "attached": 0, "skipped": 0, "near_duplicates_skipped": 0,
+                "failed": 0, "partial": 0, "credits_charged": 0, "details": [],
+                "mock": False, "aborted": None, "replayed": False,
+            }
+        result = await db.asset_operations.update_one({"_id": op_id}, {"$set": update})
+        if getattr(result, "matched_count", 0) != 1:
+            try:
+                await db.asset_operations.insert_one({
+                    "_id": op_id, "project_id": project_id, "status": status,
+                    "summary": update.get("summary"), "error": error,
+                    "error_status": error_status,
+                    "scene_results": {}, "created_at": _now(), "updated_at": _now(),
+                })
+            except Exception as exc:  # noqa: BLE001 - a concurrent writer already created it
+                if not _is_duplicate_key_error(exc):
+                    raise
+    except Exception:  # noqa: BLE001 - the run's outcome is already decided
+        logging.getLogger("facelessforge.routes").critical(
+            "could not mark auto-attach operation %s op=%s", status, op_id, exc_info=True,
+        )
+
+
+async def _run_auto_attach_safe(db, lease, project_id: str, project: dict, body: AutoAttachRequest, user: dict, op_id: str) -> None:
+    """Background worker for one auto-attach run (mirrors render._run_render_safe).
+
+    Owns the asset lease and the per-operation API budget until the run ends.
+    Every path releases the lease and leaves the operation record in a terminal
+    state, so a polling client always gets an answer. A failed run stays
+    resumable: a retry with the same idempotency key skips scenes this run
+    already finished and never re-charges them.
+    """
+    logger = logging.getLogger("facelessforge.routes")
+    op_budget = api_limits.OperationBudget()
+    budget_token = api_limits.bind_budget(op_budget)
+    try:
+        project = await db.projects.find_one({"id": project_id}, {"_id": 0})
+        script = await db.scripts.find_one({"project_id": project_id}, {"_id": 0})
+        if not revisions_match(project, script):
+            await _mark_attach_operation(
+                db, op_id, project_id, status="failed", error_status=409,
+                error="Script and derived scenes are not one revision. Retry after the script change finishes.",
+            )
+            return
+        summary = await _auto_attach_under_lease(db, lease, project_id, project, body, user, op_id)
+        if isinstance(summary, dict) and summary.get("aborted") == "lease_lost":
+            # _auto_attach_under_lease leaves a lease-lost run "running" so it
+            # stays resumable; the poller still needs a terminal state, and a
+            # retry with the same key resumes the finished scenes.
+            await _mark_attach_operation(
+                db, op_id, project_id, status="failed", summary=summary,
+                error="Asset ownership changed; retry with the same idempotency key.",
+            )
+        # Hand the run's own outcome back: a stale holder whose lease was taken
+        # over by the same key still reports its own result, not the takeover's.
+        return summary
     except asset_commit.LeaseLost as exc:
+        logger.warning("auto-attach lost its lease project=%s op=%s", project_id, op_id)
+        await _mark_attach_operation(
+            db, op_id, project_id, status="failed", error_status=409,
+            error="Asset ownership changed; retry with the same idempotency key.",
+        )
         raise HTTPException(status_code=409, detail="Asset ownership changed; retry with the same idempotency key.") from exc
     except asset_commit.CommitUncertain as exc:
+        logger.exception("auto-attach commit uncertain project=%s op=%s", project_id, op_id)
+        await _mark_attach_operation(
+            db, op_id, project_id, status="failed", error_status=503,
+            error="Asset commit requires reconciliation; retry after recovery.",
+        )
         raise HTTPException(status_code=503, detail="Asset commit requires reconciliation; retry after recovery.") from exc
+    except HTTPException as exc:
+        await _mark_attach_operation(
+            db, op_id, project_id, status="failed",
+            error=_attach_error_detail(exc), error_status=exc.status_code,
+        )
+        raise
+    except Exception as exc:  # noqa: BLE001 - a background failure must still end the poll
+        logger.exception("auto-attach failed project=%s op=%s", project_id, op_id)
+        await _mark_attach_operation(
+            db, op_id, project_id, status="failed",
+            error=f"{type(exc).__name__}: {exc}", error_status=500,
+        )
     finally:
+        api_limits.unbind_budget(budget_token)
         await project_lease.release(db, lease)
+
+
+def _asset_operation_payload(op: dict, operation_id: str) -> dict:
+    """Serialize an asset operation for polling: status, summary, error, progress."""
+    payload = _ser(dict(op))
+    payload["operation_id"] = operation_id
+    payload.pop("scene_results", None)
+    payload["scenes_finished"] = len(op.get("scene_results") or {})
+    return payload
+
+
+@router.get("/projects/{project_id}/asset-operations/{operation_id}")
+async def get_asset_operation(project_id: str, operation_id: str, user=Depends(get_current_user)):
+    """Poll one auto-attach run: running/completed/failed plus its summary."""
+    db = get_db()
+    project = await db.projects.find_one({"id": project_id}, {"_id": 0})
+    _ensure_project_access(project, user)
+    op = await db.asset_operations.find_one({"_id": operation_id, "project_id": project_id})
+    if not op:
+        raise HTTPException(status_code=404, detail="Asset operation not found")
+    return _asset_operation_payload(op, operation_id)
+
+
+async def await_attach_operation(operation_id: str, *, timeout: float = 600.0) -> dict:
+    """Wait for a background auto-attach run to reach a terminal state.
+
+    Server-side callers (intake) use this after the 202 answer. Polls the
+    stored operation record, so it works from any worker. Raises TimeoutError
+    when the run has not finished within ``timeout`` seconds.
+    """
+    deadline = _now() + timedelta(seconds=timeout)
+    while True:
+        db = get_db()
+        op = await db.asset_operations.find_one({"_id": operation_id})
+        if op and op.get("status") in ("completed", "failed"):
+            return _asset_operation_payload(op, operation_id)
+        if _now() >= deadline:
+            raise TimeoutError(f"auto-attach operation {operation_id} did not finish in {timeout}s")
+        await asyncio.sleep(2)
 
 
 async def _auto_attach_under_lease(db, lease, project_id: str, project: dict, body: AutoAttachRequest, user: dict, op_id: Optional[str]) -> dict:
@@ -2145,9 +3333,9 @@ async def _auto_attach_under_lease(db, lease, project_id: str, project: dict, bo
         total_needed = 0
         carried_asset_ids: list[str] = []
         for scene in scenes:
-            needed = max(1, math.ceil(_get_scene_duration(scene) / 3))
+            needed = clips_to_find(_get_scene_duration(scene))
             scene_id = str(scene.get("id") or scene.get("_id"))
-            if (resumed.get(scene_id) or {}).get("status") in ("attached", "skipped"):
+            if (resumed.get(scene_id) or {}).get("status") in ("attached", "skipped", "partial"):
                 continue  # finished and charged by an earlier attempt of this same operation
             count = await db.assets.count_documents(_stock_scene_query(project_id, scene_id))
             if op_id:
@@ -2203,16 +3391,30 @@ async def _auto_attach_under_lease(db, lease, project_id: str, project: dict, bo
         if operator_unmetered:
             store = {**store, "operator_unmetered": True}
         total_needed -= sum(asset_id in paid_asset_ids for asset_id in carried_asset_ids)
+        reset_at = sub.get("current_period_end") or _now() + timedelta(days=30)
+        if hasattr(reset_at, "isoformat"):
+            reset_at = reset_at.isoformat()
+        # Credits cannot cover a live search until the reset: serve from the
+        # clip cache instead. Cached footage was already paid for when first
+        # fetched, so a cache-only attach costs nothing. Only when the cache
+        # cannot cover every unfinished scene does this still raise 402.
+        cache_only = False
         if not operator_unmetered and total_needed > 0 and remaining < total_needed:
-            reset_at = sub.get("current_period_end") or _now() + timedelta(days=30)
-            if hasattr(reset_at, 'isoformat'):
-                reset_at = reset_at.isoformat()
-            raise HTTPException(status_code=402, detail={"code": "credits_exhausted", "reset_at": reset_at, "plan": sub.get("plan", "free"), "remaining": remaining, "required": total_needed, "quota": int(sub.get("credits_monthly", 30)), "message": f"Insufficient credits: {remaining} remaining, {total_needed} required. Need {total_needed} credits for {total_needed} assets (3s each)."})
-
+            cache_only = await _cache_covers_all_scenes(
+                db, project=project, scenes=scenes, resumed=resumed, body=body,
+            )
+            if not cache_only:
+                raise HTTPException(status_code=402, detail={"code": "credits_exhausted", "reset_at": reset_at, "plan": sub.get("plan", "free"), "remaining": remaining, "required": total_needed, "quota": int(sub.get("credits_monthly", 30)), "message": f"Insufficient credits: {remaining} remaining, {total_needed} required. Need {total_needed} credits for {total_needed} assets (3s each)."})
+        # Log the balance on every auto-attach run: the number that decides
+        # whether the next attach (or render) can run before the reset.
+        logger.info(
+            "auto-attach credits user=%s remaining=%s required=%s quota=%s plan=%s reset=%s cache_only=%s",
+            user["id"], remaining, total_needed, int(sub.get("credits_monthly", 30)), sub.get("plan", "free"), reset_at, cache_only,
+        )
         # Titles already in the project keep near-duplicate filtering honest. In replace
         # mode only scenes finished by this same operation count; the rest are being replaced.
         if body.replace_existing:
-            done_scene_ids = [sid for sid, r in resumed.items() if r.get("status") in ("attached", "skipped")]
+            done_scene_ids = [sid for sid, r in resumed.items() if r.get("status") in ("attached", "skipped", "partial")]
             visual_titles = []
             if done_scene_ids:
                 done_assets = await db.assets.find(
@@ -2231,18 +3433,37 @@ async def _auto_attach_under_lease(db, lease, project_id: str, project: dict, bo
 
         results: dict = {}
         aborted = None
+        used_external_ids = {
+            str(asset.get("external_id"))
+            for asset in await db.assets.find(
+                {"project_id": project_id, "asset_type": {"$in": STOCK_ASSET_TYPES}},
+                {"_id": 0, "external_id": 1},
+            ).to_list(2000)
+            if asset.get("external_id")
+        }
         for scene in scenes:
             scene_id = str(scene.get("id") or scene.get("_id"))
-            if (resumed.get(scene_id) or {}).get("status") in ("attached", "skipped"):
+            if (resumed.get(scene_id) or {}).get("status") in ("attached", "skipped", "partial"):
                 results[scene_id] = resumed[scene_id]
                 continue
             if not await project_lease.renew(db, lease, ttl_seconds=project_lease.ASSET_LEASE_TTL_SECONDS):
                 aborted = "lease_lost"
                 break
+            explicit = (body.scene_queries or {}).get(scene_id) or []
+            if not explicit and (project.get("visual_director") or {}).get("enabled"):
+                from ..visual_director import stock_queries_by_scene
+                explicit = stock_queries_by_scene(project.get("visual_director") or {}).get(scene_id) or []
+            overrides = [q.strip() for q in explicit if isinstance(q, str) and 2 <= len(q.split()) <= 12 and len(q) <= 160][:8]
+            scene_for_search = scene
+            query_override = None
+            if overrides:
+                query_override = overrides[0]
+                scene_for_search = {**scene, "search_terms": overrides, "visual_direction": overrides[0]}
             try:
                 outcome = await _attach_scene_stock(
-                    db, lease=lease, project=project, scene=scene, replace_existing=body.replace_existing, user=user,
+                    db, lease=lease, project=project, scene=scene_for_search, replace_existing=body.replace_existing, user=user,
                     store=store, visual_titles=visual_titles, media_type=body.media_type, op_id=op_id,
+                    query_override=query_override, used_external_ids=used_external_ids, cache_only=cache_only,
                 )
             except asset_commit.LeaseLost:
                 aborted = "lease_lost"
@@ -2264,7 +3485,7 @@ async def _auto_attach_under_lease(db, lease, project_id: str, project: dict, bo
                 )
 
         ordered = [results[str(s.get("id") or s.get("_id"))] for s in scenes if str(s.get("id") or s.get("_id")) in results]
-        complete = aborted is None and len(ordered) == len(scenes) and all(r["status"] in ("attached", "skipped") for r in ordered)
+        complete = aborted is None and len(ordered) == len(scenes) and all(r["status"] in ("attached", "skipped", "partial") for r in ordered)
         summary = _auto_attach_summary(total=len(scenes), ordered=ordered, mock=stock_service.is_mock_mode(), aborted=aborted)
         if op_id and aborted != "lease_lost":
             # Only a fully processed operation is final. Anything else stays resumable
@@ -2288,11 +3509,134 @@ async def _auto_attach_under_lease(db, lease, project_id: str, project: dict, bo
         raise
 
 
+
+def _clean_directed_queries(explicit) -> list[str]:
+    return [q.strip() for q in (explicit or []) if isinstance(q, str) and 2 <= len(q.split()) <= 12 and len(q) <= 160][:8]
+
+
+async def _run_directed_attach(db, project: dict, user: dict, plan: dict) -> dict:
+    """Persist stock for a saved plan through the existing auto-attach lease.
+
+    replace_existing stays false, so scenes that already have enough assets are
+    skipped and customer selections are not deleted.
+    """
+    from ..models import AutoAttachRequest
+    from ..visual_director import stock_queries_by_scene
+    queries = {scene_id: _clean_directed_queries(items) for scene_id, items in stock_queries_by_scene(plan).items()}
+    queries = {scene_id: items for scene_id, items in queries.items() if items}
+    if not queries:
+        return {"attached": 0, "skipped": 0, "failed": 0, "aborted": None, "reason": "no_stock_shots"}
+    key = "vd-" + str(plan.get("source_hash") or "plan")[:24]
+    body = AutoAttachRequest(
+        replace_existing=False, media_type="videos", idempotency_key=key, scene_queries=queries,
+    )
+    lease = await project_lease.acquire(
+        db, project["id"], project_lease.ASSET_LEASE, ttl_seconds=project_lease.ASSET_LEASE_TTL_SECONDS,
+    )
+    if lease is None:
+        return {"attached": 0, "skipped": 0, "failed": 0, "aborted": "lease_busy"}
+    try:
+        return await _auto_attach_under_lease(db, lease, project["id"], project, body, user, f"{project['id']}:{key}")
+    except HTTPException as exc:
+        return {"attached": 0, "skipped": 0, "failed": 0, "aborted": "attach_rejected", "detail": exc.detail}
+    except Exception:
+        logging.getLogger("facelessforge.routes").exception("directed attach failed project=%s", project.get("id"))
+        return {"attached": 0, "skipped": 0, "failed": 0, "aborted": "attach_failed"}
+    finally:
+        await project_lease.release(db, lease)
+
+
+@router.post("/projects/{project_id}/visual-direction")
+async def generate_visual_direction(project_id: str, refresh: bool = False, user=Depends(get_current_user)):
+    """Explicit Gemini planning. Stock search, download and attachment stay in Python."""
+    from ..visual_director import direct, checked_shots, source_hash, DirectorError
+    db = get_db()
+    project = await db.projects.find_one({"id": project_id}, {"_id": 0})
+    _ensure_project_access(project, user, write=True)
+    if project.get("production_mode") == "commercial_ad":
+        raise HTTPException(400, "Directed stock visuals are not enabled for client-asset projects")
+    if await db.render_jobs.find_one({"project_id": project_id, "status": {"$in": [
+            "queued", "validating", "preparing_assets", "rendering", "verifying"]}}):
+        raise HTTPException(409, "Wait for the current render before changing visual direction")
+    scenes = await db.scenes.find({"project_id": project_id}, {"_id": 0}).sort("scene_number", 1).to_list(500)
+    script = await db.scripts.find_one({"project_id": project_id}, {"_id": 0}) or {}
+    text = script.get("full_script") or ""
+    if not text or not scenes:
+        raise HTTPException(400, "Generate the script and scenes first")
+    previous = project.get("visual_director") or {}
+    plan = previous
+    if not refresh and previous.get("source_hash") == source_hash(scenes, text):
+        try:
+            checked_shots(previous, scenes, text)
+        except DirectorError:
+            plan = None
+        else:
+            plan = previous
+            await db.projects.update_one({"id": project_id}, {"$set": {"visual_director.enabled": True}})
+    else:
+        plan = None
+    if plan is None:
+        token = str(uuid.uuid4())
+        now = _now()
+        lease = await db.projects.update_one({"id": project_id, "$or": [
+            {"visual_director_lease": {"$exists": False}},
+            {"visual_director_lease.until": {"$lt": now}}]},
+            {"$set": {"visual_director_lease": {"token": token, "until": now + timedelta(seconds=120)}}})
+        if not lease.modified_count:
+            raise HTTPException(409, "Visual direction is already being generated")
+        try:
+            plan = await direct(scenes, text)
+            current_scenes = await db.scenes.find({"project_id": project_id}, {"_id": 0}).sort("scene_number", 1).to_list(500)
+            current_script = await db.scripts.find_one({"project_id": project_id}, {"_id": 0}) or {}
+            if source_hash(current_scenes, current_script.get("full_script") or "") != plan["source_hash"]:
+                raise HTTPException(409, "The script or scenes changed; the old visual plan was preserved")
+            plan.update({"enabled": True, "created_at": _now()})
+            saved = await db.projects.update_one({"id": project_id, "visual_director_lease.token": token},
+                                                 {"$set": {"visual_director": plan, "updated_at": _now()}})
+            if not saved.matched_count:
+                raise HTTPException(409, "Planning lease expired; no plan was saved")
+        except DirectorError as exc:
+            raise HTTPException(422, str(exc)) from None
+        finally:
+            await db.projects.update_one({"id": project_id, "visual_director_lease.token": token},
+                                         {"$unset": {"visual_director_lease": ""}})
+    project = await db.projects.find_one({"id": project_id}, {"_id": 0})
+    attachment = await _run_directed_attach(db, project, user, plan)
+    view = await _attach_project_view(db, await db.projects.find_one({"id": project_id}, {"_id": 0}))
+    view["visual_attachment"] = attachment
+    return view
+
+
+@router.post("/projects/{project_id}/visual-direction/disable")
+async def disable_visual_direction(project_id: str, user=Depends(get_current_user)):
+    db = get_db()
+    project = await db.projects.find_one({"id": project_id}, {"_id": 0})
+    _ensure_project_access(project, user, write=True)
+    await db.projects.update_one({"id": project_id}, {"$set": {"visual_director.enabled": False}})
+    return await _attach_project_view(db, await db.projects.find_one({"id": project_id}, {"_id": 0}))
+
+
 # ============================ THUMBNAIL IMAGE GENERATION ============================
 
 @router.get("/thumbnails/meta")
 async def thumbnails_meta(user=Depends(get_current_user)):
     return thumb_images.provider_info()
+
+
+async def _used_thumbnail_photo_ids(db, project_id: str) -> set[str]:
+    """Pexels photo ids already saved for this project, however they were stored."""
+    used: set[str] = set()
+    cursor = db.assets.find(
+        {"project_id": project_id},
+        {"_id": 0, "external_id": 1, "stock_external_id": 1, "source": 1, "asset_type": 1},
+    )
+    async for asset in cursor:
+        stock_id = asset.get("stock_external_id")
+        if stock_id:
+            used.add(str(stock_id))
+        if asset.get("source") in {"pexels", "pexels_stock", "thumbnail_pexels"} and asset.get("external_id"):
+            used.add(str(asset["external_id"]))
+    return used
 
 
 @router.post("/projects/{project_id}/thumbnails/{brief_asset_id}/generate")
@@ -2313,21 +3657,31 @@ async def generate_thumbnail_image_endpoint(
     if not brief_asset:
         raise HTTPException(status_code=404, detail="Thumbnail brief not found")
     brief = brief_asset.get("brief") or {}
+    used_photos = await _used_thumbnail_photo_ids(db, project_id)
 
-    generated = await thumb_images.generate_thumbnail_images(
+    batch = await thumb_images.generate_thumbnail_images(
         project, brief, variants=body.variants, project_id=project_id,
+        exclude_photo_ids=used_photos,
     )
+    generated = batch.images
     if not generated:
-        raise HTTPException(status_code=502, detail="Image generation failed. Please retry.")
+        raise HTTPException(
+            status_code=502,
+            detail=batch.error or "Image generation failed. No image provider returned a picture.",
+        )
 
     now = _now()
-    inserts = []
     for g in generated:
         g["brief_asset_id"] = brief_asset_id
         g["created_at"] = now
         g["updated_at"] = now
-        inserts.append(dict(g))
-    await db.assets.insert_many([dict(d) for d in inserts])
+    saved, duplicate_message = await thumb_images.insert_generated_thumbnails(db, generated)
+    if not saved:
+        raise HTTPException(
+            status_code=409,
+            detail=duplicate_message or "That photo is already saved on this project. Generate again for a different image.",
+        )
+    generated = saved
 
     est_cost = 0.02 * len(generated) if not generated[0].get("mock") else 0
     if est_cost:
@@ -2457,6 +3811,96 @@ async def _record_voice_fit(db, project_id: str, script_version: str, attempts: 
         pass
 
 
+def _directed_plan_saved(project: dict) -> bool:
+    """A saved Visual Director plan is completed scene work, like the scenes."""
+    plan = project.get("visual_director") or {}
+    return bool(plan.get("enabled") and plan.get("shots"))
+
+
+async def _scene_work_exists(db, project: dict, project_id: str) -> bool:
+    """True once scenes or a Visual Director plan exist for the project.
+
+    Narration-length correction must never republish a script over completed
+    scene work, so the check runs against the stored scenes, not a cached view.
+    """
+    if _directed_plan_saved(project):
+        return True
+    found = await db.scenes.find({"project_id": project_id}, {"_id": 0}).to_list(1)
+    return bool(found)
+
+
+async def _reusable_selected_voiceover(
+    db, project: dict, project_id: str, narration_budget: float,
+    voice: str, tone: Optional[str], text_override: Optional[str],
+) -> Optional[dict]:
+    """Return the selected full-script take when it already fits the budget.
+
+    A retry must never charge a second take while a valid one is selected.
+    Explicit intent always regenerates: new text, another voice or tone, or a
+    take that no longer fits the selected duration.
+    """
+    if (text_override or "").strip():
+        return None
+    selected_id = project.get("selected_voiceover_asset_id")
+    if not selected_id:
+        return None
+    from ..render import is_renderable_voice
+
+    asset = await db.assets.find_one(
+        {"project_id": project_id, "id": selected_id, "asset_type": "voiceover_audio", "scene_id": None},
+        {"_id": 0},
+    )
+    if not asset or not is_renderable_voice(asset):
+        return None
+    if (asset.get("voice_style") or "") != (voice or ""):
+        return None
+    if (asset.get("tone") or None) != (tone or None):
+        return None
+    try:
+        measured = float(asset.get("duration") or 0)
+    except (TypeError, ValueError):
+        return None
+    if measured <= 0 or not narration_fits_budget(measured, narration_budget):
+        return None
+    return asset
+
+
+async def _persist_fitted_scene_timeline(
+    db, project_id: str, target_seconds: float, *, intro_seconds: float,
+) -> int:
+    """Re-anchor stored scene timing to the fitted narration budget.
+
+    The duration fallback moves the selected target to the measured take, so
+    stored scenes keep their content but must carry the frame allocation the
+    new budget implies — exactly what render-time normalization computes.
+    Scene IDs, narration text and every attachment keep their identity; the
+    Visual Director plan is hashed over IDs and narration only, so it stays
+    valid. Returns the number of scenes re-anchored.
+    """
+    from ..timing import TimingContract, normalize_scene_timeline
+
+    scenes = await db.scenes.find({"project_id": project_id}, {"_id": 0}).sort("scene_number", 1).to_list(500)
+    if not scenes:
+        return 0
+    timing = TimingContract.from_target(float(target_seconds), intro_seconds=intro_seconds)
+    normalized = normalize_scene_timeline(scenes, narration_frames=timing.narration_frames, fps=timing.fps)
+    timing_keys = ("scene_number", "start_frame", "end_frame", "duration_frames",
+                   "start_time", "end_time", "duration")
+    re_anchored = 0
+    for scene in normalized:
+        result = await db.scenes.update_one(
+            {"id": scene.get("id"), "project_id": project_id},
+            {"$set": {key: scene.get(key) for key in timing_keys}},
+        )
+        re_anchored += 1 if getattr(result, "matched_count", 0) else 0
+    logger = logging.getLogger("facelessforge.routes")
+    logger.info(
+        "duration fallback re-anchored %s/%s scenes to %.2fs narration budget project=%s",
+        re_anchored, len(scenes), timing.narration_seconds, project_id,
+    )
+    return re_anchored
+
+
 @router.post("/projects/{project_id}/voiceover/generate-script")
 async def generate_full_voiceover(
     project_id: str,
@@ -2466,6 +3910,7 @@ async def generate_full_voiceover(
     db = get_db()
     project = await db.projects.find_one({"id": project_id}, {"_id": 0})
     _ensure_project_access(project, user, write=True)
+    expected_revision = int(project.get("content_revision") or 0)
     if user["role"] == "viewer":
         raise HTTPException(status_code=403, detail="Viewer cannot generate voiceovers")
     script = await db.scripts.find_one({"project_id": project_id}, {"_id": 0})
@@ -2482,6 +3927,17 @@ async def generate_full_voiceover(
     )
     fit = project.get("voice_fit") or {}
     script_version = f"{script.get('id')}:{script.get('updated_at')}"
+    # Idempotent retries: a valid selected take is reused, never re-charged.
+    reused = await _reusable_selected_voiceover(
+        db, project, project_id, narration_budget, voice, body.tone, body.text_override,
+    )
+    if reused is not None:
+        logger = logging.getLogger("facelessforge.routes")
+        logger.info(
+            "voiceover generate-script reused selected take %s project=%s (no provider call)",
+            reused.get("id"), project_id,
+        )
+        return await _attach_project_view(db, await db.projects.find_one({"id": project_id}, {"_id": 0}))
     if fit.get("script_version") == script_version:
         attempts_used = int(fit.get("attempts") or 0)
     else:
@@ -2494,6 +3950,7 @@ async def generate_full_voiceover(
         })
     actions: list = []
     llm_calls = 0
+    duration_fallback = None
     current_text = text
     current_script_id = script.get("id")
     payload = None
@@ -2515,28 +3972,56 @@ async def generate_full_voiceover(
         if narration_fits_budget(measured, narration_budget):
             actions.append(f"attempt {attempts_used}: measured {measured:.2f}s fits {narration_budget:.2f}s budget")
             break
-        # Outside tolerance: manual scripts are never rewritten — stop with numbers.
-        if script_source == "manual":
-            actions.append(f"attempt {attempts_used}: measured {measured:.2f}s outside 5% of {narration_budget:.2f}s budget (manual script kept)")
-            await _record_voice_fit(db, project_id, script_version, attempts_used, 1, llm_calls, measured, actions)
-            suggestion = render_service.suggest_duration_autofit(
-                project, {"duration": measured})
+        # Outside tolerance. Keep the spoken take and move the target to the
+        # length that take fits. Manual text is never rewritten. Once scenes
+        # or a Visual Director plan exist, the script is frozen as well: a
+        # narration-length mismatch republishes the script and would destroy
+        # the completed scenes, directed stock and concepts, so only the
+        # duration moves. Stop only when the audio cannot fit any legal
+        # duration (5s to 60min).
+        intro_seconds = 0.0 if project.get("production_mode") == "commercial_ad" else 2.5
+        scene_work = await _scene_work_exists(db, project, project_id)
+        if scene_work and script_source != "manual":
+            actions.append(
+                f"attempt {attempts_used}: measured {measured:.2f}s outside {narration_budget:.2f}s budget — "
+                "scenes and directed visuals are kept; fitting the duration to the take"
+            )
+        if script_source == "manual" or attempts_used >= 3 or scene_work:
+            fitted = suggest_fitted_duration(voiceover_seconds=measured, intro_seconds=intro_seconds)
+            current_target = int(float(project.get("target_duration") or 0))
+            if fitted is not None and int(fitted) != current_target:
+                actions.append(
+                    f"attempt {attempts_used}: measured {measured:.2f}s outside {narration_budget:.2f}s — "
+                    f"duration fallback {current_target}s -> {int(fitted)}s"
+                )
+                duration_fallback = int(fitted)
+                project["target_duration"] = duration_fallback
+                break
+            actions.append(
+                f"attempt {attempts_used}: measured {measured:.2f}s outside {narration_budget:.2f}s and no legal duration fits"
+            )
+            await _record_voice_fit(
+                db, project_id, script_version, attempts_used,
+                1 if script_source == "manual" else attempts_used,
+                llm_calls, measured, actions,
+            )
+            code = "voiceover_length_mismatch" if script_source == "manual" else (
+                "voiceover_duration_unfit" if scene_work else "voiceover_fit_exhausted")
+            message = (
+                f"Narration is {measured:.1f}s and cannot fit any duration from 5s to 60min "
+                f"within 5% of a {current_target:.0f}s target."
+            )
+            if scene_work:
+                message += (
+                    " The generated narration and every scene, directed visual and concept"
+                    " were kept; regenerate the voiceover or edit the script explicitly."
+                )
             raise HTTPException(status_code=400, detail={
-                "code": "voiceover_length_mismatch",
-                "message": f" narration is {measured:.1f}s but the {float(project.get('target_duration') or 30):.0f}s target allows {narration_budget:.1f}s: shorten/lengthen the script, or apply an explicit duration fit.",
+                "code": code,
+                "message": message,
                 "measured_seconds": round(measured, 2),
                 "narration_budget_seconds": round(narration_budget, 2),
-                "autofit_suggestion": suggestion,
-            })
-        if attempts_used >= 3:
-            actions.append(f"attempt {attempts_used}: still outside tolerance after 2 corrections")
-            await _record_voice_fit(db, project_id, script_version, attempts_used, attempts_used, llm_calls, measured, actions)
-            raise HTTPException(status_code=400, detail={
-                "code": "voiceover_fit_exhausted",
-                "message": f"Voiceover still outside 5% after 2 corrections ({measured:.1f}s vs {narration_budget:.1f}s budget). Edit the script or apply an explicit duration fit.",
-                "measured_seconds": round(measured, 2),
-                "narration_budget_seconds": round(narration_budget, 2),
-                "autofit_suggestion": render_service.suggest_duration_autofit(project, {"duration": measured}),
+                "autofit_suggestion": None,
             })
         # Bounded AI correction: same generator, length instruction scaled to the
         # measured shortfall/overrun. Meaning preserved; full new text is spoken
@@ -2563,9 +4048,13 @@ async def generate_full_voiceover(
             "created_at": _now(),
             "updated_at": _now(),
         }
-        await db.scripts.replace_one({"project_id": project_id}, dict(new_script_doc), upsert=True)
+        published = await _publish_script_change(
+            db, project, project_id, document=new_script_doc, expected_revision=expected_revision,
+        )
+        expected_revision = int(project.get("content_revision") or 0)
         current_script_id = new_script_doc["id"]
         script_version = f"{current_script_id}:{new_script_doc['updated_at']}"
+        _ = published
 
     payload["text_excerpt"] = text[:240]
     payload["created_at"] = _now()
@@ -2584,12 +4073,37 @@ async def generate_full_voiceover(
         {"$set": {"status": "generated", "updated_at": _now()}},
     )
     await db.assets.insert_one(dict(payload))
-    # Requested target stays authoritative: never move it here (the previous
-    # silent target_duration overwrite from the byte-size estimate caused the
-    # preflight mismatch loop). Record the fit instead.
+    # A byte-size estimate must not move the target. The duration fallback
+    # may: it is the measured take, and only runs after the script corrections
+    # have missed. Record the fit after that write so the stored target matches.
+    if duration_fallback is not None:
+        await db.projects.update_one(
+            {"id": project_id},
+            {"$set": {"target_duration": duration_fallback, "updated_at": _now()}},
+        )
+        # The selected target moved to the measured take, so stored scenes must
+        # carry the frame allocation the new budget implies. Scene IDs,
+        # narration text, attachments and the director plan are untouched.
+        intro_seconds = 0.0 if project.get("production_mode") == "commercial_ad" else 2.5
+        try:
+            await _persist_fitted_scene_timeline(
+                db, project_id, duration_fallback, intro_seconds=intro_seconds,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail={
+                "code": "scene_timeline_reanchor_failed",
+                "message": (
+                    "The fitted duration cannot allocate the stored scenes. "
+                    "The narration and all scene work were kept; regenerate the "
+                    "scenes or apply an explicit duration fit."
+                ),
+                "detail": str(exc),
+            }) from None
     await _record_voice_fit(db, project_id, script_version, attempts_used, attempts_used, llm_calls,
                             float(payload.get("duration") or 0), actions)
     project_set = {"selected_voiceover_asset_id": payload["id"], "updated_at": _now()}
+    if duration_fallback is not None:
+        project_set["target_duration"] = duration_fallback
 
     if not payload.get("mock"):
         cost = float(payload.get("cost_estimate") or 0)
@@ -2643,22 +4157,10 @@ async def generate_scene_voiceover(
     payload["status"] = "selected"
     await db.assets.insert_one(dict(payload))
 
-    # VO is master timeline: update scene duration to voDuration + 0.5s buffer
-    try:
-        vo_duration = float(payload.get("duration") or 0)
-        if vo_duration > 0:
-            new_dur = round(vo_duration + 0.5, 2)
-            await db.scenes.update_one(
-                {"id": scene_id, "project_id": project_id},
-                {"$set": {"duration": new_dur, "end_time": round(float(scene.get("start_time", 0)) + new_dur, 2), "updated_at": _now()}},
-            )
-            # Recalculate total video duration as sum of scene durations for validation
-            all_scenes = await db.scenes.find({"project_id": project_id}, {"_id": 0}).to_list(100)
-            total_dur = sum(float(s.get("duration", 30) or 30) for s in all_scenes)
-            await db.projects.update_one({"id": project_id}, {"$set": {"target_duration": int(total_dur), "updated_at": _now()}})
-    except Exception as e:
-        import logging
-        logging.getLogger("facelessforge.routes").warning("Failed to update scene duration from VO: %s", e)
+    # The selected project duration owns the timeline. Measured voiceover
+    # length is recorded on the asset and fitted at render time. Extending
+    # this scene's end_time without moving the following starts overlapped
+    # the ranges and silently replaced target_duration.
 
     if not payload.get("mock"):
         cost = float(payload.get("cost_estimate") or 0)
@@ -2963,7 +4465,7 @@ async def render_preflight(project_id: str, user=Depends(get_current_user)):
     script = await db.scripts.find_one({"project_id": project_id}, {"_id": 0})
     scenes = await db.scenes.find({"project_id": project_id}).sort("scene_number", 1).to_list(500)
     metadata = await db.metadata_packages.find_one({"project_id": project_id}, {"_id": 0})
-    assets = await db.assets.find({"project_id": project_id}, {"_id": 0}).to_list(500)
+    assets = await db.assets.find({"project_id": project_id}, {"_id": 0}).to_list(1000)
     return render_service.validate_prerequisites(project, script, scenes, metadata, assets)
 
 
@@ -3002,7 +4504,7 @@ async def render_autofit_duration(project_id: str, user=Depends(get_current_user
     script = await db.scripts.find_one({"project_id": project_id}, {"_id": 0})
     scenes = await db.scenes.find({"project_id": project_id}).sort("scene_number", 1).to_list(500)
     metadata = await db.metadata_packages.find_one({"project_id": project_id}, {"_id": 0})
-    assets = await db.assets.find({"project_id": project_id}, {"_id": 0}).to_list(500)
+    assets = await db.assets.find({"project_id": project_id}, {"_id": 0}).to_list(1000)
     return {
         "autofit": suggestion,
         "preflight": render_service.validate_prerequisites(project, script, scenes, metadata, assets),
@@ -3013,7 +4515,6 @@ async def render_autofit_duration(project_id: str, user=Depends(get_current_user
 async def render_start(project_id: str,
                        body: RenderStartRequest = Body(default=None),
                        user=Depends(get_current_user)):
-    _check_render_rate(user["id"])
     db = get_db()
     # Per-tenant spend caps + metering
     try:
@@ -3061,11 +4562,14 @@ async def render_start(project_id: str,
     script = await db.scripts.find_one({"project_id": project_id}, {"_id": 0})
     scenes = await db.scenes.find({"project_id": project_id}).sort("scene_number", 1).to_list(500)
     metadata = await db.metadata_packages.find_one({"project_id": project_id}, {"_id": 0})
-    assets = await db.assets.find({"project_id": project_id}, {"_id": 0}).to_list(500)
+    assets = await db.assets.find({"project_id": project_id}, {"_id": 0}).to_list(1000)
     check = render_service.validate_prerequisites(project, script, scenes, metadata, assets)
     if not check["ok"]:
+        footage_issues = [
+            item for item in check["issues"] if "required distinct clips" in str(item)
+        ]
         detail: dict = {
-            "message": "Render prerequisites not met",
+            "message": " ".join(footage_issues) if footage_issues else "Render prerequisites not met",
             "issues": check["issues"],
             "checklist": check["checklist"],
         }
@@ -3076,7 +4580,9 @@ async def render_start(project_id: str,
             detail["autofit_suggestion"] = suggestion
             detail["autofit_endpoint"] = f"/api/projects/{project_id}/render/autofit-duration"
         raise HTTPException(status_code=400, detail=detail)
-    # Pass burn_subtitles and aspect to queue (burn defaults False as per user request — not during production)
+    # Pass burn_subtitles and aspect to queue (burn defaults True — captions on by default, untick to render without)
+    # Rate-limit is charged only once a render actually queues (after prereq validation).
+    _check_render_rate(user["id"])
     try:
         job = await render_service.queue_render(
             project_id, requested_by=user["id"], burn_subtitles=bool(body.burn_subtitles),
@@ -3085,6 +4591,7 @@ async def render_start(project_id: str,
         )
     except RuntimeError as e:
         raise HTTPException(status_code=409, detail=_scrub_email(str(e)))
+    _record_render(user["id"])
     import logging as _logging
     _logging.getLogger("facelessforge.render").info("render start project=%s user=%s", project_id, _scrub_email(user.get("email","")))
     return _render_job_payload(job)
@@ -3112,8 +4619,17 @@ async def render_get_job(project_id: str, job_id: str, user=Depends(get_current_
 
 
 @router.get("/projects/{project_id}/render/jobs/{job_id}/download")
-async def download_render_job(project_id: str, job_id: str, user=Depends(get_current_user)):
-    """Redirect to a freshly resolved URL for one completed render job."""
+async def download_render_job(
+    project_id: str,
+    job_id: str,
+    download: bool = False,
+    user=Depends(get_current_user),
+):
+    """Redirect to a freshly resolved URL for one completed render job.
+
+    ``download=1`` signs the object with an attachment disposition so the MP4
+    is saved by the browser. Without it the URL stays inline for the player.
+    """
     db = get_db()
     project = await db.projects.find_one({"id": project_id}, {"_id": 0})
     _ensure_project_access(project, user)
@@ -3124,7 +4640,8 @@ async def download_render_job(project_id: str, job_id: str, user=Depends(get_cur
     }, {"_id": 0})
     if not job:
         raise HTTPException(status_code=404, detail="Completed render not found")
-    delivery_url = resolve_delivery_url(job)
+    attachment = _download_filename(project) if download else None
+    delivery_url = resolve_delivery_url(job, download_filename=attachment)
     if not delivery_url:
         raise HTTPException(status_code=404, detail="Render artifact is unavailable")
     return RedirectResponse(url=delivery_url, status_code=302)
@@ -3142,6 +4659,73 @@ async def render_cancel_job(project_id: str, job_id: str, user=Depends(get_curre
         raise HTTPException(status_code=400, detail="Job is not cancellable in its current state.")
     job = await db.render_jobs.find_one({"id": job_id, "project_id": project_id}, {"_id": 0})
     return _ser(job)
+
+
+@router.post("/projects/{project_id}/render/jobs/{job_id}/add-captions", status_code=202)
+async def render_add_captions(
+    project_id: str,
+    job_id: str,
+    background_tasks: BackgroundTasks,
+    user=Depends(get_current_user),
+):
+    """Burn captions onto a NEW copy of a completed render — no re-render.
+
+    The finished MP4 is fetched from storage, captions are burned in with
+    the render pipeline's own Whisper/subtitle code (reusing an existing
+    SRT/ASS when one survived, transcribing with faster-whisper otherwise),
+    and the captioned copy is uploaded under a new key. The original file
+    is never overwritten. No credits are charged: this is a post-process
+    on a render that was already paid for. Progress is polled through the
+    normal GET render-jobs endpoint.
+    """
+    from ..add_captions import run_add_captions
+
+    db = get_db()
+    project = await db.projects.find_one({"id": project_id}, {"_id": 0})
+    _ensure_project_access(project, user, write=True)
+    if user["role"] == "viewer":
+        raise HTTPException(status_code=403, detail="Viewer cannot add captions")
+    source = await db.render_jobs.find_one({"id": job_id, "project_id": project_id}, {"_id": 0})
+    if not source:
+        raise HTTPException(status_code=404, detail="Render job not found")
+    if str(source.get("status", "")).lower() not in render_service.COMPLETED_RENDER_STATUS_VALUES:
+        raise HTTPException(status_code=400, detail="Only a completed render can have captions added")
+    # Idempotent: a captions job already running for this source is returned
+    # instead of starting a second burn on the same video.
+    existing = await db.render_jobs.find_one(
+        {"project_id": project_id, "source_job_id": job_id, "kind": "add_captions",
+         "status": {"$in": ["queued", "rendering", "validating", "preparing_assets", "verifying"]}},
+        {"_id": 0})
+    if existing:
+        return _render_job_payload(existing)
+    new_job_id = str(uuid.uuid4())
+    now = datetime.now(timezone.utc)
+    doc = {
+        "id": new_job_id,
+        "project_id": project_id,
+        "source_job_id": job_id,
+        "kind": "add_captions",
+        "status": "rendering",
+        "progress": 5,
+        "current_step": "starting",
+        "output_path": None,
+        "output_url": None,
+        "release_eligible": False,
+        "duration": source.get("duration"),
+        "error_message": None,
+        "requested_by": user["id"],
+        "started_at": None,
+        "completed_at": None,
+        "created_at": now,
+        "updated_at": now,
+        "burn_subtitles": True,
+        "captions_burned": False,
+        "aspect_ratio": source.get("aspect_ratio") or project.get("aspect_ratio") or "9:16",
+        "render_mode": source.get("render_mode") or "editorial",
+    }
+    await db.render_jobs.insert_one(dict(doc))
+    background_tasks.add_task(run_add_captions, project_id, job_id, new_job_id, user["id"])
+    return _render_job_payload(doc)
 
 
 # Also add batch via external proxy for VideoForge compatibility
@@ -3193,29 +4777,62 @@ def _scrub_email(s: str) -> str:
     return re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[email-redacted]", str(s))
 def _check_render_rate(user_id: str):
     now = _time.time()
-    bucket = _RENDER_RATE.get(user_id, [])
-    bucket = [t for t in bucket if now - t < 3600]
+    bucket = [t for t in _RENDER_RATE.get(user_id, []) if now - t < 3600]
     if len(bucket) >= 5:
-        raise HTTPException(status_code=429, detail="Rate limited: 5 renders per hour")
-    bucket.append(now)
-    _RENDER_RATE[user_id] = bucket
+        raise HTTPException(status_code=429, detail="Rate limited: 5 renders per hour",
+                            headers={"Retry-After": str(int(3600 - (now - bucket[0])) + 1)})
+    _RENDER_RATE[user_id] = bucket  # prune only; do NOT append here
+
+def _record_render(user_id: str):
+    _RENDER_RATE.setdefault(user_id, []).append(_time.time())
 
 @router.get("/billing/balance")
 async def billing_balance(user=Depends(get_current_user)):
-    from ..db import get_db as _get_db
-    db = _get_db()
+    """Return the real balance. Never invent one when the source is unavailable.
+
+    The primary billing status carries ``operator_unmetered`` for admin accounts.
+    The Redis tenant mirror is a second real source, but it is not authoritative
+    for admin/unmetered status, so it is reported with that flag false and an
+    explicit ``balance_source`` marker. If neither source can be read we fail
+    closed with 503 rather than fabricating a 30-credit balance.
+    """
     try:
         from ..billing import get_billing_status_for_user
         return await get_billing_status_for_user(user)
     except Exception:
-        try:
-            import redis
-            r = redis.Redis(host=os.getenv("REDIS_HOST","localhost"), port=int(os.getenv("REDIS_PORT","6379")), decode_responses=True)
-            data = r.hgetall(f"tenant:{user['id']}")
-            credits = int(data.get("credits", 0) or 0)
-            return {"credits": credits, "remaining": credits, "monthly": 150, "quota": 150, "plan": "free", "balance": credits}
-        except:
-            return {"credits": 30, "remaining": 30, "monthly": 30, "quota": 30, "plan": "free", "balance": 30}
+        logging.getLogger("facelessforge.routes").warning(
+            "billing status unavailable user=%s", user.get("id"), exc_info=True)
+    try:
+        import redis
+        r = redis.Redis(
+            host=os.getenv("REDIS_HOST", "localhost"),
+            port=int(os.getenv("REDIS_PORT", "6379")),
+            decode_responses=True,
+            socket_connect_timeout=2,
+            socket_timeout=2,
+        )
+        data = r.hgetall(f"tenant:{user['id']}") or {}
+        raw = data.get("credits")
+        if raw is not None:
+            credits = int(raw or 0)
+            return {
+                "operator_unmetered": False,
+                "credits": credits, "remaining": credits, "balance": credits,
+                "can_generate": credits > 0,
+                "balance_source": "redis_tenant_mirror",
+            }
+    except Exception:
+        logging.getLogger("facelessforge.routes").warning(
+            "billing redis mirror unavailable user=%s", user.get("id"), exc_info=True)
+    raise HTTPException(status_code=503, detail={
+        "code": "billing_unavailable",
+        "message": "Credit balance is temporarily unavailable; no balance was assumed.",
+    })
+
+@router.get("/billing/credits")
+async def billing_credits(user=Depends(get_current_user)):
+    """Credit balance used by the dashboard. Same payload as /billing/balance."""
+    return await billing_balance(user)
 
 @router.get("/thumbnails/{asset_id}")
 async def get_thumbnail(asset_id: str, request: Request, user=Depends(get_current_user)):
@@ -3255,6 +4872,13 @@ async def get_thumbnail(asset_id: str, request: Request, user=Depends(get_curren
         ct = "image/png" if ext==".png" else "image/jpeg" if ext in (".jpg",".jpeg") else "image/svg+xml" if ext==".svg" else "image/png"
         return FileResponse(str(served), media_type=ct, headers={"Content-Disposition": f'inline; filename="{asset_id}{ext}"'})
     url = asset.get("preview_url")
+    # A storage_key outside the canonical thumbnail path must not be signed.
+    # The stored preview URL, if any, is the same fallback as before.
+    key = asset.get("storage_key")
+    if isinstance(key, str) and key in allowed_keys:
+        fresh = resolve_asset_url(asset)
+        if fresh:
+            url = fresh
     if url:
         return Response(status_code=302, headers={"Location": url})
     fallback = Path(__file__).parent.parent / "static" / "thumbs" / "fallback.png"
@@ -3264,7 +4888,6 @@ async def get_thumbnail(asset_id: str, request: Request, user=Depends(get_curren
 
 @router.post("/render/full/{project_id}")
 async def render_full(project_id: str, user=Depends(get_current_user)):
-    _check_render_rate(user["id"])
     db = get_db()
     project = await db.projects.find_one({"id": project_id}, {"_id": 0})
     _ensure_project_access(project, user, write=True)
@@ -3274,14 +4897,17 @@ async def render_full(project_id: str, user=Depends(get_current_user)):
     script = await db.scripts.find_one({"project_id": project_id}, {"_id": 0})
     scenes = await db.scenes.find({"project_id": project_id}).sort("scene_number", 1).to_list(500)
     metadata = await db.metadata_packages.find_one({"project_id": project_id}, {"_id": 0})
-    assets = await db.assets.find({"project_id": project_id}, {"_id": 0}).to_list(500)
+    assets = await db.assets.find({"project_id": project_id}, {"_id": 0}).to_list(1000)
     check = render_service.validate_prerequisites(project, script, scenes, metadata, assets)
     if not check["ok"]:
         raise HTTPException(status_code=400, detail={"message": "Prerequisites not met", "issues": check["issues"]})
+    # Rate-limit is charged only once a render actually queues (after prereq validation).
+    _check_render_rate(user["id"])
     try:
         job = await render_service.queue_render(project_id, requested_by=user["id"])
     except RuntimeError as e:
         raise HTTPException(status_code=409, detail=_scrub_email(str(e)))
+    _record_render(user["id"])
     import logging as _logging
     _logging.getLogger("facelessforge.render").info("full render queued project=%s user=%s", project_id, _scrub_email(user.get("email","")))
     return {"queued": True, "job": _ser(job)}
@@ -3424,10 +5050,26 @@ async def admin_diagnostics(_admin=Depends(require_roles("admin"))):
         ),
     }
 
+    # The storage probe is synchronous boto3 (put/head/delete) with no timeout
+    # of its own, and it runs on the event loop: a stalled R2 call blocks the
+    # whole API server (Dec 2026: Diagnostics hung ~60s in the browser while
+    # the probe alone takes ~3.5s healthy). Run it in a thread and cap it.
+    try:
+        storage_probe = await asyncio.wait_for(
+            asyncio.to_thread(_live_storage_probe), timeout=10
+        )
+    except asyncio.TimeoutError:
+        storage_probe = {
+            "probe_ok": False,
+            "probe_latency_ms": None,
+            "probe_error": "storage probe timed out after 10s",
+            "probed_at": None,
+        }
+
     storage_info = {
         **retention_service.disk_usage_report(),
         **storage_status_fn(),
-        **_live_storage_probe(),
+        **storage_probe,
     }
 
     ok = bool(
@@ -3468,6 +5110,12 @@ async def admin_diagnostics(_admin=Depends(require_roles("admin"))):
             "projects": project_count,
         },
     }
+
+
+@router.get("/admin/retention/preview")
+async def admin_retention_preview(_admin=Depends(require_roles("admin"))):
+    """Count what a retention sweep would remove. Does not delete or update anything."""
+    return await retention_service.preview_cleanup()
 
 
 @router.post("/admin/retention/run")
@@ -3555,7 +5203,7 @@ async def export_package_zip(project_id: str, user=Depends(get_current_user)):
                         "model": v.get("model"),
                         "mock": v.get("mock"),
                         "status": v.get("status"),
-                        "preview_url": v.get("preview_url"),
+                        "preview_url": resolve_asset_url(v) or v.get("preview_url"),
                         "preview_path": v.get("preview_path"),
                         "text_excerpt": v.get("text_excerpt"),
                         "is_full_script": v.get("scene_id") is None,
@@ -3578,8 +5226,7 @@ async def export_package_zip(project_id: str, user=Depends(get_current_user)):
                 "url": latest_payload.get("output_url"),
                 "completed_at": (latest.get("completed_at").isoformat()
                     if isinstance(latest.get("completed_at"), datetime) else latest.get("completed_at")),
-                "width": 1920,
-                "height": 1080,
+                **_output_frame(project, latest),
                 "fps": 30,
                 "video_codec": "h264",
                 "audio_codec": "aac",
@@ -3648,15 +5295,23 @@ async def analytics_overview(user=Depends(get_current_user)):
         }},
     ]).to_list(length=None)
     by_day = {str(r.get("_id") or ""): int(r.get("n") or 0) for r in by_day_rows if r.get("_id")}
-    # EST MONTHLY OUTPUT = count of projects where status=completed in last 30d * 4.3 (weekly avg)
+    # EST MONTHLY OUTPUT = weekly completion pace x 4.3 weeks/month.
+    # The x4.3 multiplier only makes sense on a WEEKLY count: the old
+    # code counted the last 30 days and still multiplied by 4.3,
+    # inflating the projection ~4.3x (14 in 30d showed as 60.2/month).
+    cutoff_7d = _now() - timedelta(days=7)
+    completed_last_7d = await projects_coll.count_documents(
+        {**q, "status": "COMPLETED", "created_at": {"$gte": cutoff_7d}}
+    )
     cutoff = _now() - timedelta(days=30)
     completed_last_30d = await projects_coll.count_documents(
         {**q, "status": "COMPLETED", "created_at": {"$gte": cutoff}}
     )
-    # Fallback if no completed in last 30d but there are completed overall, use completed count for projection (better than 0)
-    monthly_output_projection = round(completed_last_30d * 4.3, 1) if completed_last_30d else round(completed * 4.3, 1) if completed else 0.0
-    # TOTAL EST COST = EST OUTPUT * 3 credits (1 render = 3cr). 572 min total should not multiply. Remove 11435cr calc.
-    total_estimated_cost_credits = round(monthly_output_projection * 3, 1)
+    # Fallback: a 30-day count is already a monthly pace, use it as-is.
+    monthly_output_projection = round(completed_last_7d * 4.3, 1) if completed_last_7d else round(completed_last_30d, 1) if completed_last_30d else 0.0
+    # TOTAL EST COST = EST OUTPUT * 7 credits (default render band; actual
+    # charge is 6/7/23 by length). 572 min total should not multiply.
+    total_estimated_cost_credits = round(monthly_output_projection * 7, 1)
 
     # Queue info: max 3 concurrent, rest queued (for 135 ready, show 3 rendering, 132 queued)
     try:
@@ -3678,10 +5333,11 @@ async def analytics_overview(user=Depends(get_current_user)):
         "average_quality_score": round(avg_q, 1),
         "total_estimated_cost": total_estimated_cost_credits,
         "total_estimated_cost_credits": total_estimated_cost_credits,
-        "total_estimated_cost_formula": "1 render = 3cr",
+        "total_estimated_cost_formula": "1 render = 7cr (default band; 6/7/23 by length)",
         "monthly_output_projection": monthly_output_projection,
-        "monthly_output_formula": "completed_last_30d * 4.3",
+        "monthly_output_formula": "completed_last_7d * 4.3",
         "completed_last_30d": completed_last_30d,
+        "completed_last_7d": completed_last_7d,
         "is_admin_view": is_admin_view,
         "render_queue": {"active": rendering_jobs, "queued": queued_jobs, "max": 3, "display": queue_display, "ready_projects": status_counts.get("READY_TO_RENDER", 0)},
         "status_counts": status_counts,
@@ -3889,7 +5545,10 @@ async def public_share(token: str):
         {"_id": 0},
         sort=[("completed_at", -1)],
     )
-    final_render_payload = _render_job_payload(final_render)
+    final_render_payload = (
+        _render_job_payload(final_render)
+        if render_service.has_visual_release_evidence(final_render) else None
+    )
 
     # Increment view count and update last viewed
     await db.projects.update_one(
@@ -3940,17 +5599,16 @@ async def public_share(token: str):
             {"name": t.get("name"), "brief": t.get("brief")}
             for t in thumbnails if t.get("brief")
         ],
-        "selected_thumbnail_url": selected_thumb.get("preview_url") if selected_thumb else None,
+        "selected_thumbnail_url": resolve_asset_url(selected_thumb) if selected_thumb else None,
         "selected_voiceover": ({
-            "preview_url": selected_voice.get("preview_url"),
+            "preview_url": resolve_asset_url(selected_voice),
             "duration": selected_voice.get("duration"),
             "voice_style": selected_voice.get("voice_style"),
         } if selected_voice else None),
         "final_video": ({
             "url": final_render_payload.get("output_url"),
             "duration": final_render.get("duration"),
-            "width": 1920,
-            "height": 1080,
+            **_output_frame(project, final_render),
             "download_url": final_render_payload.get("output_url"),
             "gcs_mirror": final_render_payload.get("output_url"),
             "r2_mirror": final_render_payload.get("output_url"),
@@ -3998,6 +5656,8 @@ async def email_preview(project_id: str, user=Depends(get_current_user)):
         {"_id": 0},
         sort=[("completed_at", -1)],
     )
+    if not render_service.has_visual_release_evidence(final):
+        raise HTTPException(status_code=409, detail="Visual QA has not cleared the render.")
     mp4_url = resolve_delivery_url(final) or f"/api/projects/{project_id}/download"
     share_url = None
     if project.get("share_enabled") and project.get("share_token"):
@@ -4028,6 +5688,8 @@ async def email_send(project_id: str, user=Depends(get_current_user)):
         {"_id": 0},
         sort=[("completed_at", -1)],
     )
+    if not render_service.has_visual_release_evidence(final):
+        raise HTTPException(status_code=409, detail="Visual QA has not cleared the render.")
     mp4_url = resolve_delivery_url(final)
     if not mp4_url:
         raise HTTPException(status_code=400, detail="No completed render — MP4 not ready yet")
@@ -4269,8 +5931,12 @@ async def create_publish_intent(project_id: str, body: dict = Body(...), user=De
     approval = await db.approvals.find_one({"project_id": project_id}, {"_id": 0})
     if not manifest or not approval or manifest.get("video_hash") != approval.get("video_hash"):
         raise HTTPException(status_code=400, detail="Publish blocked: no valid approval for current video_hash/manifest_hash")
+    job = await db.render_jobs.find_one(
+        {"id": manifest.get("job_id"), "project_id": project_id}, {"_id": 0},
+    )
+    require_publishable_render(job)
     # Check QA
-    qa = await db.qa_reports.find_one({"project_id": project_id}, {"_id": 0}, sort=[("created_at", -1)])
+    qa = await db.qa_reports.find_one({"project_id": project_id, "job_id": job["id"]}, {"_id": 0}, sort=[("created_at", -1)])
     if qa and qa.get("blocked"):
         raise HTTPException(status_code=400, detail=f"Publish blocked: QA blocked {qa['blocked']}")
     try:
@@ -4281,6 +5947,19 @@ async def create_publish_intent(project_id: str, body: dict = Body(...), user=De
             raise HTTPException(status_code=409, detail="Publish intent already exists for this release+channel")
         raise
     return {"ok": True, "intent": doc}
+
+@router.post("/projects/{project_id}/release-stale-lock")
+async def release_stale_project_lock(project_id: str, user=Depends(get_current_user)):
+    """Operator recovery endpoint to clear a stuck auto-attach lease or stale commit barrier."""
+    ensure_operator(user)
+    db = get_db()
+    outcome = await project_lease.force_release_stale_asset_lock(db, project_id)
+    if outcome.get("reason") == "project_not_found":
+        raise HTTPException(status_code=404, detail="Project not found")
+    if outcome.get("reason") == "lock_still_active":
+        raise HTTPException(status_code=409, detail="Asset lock is still active and below stale recovery threshold")
+    return {"ok": True, **outcome}
+
 
 @router.get("/projects/{project_id}/compliance/checklist")
 async def get_compliance_checklist(project_id: str, user=Depends(get_current_user)):

@@ -51,8 +51,13 @@
 *.pem
 *.tsbuildinfo
 *credentials.json*
+*password*.txt
 *pyc*
 *token.json*
+*.env.save
+*.env.backup*
+backup/
+backups/
 *~
 -e 
 .DS_Store

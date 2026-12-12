@@ -104,7 +104,7 @@ export default function ProjectDetailPage() {
     return (
       <AppShell>
         <TopBar title="Project" />
-        <div className="p-8 text-sm text-zinc-500 font-mono">Loading…</div>
+        <div className="p-8 text-sm text-[var(--ff-text-dim)] font-mono">Loading…</div>
       </AppShell>
     );
   }
@@ -113,7 +113,7 @@ export default function ProjectDetailPage() {
       <AppShell>
         <TopBar title="Project not found" />
         <div className="p-8">
-          <button onClick={() => navigate("/app/projects")} className="text-sm text-[#00E5FF]">← Back</button>
+          <button onClick={() => navigate("/app/projects")} className="text-sm text-[var(--ff-accent)]">← Back</button>
         </div>
       </AppShell>
     );
@@ -125,9 +125,9 @@ export default function ProjectDetailPage() {
     return (
       <AppShell>
         <TopBar title="Project unavailable" />
-        <div className="p-8 space-y-4 text-sm text-zinc-300">
+        <div className="p-8 space-y-4 text-sm text-[var(--ff-text)]">
           <p>Project details could not be loaded. Your saved work has not been deleted.</p>
-          <button type="button" onClick={fetchView} className="text-[#00E5FF] underline">
+          <button type="button" onClick={fetchView} className="text-[var(--ff-accent)] underline">
             Reload project
           </button>
         </div>
@@ -147,7 +147,7 @@ export default function ProjectDetailPage() {
             <button
               onClick={() => navigate("/app/projects")}
               data-testid="back-to-projects"
-              className="flex items-center gap-1 text-xs text-zinc-400 hover:text-white px-2 py-1"
+              className="flex items-center gap-1 text-xs text-[var(--ff-text-muted)] hover:text-[var(--ff-text)] px-2 py-1"
             >
               <ArrowLeft size={12} /> All projects
             </button>
@@ -156,7 +156,7 @@ export default function ProjectDetailPage() {
                 data-testid="delete-project-btn"
                 onClick={remove}
                 disabled={deleting}
-                className="flex items-center gap-1.5 text-xs text-[#FF3366] hover:bg-[#FF3366]/10 border border-[#FF3366]/20 px-2 py-1.5 rounded-sm transition-colors disabled:opacity-50"
+                className="flex items-center gap-1.5 text-xs text-[var(--ff-error)] hover:bg-[#FF3366]/10 border border-[#FF3366]/20 px-2 py-1.5 rounded-sm transition-colors disabled:opacity-50"
               >
                 {deleting ? <Loader2 size={12} className="animate-spin" /> : <Trash2 size={12} />}
                 Delete
@@ -169,17 +169,17 @@ export default function ProjectDetailPage() {
       <div className="p-8 space-y-6">
         {/* Header summary */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-          <div className="lg:col-span-2 border border-[rgba(59,130,246,0.15)] bg-[#1c2333] p-6 rounded-sm space-y-4">
+          <div className="lg:col-span-2 border border-[rgba(59,130,246,0.15)] bg-[var(--ff-surface)] p-6 rounded-sm space-y-4">
             <div className="flex items-center gap-3">
               <StatusBadge status={project.status} />
-              <span className="font-mono text-[10px] text-zinc-500 uppercase tracking-widest">
+              <span className="font-mono text-[10px] text-[var(--ff-text-dim)] uppercase tracking-widest">
                 Target · {formatDuration(project.target_duration)}
               </span>
-              <span className="font-mono text-[10px] text-zinc-500 uppercase tracking-widest">
+              <span className="font-mono text-[10px] text-[var(--ff-text-dim)] uppercase tracking-widest">
                 Est. cost · {formatCurrency(project.estimated_cost)}
               </span>
             </div>
-            <p className="text-sm text-slate-300 leading-relaxed">{project.topic}</p>
+            <p className="text-sm text-[var(--ff-text)] leading-relaxed">{project.topic}</p>
             <div className="grid grid-cols-2 md:grid-cols-3 gap-4 pt-3 border-t border-[rgba(59,130,246,0.15)]">
               {[
                 ["Who's watching? ⓘ", project.audience, "Who will watch this? This shapes voice + examples"],
@@ -190,30 +190,30 @@ export default function ProjectDetailPage() {
                 ["Visual", project.visual_style, null],
               ].map(([k, v, tip]) => (
                 <div key={k} className="relative group">
-                  <div className="font-mono text-[10px] uppercase tracking-widest text-slate-400 mb-1 flex items-center gap-1">{k}
-                    {tip && <span className="inline-flex w-3 h-3 rounded-full bg-blue-500/20 border border-blue-400/40 text-blue-400 text-[8px] items-center justify-center">ⓘ</span>}
+                  <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-muted)] mb-1 flex items-center gap-1">{k}
+                    {tip && <span className="inline-flex w-3 h-3 rounded-full bg-blue-500/20 border border-blue-400/40 text-[var(--ff-primary)] text-[8px] items-center justify-center">ⓘ</span>}
                   </div>
-                  {tip && <span className="hidden group-hover:block absolute left-0 bottom-full mb-1 bg-slate-800 text-xs text-slate-100 px-2 py-1 rounded shadow z-10 whitespace-nowrap">{tip}</span>}
-                  <div className="text-sm text-slate-200 truncate">{v}</div>
+                  {tip && <span className="hidden group-hover:block absolute left-0 bottom-full mb-1 bg-[var(--ff-surface-2)] text-xs text-[var(--ff-text)] px-2 py-1 rounded shadow z-10 whitespace-nowrap">{tip}</span>}
+                  <div className="text-sm text-[var(--ff-text)] truncate">{v}</div>
                 </div>
               ))}
             </div>
           </div>
 
-          <div className="border border-[rgba(59,130,246,0.15)] bg-[#1c2333] p-6 rounded-sm space-y-4">
+          <div className="border border-[rgba(59,130,246,0.15)] bg-[var(--ff-surface)] p-6 rounded-sm space-y-4">
             <QualityScore score={project.quality_score || 0} />
             <div className="pt-4 border-t border-[rgba(59,130,246,0.15)] flex items-center gap-3">
               <a
                 data-testid="export-script-txt"
                 href={`${API}/projects/${project.id}/export/script.txt`}
-                className="flex-1 flex items-center justify-center gap-1.5 border border-[rgba(59,130,246,0.15)] text-slate-200 hover:text-[#00E5FF] hover:border-[#00E5FF] text-xs font-mono uppercase tracking-widest px-2 py-2 rounded-sm transition-colors"
+                className="flex-1 flex items-center justify-center gap-1.5 border border-[rgba(59,130,246,0.15)] text-[var(--ff-text)] hover:text-[var(--ff-accent)] hover:border-[var(--ff-accent)] text-xs font-mono uppercase tracking-widest px-2 py-2 rounded-sm transition-colors"
               >
                 <Download size={12} /> TXT
               </a>
               <a
                 data-testid="export-scenes-csv-top"
                 href={`${API}/projects/${project.id}/export/scenes.csv`}
-                className="flex-1 flex items-center justify-center gap-1.5 border border-[rgba(59,130,246,0.15)] text-slate-200 hover:text-[#00E5FF] hover:border-[#00E5FF] text-xs font-mono uppercase tracking-widest px-2 py-2 rounded-sm transition-colors"
+                className="flex-1 flex items-center justify-center gap-1.5 border border-[rgba(59,130,246,0.15)] text-[var(--ff-text)] hover:text-[var(--ff-accent)] hover:border-[var(--ff-accent)] text-xs font-mono uppercase tracking-widest px-2 py-2 rounded-sm transition-colors"
               >
                 <Download size={12} /> CSV
               </a>
@@ -237,8 +237,8 @@ export default function ProjectDetailPage() {
               onClick={() => setTab(t.id)}
               className={`px-4 py-3 text-sm font-medium border-b-2 transition-colors whitespace-nowrap ${
                 tab === t.id
-                  ? "border-[#00E5FF] text-white"
-                  : "border-transparent text-zinc-500 hover:text-white"
+                  ? "border-[var(--ff-accent)] text-[var(--ff-text)]"
+                  : "border-transparent text-[var(--ff-text-dim)] hover:text-[var(--ff-text)]"
               }`}
             >
               {t.label}
@@ -268,10 +268,12 @@ export default function ProjectDetailPage() {
                 />
                 <OverviewTile
                   label="Final video"
-                  ready={!!render_job && String(render_job.status || "").toLowerCase() === "completed" && !!(render_job.output_storage_key || render_job.output_url)}
+                  ready={render_job?.ready_for_delivery === true}
                   sub={
                     render_job && String(render_job.status || "").toLowerCase() === "completed" && (render_job.output_storage_key || render_job.output_url)
-                      ? `MP4 ready · ${render_job.duration ? `${Math.round(render_job.duration)}s` : ""}`
+                      ? (render_job.ready_for_delivery === true
+                        ? `MP4 ready · ${render_job.duration ? `${Math.round(render_job.duration)}s` : ""}`
+                        : "Private preview · QA pending")
                       : render_job && ["queued","validating","preparing_assets","rendering","verifying"].includes(String(render_job.status || "").toLowerCase())
                       ? `Rendering · ${render_job.progress || 0}%`
                       : "Not rendered"
@@ -280,8 +282,8 @@ export default function ProjectDetailPage() {
               </div>
               {String(render_job?.status || "").toLowerCase() === "completed" && (render_job.output_storage_key || render_job.output_url) && (
                 <div data-testid="overview-final-video" className="border border-[#00FF66]/30 bg-[#00FF66]/5 rounded-sm p-4 space-y-3">
-                  <div className="font-mono text-[10px] uppercase tracking-widest text-[#00FF66]">
-                    Final video · ready
+                  <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-success)]">
+                    {render_job.ready_for_delivery === true ? "Final video · ready" : "Private preview · QA pending"}
                   </div>
                   <video
                     controls
@@ -369,17 +371,17 @@ export default function ProjectDetailPage() {
 
 function OverviewTile({ label, ready, sub }) {
   return (
-    <div className="border border-[rgba(59,130,246,0.15)] bg-[#1c2333] p-5 rounded-sm">
+    <div className="border border-[rgba(59,130,246,0.15)] bg-[var(--ff-surface)] p-5 rounded-sm">
       <div className="flex items-center justify-between mb-4">
-        <span className="font-mono text-[10px] uppercase tracking-widest text-zinc-500">{label}</span>
+        <span className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)]">{label}</span>
         <span
           className="font-mono text-[10px] uppercase tracking-widest"
-          style={{ color: ready ? "#00FF66" : "#71717A" }}
+          style={{ color: ready ? "var(--ff-success)" : "var(--ff-text-muted)" }}
         >
           {ready ? "Ready" : "Pending"}
         </span>
       </div>
-      <div className="text-sm text-slate-200">{sub}</div>
+      <div className="text-sm text-[var(--ff-text)]">{sub}</div>
     </div>
   );
 }

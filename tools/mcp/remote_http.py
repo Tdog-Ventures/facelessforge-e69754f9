@@ -37,6 +37,15 @@ MAX_REQUEST = 100_000
 TOKEN_TTL = 3600
 REFRESH_TTL = 30 * 24 * 3600
 CODE_TTL = 300
+# Durable token store. Tokens used to live only in memory (TOKEN_TTL = 3600s),
+# so every service restart or token expiry wiped authorisation and Gemini got
+# 401s until Troy re-ran the OAuth sign-in. The store survives restarts.
+# The systemd unit grants write access to this directory (ReadWritePaths);
+# the file itself is written atomically with mode 0600.
+TOKEN_STORE_PATH = os.environ.get(
+    "FACELESSFORGE_REMOTE_MCP_TOKEN_STORE",
+    "/opt/ethinx/facelessforge-mcp-remote/tokens.json",
+)
 READ_ONLY_NAMES = {
     "connection_status",
     "render_status",
@@ -70,6 +79,49 @@ class OAuthState:
         self.codes: dict[str, dict] = {}
         self.access_tokens: dict[str, float] = {}
         self.refresh_tokens: dict[str, float] = {}
+        self._load()
+
+    def _load(self) -> None:
+        """Restore tokens issued before a restart. A missing or corrupt
+        store just means starting empty — never fail startup over it."""
+        try:
+            with open(TOKEN_STORE_PATH, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        now = time.time()
+        codes = data.get("codes", {})
+        if isinstance(codes, dict):
+            self.codes = {key: value for key, value in codes.items()
+                          if isinstance(value, dict) and value.get("expires", 0) > now}
+        for name in ("access_tokens", "refresh_tokens"):
+            store = data.get(name, {})
+            if isinstance(store, dict):
+                setattr(self, name, {key: float(value) for key, value in store.items()
+                                     if isinstance(value, (int, float)) and value > now})
+
+    def _save(self) -> None:
+        """Atomically persist the current token state. Called with the lock
+        held, after every mutation. Never raises: a failed store write must
+        not break token issuance — the in-memory state stays authoritative."""
+        data = {"codes": self.codes,
+                "access_tokens": self.access_tokens,
+                "refresh_tokens": self.refresh_tokens}
+        tmp_path = TOKEN_STORE_PATH + ".tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, separators=(",", ":"))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, TOKEN_STORE_PATH)
+        except OSError:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
     def prune(self) -> None:
         now = time.time()
@@ -84,12 +136,15 @@ class OAuthState:
         with self.lock:
             self.prune()
             self.codes[code] = payload | {"expires": time.time() + CODE_TTL}
+            self._save()
         return code
 
     def exchange_code(self, code: str) -> dict | None:
         with self.lock:
             self.prune()
-            return self.codes.pop(code, None)
+            record = self.codes.pop(code, None)
+            self._save()
+            return record
 
     def issue_tokens(self) -> dict:
         access = secrets.token_urlsafe(40)
@@ -99,6 +154,7 @@ class OAuthState:
             self.prune()
             self.access_tokens[access] = now + TOKEN_TTL
             self.refresh_tokens[refresh] = now + REFRESH_TTL
+            self._save()
         return {"access_token": access, "token_type": "Bearer", "expires_in": TOKEN_TTL,
                 "refresh_token": refresh, "scope": "facelessforge.read"}
 
@@ -119,15 +175,28 @@ class OAuthState:
         with self.lock:
             self.access_tokens.pop(token, None)
             self.refresh_tokens.pop(token, None)
+            self._save()
 
 
 STATE = OAuthState()
 
 
+MUSE_REDIRECT_HOST = "agent.meta.ai"
+MUSE_REDIRECT_PATH = "/api/hatch/oauth/callback"
+
 def valid_redirect(uri: str) -> bool:
     parsed = urlsplit(uri)
-    return (parsed.scheme == "https" and parsed.hostname in GOOGLE_REDIRECT_HOSTS
+    if (parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1")
             and not parsed.username and not parsed.password and not parsed.fragment
+            and parsed.path == "/oauth/callback"):
+        # Loopback redirect for native/CLI OAuth clients (RFC 8252). PKCE,
+        # client_id and the owner password are still enforced.
+        return True
+    if parsed.scheme != "https" or parsed.username or parsed.password or parsed.fragment:
+        return False
+    if parsed.hostname == MUSE_REDIRECT_HOST and parsed.path == MUSE_REDIRECT_PATH:
+        return True
+    return (parsed.hostname in GOOGLE_REDIRECT_HOSTS
             and parsed.path.startswith(("/r/", "/a/")))
 
 
@@ -157,7 +226,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://oauth-redirect.googleusercontent.com https://oauth-redirect-sandbox.googleusercontent.com https://oauth-redirect-test.googleusercontent.com https://agent.meta.ai https://muse.ai https://gemini.google.com https://accounts.google.com; base-uri 'none'")
 
     def send_json(self, status: int, payload: dict | list | None, extra: dict[str, str] | None = None) -> None:
         body = b"" if payload is None else json.dumps(payload, separators=(",", ":")).encode()
@@ -277,10 +346,14 @@ class Handler(BaseHTTPRequestHandler):
         location = form["redirect_uri"] + ("&" if "?" in form["redirect_uri"] else "?") + urlencode({
             "code": code, "state": form["state"]
         })
-        self.send_response(302)
+        escaped_location = html.escape(location, quote=True)
+        page = f'''<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url={escaped_location}"><title>Continue</title></head><body><a href="{escaped_location}">Continue</a></body></html>'''.encode()
+        self.send_response(200)
         self.security_headers()
-        self.send_header("Location", location)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(page)))
         self.end_headers()
+        self.wfile.write(page)
 
     def handle_token(self) -> None:
         form = self.read_form()

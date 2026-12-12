@@ -136,16 +136,16 @@ async def test_queue_render_deducts_and_stamps_charge(monkeypatch):
     db = _db(subs=[{"user_id": "user-1", "credits_remaining": 10}])
     job = await _queue(monkeypatch, db)
 
-    assert db.subscriptions.docs[0]["credits_remaining"] == 7
+    assert db.subscriptions.docs[0]["credits_remaining"] == 3
     stored = await db.render_jobs.find_one({"id": job["id"]})
     charge = stored["credit_charge"]
     assert charge == {
         "user_id": "user-1",
-        "amount": render.RENDER_CREDIT_COST,
+        "amount": 7,
         "store": "subscriptions",
         "ledger_id": charge["ledger_id"],
     }
-    charge_rows = [r for r in db.credit_transactions.docs if r["amount"] == -3]
+    charge_rows = [r for r in db.credit_transactions.docs if r["amount"] == -7]
     assert len(charge_rows) == 1
     assert charge_rows[0]["job_id"] == job["id"]
     assert charge_rows[0]["reason"] == f"render project-1"
@@ -155,7 +155,7 @@ async def test_queue_render_deducts_and_stamps_charge(monkeypatch):
 async def test_failed_render_reverses_before_marking_failed(monkeypatch):
     db = _db(subs=[{"user_id": "user-1", "credits_remaining": 10}])
     job = await _queue(monkeypatch, db)
-    assert db.subscriptions.docs[0]["credits_remaining"] == 7
+    assert db.subscriptions.docs[0]["credits_remaining"] == 3
 
     async def fail(_job_id, _project_id):
         raise RuntimeError("R2 upload failure: SignatureDoesNotMatch")
@@ -179,7 +179,7 @@ async def test_failed_render_reverses_before_marking_failed(monkeypatch):
     assert db.subscriptions.docs[0]["credits_remaining"] == 10
     refunds = [r for r in db.credit_transactions.docs if r.get("refund_id")]
     assert len(refunds) == 1
-    assert refunds[0]["amount"] == 3
+    assert refunds[0]["amount"] == 7
     assert refunds[0]["job_id"] == job["id"]
     assert refunds[0]["user_id"] == "user-1"
     assert "refund failed render project-1" in refunds[0]["reason"]
@@ -312,7 +312,7 @@ async def test_queue_insert_failure_refunds_immediately(monkeypatch):
     assert db.subscriptions.docs[0]["credits_remaining"] == 10
     refunds = [r for r in db.credit_transactions.docs if r.get("refund_id")]
     assert len(refunds) == 1
-    assert refunds[0]["amount"] == 3
+    assert refunds[0]["amount"] == 7
     assert "queue_insert_failed" in refunds[0]["reason"]
 
 
@@ -320,13 +320,46 @@ async def test_queue_insert_failure_refunds_immediately(monkeypatch):
 async def test_ff_credits_store_reversed_into_ff_credits(monkeypatch):
     """When the debit hit ff_credits, the reversal must too (not subscriptions)."""
     db = _db(
-        subs=[{"user_id": "user-1", "credits_remaining": 1}],  # < 3: forced to ff path
+        subs=[{"user_id": "user-1", "credits_remaining": 1}],  # < 7: forced to ff path
         ffs=[{"tenant_id": "user-1", "credits": 10}],
     )
     job = await _queue(monkeypatch, db)
-    assert db.ff_credits.docs[0]["credits"] == 7
+    assert db.ff_credits.docs[0]["credits"] == 3
 
     await render.reverse_render_credits(job["id"], reason="failed render")
 
     assert db.ff_credits.docs[0]["credits"] == 10
     assert db.subscriptions.docs[0]["credits_remaining"] == 1
+
+
+@pytest.mark.asyncio
+async def test_render_credit_cost_bands():
+    """Length-based pricing bands (2026-12-10): <=90s=6, <=180s=7, 23 per 30min."""
+    assert render.render_credit_cost(None) == 7  # unknown duration -> 300s default
+    assert render.render_credit_cost(0) == 7
+    assert render.render_credit_cost(60) == 6
+    assert render.render_credit_cost(90) == 6
+    assert render.render_credit_cost(91) == 7
+    assert render.render_credit_cost(180) == 7
+    assert render.render_credit_cost(181) == 23
+    assert render.render_credit_cost(1800) == 23
+    assert render.render_credit_cost(1801) == 46
+    assert render.render_credit_cost(3600) == 46  # app max target_duration
+
+
+@pytest.mark.asyncio
+async def test_queue_render_charges_by_project_duration(monkeypatch):
+    """A 60s project costs 6 credits; a 30-min project costs 23."""
+    db = _db(subs=[{"user_id": "user-1", "credits_remaining": 30}])
+    db.projects = ProjectCollection("projects", [
+        {"id": "project-60", "user_id": "user-1", "production_mode": "editorial", "target_duration": 60},
+        {"id": "project-1800", "user_id": "user-1", "production_mode": "editorial", "target_duration": 1800},
+    ])
+    job60 = await _queue(monkeypatch, db, project_id="project-60")
+    assert db.subscriptions.docs[0]["credits_remaining"] == 24
+    stored60 = await db.render_jobs.find_one({"id": job60["id"]})
+    assert stored60["credit_charge"]["amount"] == 6
+    job1800 = await _queue(monkeypatch, db, project_id="project-1800")
+    assert db.subscriptions.docs[0]["credits_remaining"] == 1
+    stored1800 = await db.render_jobs.find_one({"id": job1800["id"]})
+    assert stored1800["credit_charge"]["amount"] == 23

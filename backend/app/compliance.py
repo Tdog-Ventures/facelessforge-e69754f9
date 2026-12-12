@@ -1,32 +1,51 @@
-from starlette.middleware.base import BaseHTTPMiddleware
+import asyncio
+import os
+
+import jwt
 from fastapi.responses import JSONResponse
-import redis
-r = redis.Redis(host='localhost', port=6379, db=0, decode_responses=True)
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
+from starlette.middleware.base import BaseHTTPMiddleware
+
+from .auth import _read_token
+
+
+r = Redis.from_url(
+    os.environ.get("REDIS_URL") or "redis://localhost:6379/0",
+    decode_responses=True,
+    socket_connect_timeout=1,
+    socket_timeout=1,
+)
+
+
 class ComplianceGuard(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
-        if "/render" in request.url.path:
-            # Respect PAYMENT_PROVIDER=dodo finite credits - bypass throttle for paid tenants
-            provider = __import__("os").getenv("PAYMENT_PROVIDER","dodo").lower()
-            # Extract tenant from JWT if present to avoid anon bucket lumping
-            tenant = request.headers.get("x-tenant-id", "anon")
-            auth = request.headers.get("authorization","")
-            if auth.lower().startswith("bearer "):
-                try:
-                    import jwt as _jwt
-                    payload = _jwt.decode(auth.split(" ",1)[1], options={"verify_signature": False})
-                    tenant = str(payload.get("sub") or payload.get("tenant_id") or tenant)
-                except Exception:
-                    pass
-            # Raised per audit: 100/hour (was 20/5) — dodo finite credits already gated, free tier no longer 1/hour
-            limit = 100
-            # Admin bypass via header
-            if request.headers.get("x-bypass-ratelimit") == __import__("os").getenv("RENDER_BYPASS_TOKEN",""):
-                return await call_next(request)
-            key = f"ratelimit:{tenant}:render_hour"
+        # Status polling must not consume the render submission limit.
+        if request.method != "POST" or "/render" not in request.url.path:
+            return await call_next(request)
+        if request.headers.get("x-bypass-ratelimit") == os.getenv("RENDER_BYPASS_TOKEN", ""):
+            return await call_next(request)
+
+        tenant = request.headers.get("x-tenant-id", "anon")
+        token = _read_token(request)
+        if token:
             try:
-                count = r.incr(key)
-                if count == 1: r.expire(key, 3600)
-                if count > limit:
-                    return JSONResponse({"error":"Render throttled - 1/hour free tier","retry_after": r.ttl(key)}, status_code=429)
-            except: pass
+                payload = jwt.decode(token, options={"verify_signature": False})
+                tenant = str(payload.get("sub") or payload.get("tenant_id") or tenant)
+            except jwt.InvalidTokenError:
+                pass
+
+        key = f"ratelimit:{tenant}:render_hour"
+        try:
+            async with asyncio.timeout(1):
+                async with r.pipeline() as pipe:
+                    count, _ = await pipe.incr(key).expire(key, 3600, nx=True).execute()
+                if count > 100:
+                    return JSONResponse(
+                        {"error": "Render throttled", "retry_after": await r.ttl(key)},
+                        status_code=429,
+                    )
+        except (RedisError, TimeoutError):
+            # Preserve fail-open behavior when Redis is unavailable.
+            pass
         return await call_next(request)

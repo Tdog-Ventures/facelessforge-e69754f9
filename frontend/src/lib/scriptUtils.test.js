@@ -23,9 +23,9 @@ test("manual validation rejects empty, short, and oversize scripts", () => {
   const short = validateManualScript("only a few words here");
   expect(short.ok).toBe(false);
   expect(short.error).toContain(String(MIN_MANUAL_WORDS));
-  const long = validateManualScript(`ok ${"x".repeat(20001)}`);
+  const long = validateManualScript(`ok ${"x".repeat(60001)}`);
   expect(long.ok).toBe(false);
-  expect(long.error).toContain("20000");
+  expect(long.error).toContain("60000");
 });
 
 test("manual validation accepts a real script with stats", () => {

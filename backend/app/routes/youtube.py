@@ -24,13 +24,13 @@ from pydantic import BaseModel
 
 from ..auth import get_current_user
 from ..db import get_db
-from ..publishing_access import ensure_operator
+from ..publishing_access import ensure_operator, verified_local_render_path
 
 logger = logging.getLogger("facelessforge.youtube")
 
 router = APIRouter(prefix="/api/youtube", tags=["youtube"])
 
-SCOPES = ["https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/youtube"]
+SCOPES = ["https://www.googleapis.com/auth/youtube"]
 REDIRECT_PATH = "/api/youtube/callback"
 
 def _now():
@@ -85,15 +85,18 @@ async def youtube_auth(request: Request, user=Depends(get_current_user)):
     await db.youtube_oauth_states.delete_many({"user_id": user["id"]})
     await db.youtube_oauth_states.insert_one({"state": state, "user_id": user["id"], "expires_at": _now() + timedelta(minutes=10)})
     url = _build_auth_url(request, state)
-    connected = bool(_env("YOUTUBE_REFRESH_TOKEN"))
-    # also check DB stored token
+    tenant_id = str(user.get("tenant_id") or user.get("id") or "")
+    connected = False
+    # Check per-tenant DB stored token first (avoid single shared env token across tenants)
     try:
         db = get_db()
-        doc = await db.youtube_tokens.find_one({"id": "default"}, {"_id": 0})
+        doc = await db.youtube_tokens.find_one({"tenant_id": tenant_id}, {"_id": 0})
         if doc and doc.get("refresh_token"):
             connected = True
     except Exception:
         pass
+    if not connected and _env("ALLOW_SHARED_YOUTUBE_ENV_TOKEN", "false").lower() in ("1", "true", "yes"):
+        connected = bool(_env("YOUTUBE_REFRESH_TOKEN"))
     return {"auth_url": url, "connected": connected, "redirect_uri": _redirect_uri(request)}
 
 @router.get("/callback")
@@ -138,14 +141,22 @@ async def youtube_callback(request: Request, code: Optional[str] = None, error: 
     # Store
     try:
         db = get_db()
+        tenant_id = str(user.get("tenant_id") or user.get("id") or "")
+        now = _now()
         await db.youtube_tokens.update_one(
-            {"id": "default"},
-            {"$set": {"refresh_token": refresh_token or tok.get("refresh_token") or _env("YOUTUBE_REFRESH_TOKEN"),
-                      "access_token": access_token,
-                      "token_response": tok,
-                      "updated_at": _now(),
-                      "created_at": _now()},
-             "$setOnInsert": {"id": "default"}},
+            {"tenant_id": tenant_id},
+            {
+                "$set": {
+                    "tenant_id": tenant_id,
+                    "user_id": user.get("id"),
+                    "refresh_token": refresh_token or tok.get("refresh_token"),
+                    "access_token": access_token,
+                    "scope": tok.get("scope"),
+                    "expires_in": tok.get("expires_in"),
+                    "updated_at": now,
+                },
+                "$setOnInsert": {"id": f"tenant:{tenant_id}", "created_at": now},
+            },
             upsert=True,
         )
     except Exception as e:
@@ -162,19 +173,22 @@ async def youtube_callback(request: Request, code: Optional[str] = None, error: 
 
 @router.get("/status")
 async def youtube_status(user=Depends(get_current_user)):
-    """For AutomationPage badge: is channel connected?"""
-    env_token = _env("YOUTUBE_REFRESH_TOKEN")
+    """For AutomationPage badge: is the authenticated tenant's channel connected?"""
+    tenant_id = str(user.get("tenant_id") or user.get("id") or "")
     db_token = None
     try:
         db = get_db()
-        doc = await db.youtube_tokens.find_one({"id": "default"}, {"_id": 0})
+        doc = await db.youtube_tokens.find_one({"tenant_id": tenant_id}, {"_id": 0})
         db_token = (doc or {}).get("refresh_token")
     except Exception:
         pass
-    connected = bool(env_token or db_token)
+    allow_shared = _env("ALLOW_SHARED_YOUTUBE_ENV_TOKEN", "false").lower() in ("1", "true", "yes")
+    env_token = _env("YOUTUBE_REFRESH_TOKEN") if (allow_shared and user.get("role") == "admin") else ""
+    connected = bool(db_token or env_token)
     return {
         "connected": connected,
         "refresh_token_present": connected,
+        "token_scope": "tenant" if db_token else ("shared_operator_env" if env_token else "none"),
         "client_configured": bool(_env("YOUTUBE_CLIENT_ID") and _env("YOUTUBE_CLIENT_SECRET")),
         "channel": "FacelessForge" if connected else None,
     }
@@ -212,25 +226,25 @@ def _resolve_video_path(project_id: str) -> Optional[Path]:
             return c
     return None
 
-def _get_youtube_credentials():
-    """Build Credentials from env/DB refresh_token. Returns google.oauth2.credentials.Credentials or None."""
+async def _get_tenant_youtube_credentials(db, tenant_id: str, *, allow_env_fallback: bool = False):
+    """Build Credentials scoped strictly to tenant_id's stored OAuth refresh token."""
     try:
         from google.oauth2.credentials import Credentials
     except ImportError:
         return None
-    refresh = _env("YOUTUBE_REFRESH_TOKEN")
-    # DB fallback
-    try:
-        import asyncio
-        # sync fallback not ideal — try env only; DB token read in async context elsewhere
-        pass
-    except Exception:
-        pass
     client_id = _env("YOUTUBE_CLIENT_ID")
     client_secret = _env("YOUTUBE_CLIENT_SECRET")
-    if not refresh or not client_id or not client_secret:
+    if not client_id or not client_secret:
         return None
-    creds = Credentials(
+    refresh = ""
+    if tenant_id and db is not None:
+        doc = await db.youtube_tokens.find_one({"tenant_id": str(tenant_id)}, {"_id": 0, "refresh_token": 1})
+        refresh = ((doc or {}).get("refresh_token") or "").strip()
+    if not refresh and allow_env_fallback and _env("ALLOW_SHARED_YOUTUBE_ENV_TOKEN", "false").lower() in ("1", "true", "yes"):
+        refresh = _env("YOUTUBE_REFRESH_TOKEN")
+    if not refresh:
+        return None
+    return Credentials(
         token=None,
         refresh_token=refresh,
         token_uri="https://oauth2.googleapis.com/token",
@@ -238,7 +252,27 @@ def _get_youtube_credentials():
         client_secret=client_secret,
         scopes=SCOPES,
     )
-    return creds
+
+
+def _get_youtube_credentials():
+    """Legacy env-only credentials helper (retained for operator fallback when explicitly enabled)."""
+    try:
+        from google.oauth2.credentials import Credentials
+    except ImportError:
+        return None
+    refresh = _env("YOUTUBE_REFRESH_TOKEN")
+    client_id = _env("YOUTUBE_CLIENT_ID")
+    client_secret = _env("YOUTUBE_CLIENT_SECRET")
+    if not refresh or not client_id or not client_secret:
+        return None
+    return Credentials(
+        token=None,
+        refresh_token=refresh,
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=client_id,
+        client_secret=client_secret,
+        scopes=SCOPES,
+    )
 
 @router.post("/upload")
 async def youtube_upload(body: YoutubeUploadRequest, user=Depends(get_current_user)):
@@ -269,35 +303,22 @@ async def youtube_upload(body: YoutubeUploadRequest, user=Depends(get_current_us
     if privacy not in ("public", "private", "unlisted"):
         privacy = "public"
 
-    video_path = _resolve_video_path(body.project_id)
-    if not video_path:
-        raise HTTPException(
-            status_code=409,
-            detail="YouTube upload requires a completed MP4; render and verify the project first.",
-        )
+    job = await db.render_jobs.find_one(
+        {"project_id": body.project_id}, {"_id": 0}, sort=[("created_at", -1)],
+    )
+    video_path = await verified_local_render_path(db, job)
     if _env("YOUTUBE_MOCK", "false").lower() in ("1", "true", "yes", "on"):
         raise HTTPException(
             status_code=503,
             detail="YouTube mock mode is disabled for production uploads.",
         )
 
-    creds = _get_youtube_credentials()
-    if not creds:
-        try:
-            doc = await db.youtube_tokens.find_one({"id": "default"}, {"_id": 0})
-            rt = (doc or {}).get("refresh_token") or _env("YOUTUBE_REFRESH_TOKEN")
-            if rt and _env("YOUTUBE_CLIENT_ID") and _env("YOUTUBE_CLIENT_SECRET"):
-                from google.oauth2.credentials import Credentials
-                creds = Credentials(
-                    token=None,
-                    refresh_token=rt,
-                    token_uri="https://oauth2.googleapis.com/token",
-                    client_id=_env("YOUTUBE_CLIENT_ID"),
-                    client_secret=_env("YOUTUBE_CLIENT_SECRET"),
-                    scopes=SCOPES,
-                )
-        except Exception as exc:
-            logger.exception("YouTube credential lookup failed: %s", exc)
+    tenant_id = str(project.get("tenant_id") or project.get("user_id") or user.get("tenant_id") or user.get("id") or "")
+    creds = await _get_tenant_youtube_credentials(
+        db,
+        tenant_id,
+        allow_env_fallback=(user.get("role") == "admin"),
+    )
     if not creds:
         raise HTTPException(
             status_code=503,

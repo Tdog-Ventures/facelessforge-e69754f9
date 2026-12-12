@@ -80,7 +80,10 @@ async def test_tts_provider_error_does_not_fall_back_to_mock(monkeypatch):
 async def test_thumbnail_provider_error_does_not_create_mock_svg(monkeypatch):
     monkeypatch.delenv("EMERGENT_LLM_KEY", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_GENAI_API_KEY", raising=False)
     monkeypatch.delenv("PEXELS_API_KEY", raising=False)
+    monkeypatch.delenv("PEXELS_KEY", raising=False)
     monkeypatch.setenv("USE_MOCK_THUMBNAIL_IMAGES", "false")
     monkeypatch.setattr(
         thumbnail_images,
@@ -95,7 +98,8 @@ async def test_thumbnail_provider_error_does_not_create_mock_svg(monkeypatch):
         project_id="project-1",
     )
 
-    assert result == []
+    assert result.images == []
+    assert "Gemini is not configured" in (result.error or "")
 
 
 @pytest.mark.asyncio
@@ -110,6 +114,7 @@ async def test_youtube_upload_without_render_never_mints_mock_success(monkeypatc
     class FakeDB:
         projects = FakeCollection({"id": "project-1", "user_id": "user-1", "name": "Test"})
         metadata_packages = FakeCollection({})
+        render_jobs = FakeCollection(None)
 
     monkeypatch.setattr(youtube, "get_db", lambda: FakeDB())
     monkeypatch.setattr(youtube, "_resolve_video_path", lambda _project_id: None)
@@ -121,7 +126,7 @@ async def test_youtube_upload_without_render_never_mints_mock_success(monkeypatc
         )
 
     assert exc.value.status_code == 409
-    assert "completed MP4" in str(exc.value.detail)
+    assert exc.value.detail == "Render is not release_eligible"
 
 
 def test_pytest_asyncio_is_pinned_for_fresh_builds():

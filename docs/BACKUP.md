@@ -18,40 +18,23 @@
 
 ## 2. Cron script — install once, run daily 03:00
 
+Authoritative script is version-controlled at `scripts/facelessforge-backup.sh`. Key AUD-06 safeguards:
+- `umask 077` and exact `"*.$DATE"` permission enforcement (`chmod 600`), eliminating the broken `*.DATE` literal typo.
+- Safe `-type f -mtime +N -delete` prune executed **before** dumping, plus a pre-flight free-disk guard (`BACKUP_MIN_FREE_KB`, default `10 GiB`) to protect `/dev/sda1` under disk pressure.
+- Non-blocking Redis `BGSAVE` / `--rdb` and `redis-cli --scan --pattern "tenant:*"` (replacing blocking `SAVE` and `KEYS`).
+
 ```bash
-cat >/usr/local/bin/facelessforge-backup.sh <<'EOS'
-#!/bin/bash
-set -euo pipefail
-DATE=$(date +%Y%m%d-%H%M)
-ROOT=/var/backups/facelessforge
-mkdir -p $ROOT/{env,mongo,pg,redis}
-# 1. envs (600 → 640 after restore)
-cp -a /opt/facelessforge/deploy/backend/.env $ROOT/env/backend.env.$DATE
-cp -a /opt/facelessforge/deploy/.env.facelessforge $ROOT/env/docker.env.$DATE
-cp -a /etc/caddy/certs/ethinx.solutions.crt $ROOT/env/caddy.crt.$DATE 2>/dev/null || true
-cp -a /etc/caddy/certs/ethinx.solutions.key $ROOT/env/caddy.key.$DATE 2>/dev/null || true
-chmod 600 $ROOT/env/*.DATE
-# 2. mongo
-mongodump --uri="mongodb://localhost:27017/facelessforge" --out=$ROOT/mongo/$DATE --quiet || mongodump --host 127.0.0.1:27017 --db facelessforge --out=$ROOT/mongo/$DATE
-tar -czf $ROOT/mongo-$DATE.tgz -C $ROOT/mongo $DATE && rm -rf $ROOT/mongo/$DATE
-# 3. postgres (if any)
-if pg_isready -h 127.0.0.1 -q 2>/dev/null; then pg_dump -Fc -h 127.0.0.1 -U postgres facelessforge > $ROOT/pg/pg-$DATE.dump 2>/dev/null || true; fi
-# 4. redis RDB + hash dump (finite credits)
-redis-cli --rdb $ROOT/redis/dump-$DATE.rdb >/dev/null 2>&1 || redis-cli SAVE >/dev/null 2>&1; cp /var/lib/redis/dump.rdb $ROOT/redis/dump-$DATE.rdb 2>/dev/null || true
-redis-cli --raw KEYS "tenant:*" | head -n 1000 > $ROOT/redis/keys-$DATE.txt 2>/dev/null || true
-# 5. prune (>30d env/mongo/pg, >7d redis)
-find $ROOT/env -name "*.DATE" -o -name "*.tgz" | xargs -r find $ROOT -mtime +30 -delete 2>/dev/null || true
-find $ROOT/redis -mtime +7 -delete 2>/dev/null || true
-# 6. r2 verify (dry-run, log only)
-if command -v aws >/dev/null 2>&1; then aws s3 ls s3://facelessforge-prod --endpoint-url https://9d1310958fd8b19bb31d13f6ebe66581.r2.cloudflarestorage.com --recursive | head -n 20 > $ROOT/r2-ls-$DATE.txt 2>/dev/null || true; fi
-echo "[BACKUP] $DATE ok env+mongo+redis r2-ls"
-EOS
-chmod +x /usr/local/bin/facelessforge-backup.sh
-# crob
+install -o root -g root -m 750 /opt/facelessforge/deploy/scripts/facelessforge-backup.sh /usr/local/bin/facelessforge-backup.sh
 (crontab -l 2>/dev/null | grep -v facelessforge-backup; echo "0 3 * * * /usr/local/bin/facelessforge-backup.sh >>/var/log/facelessforge-backup.log 2>&1") | crontab -
-# test
+# verify
 /usr/local/bin/facelessforge-backup.sh && ls -lh /var/backups/facelessforge/env/ | tail -n 5 && ls -lh /var/backups/facelessforge/mongo-*.tgz | tail -n 5
 ```
+
+### Disk Pressure Relief Checklist (when `/dev/sda1` exceeds 80%)
+
+1. Reclaim stale Docker build cache & dangling images: `docker system df && docker builder prune --filter "until=168h" -f && docker image prune -f`
+2. Prune ephemeral local render/audio cache already synced to R2 (`>7d` old): `find /opt/facelessforge/deploy/backend/static/renders /opt/facelessforge/deploy/backend/static/audio -type f -mtime +7 -delete`
+3. Archive/prune superseded `/opt/facelessforge/backups/*` snapshots older than 14 days after verifying offsite R2 copy.
 
 ## 3. Restore drills (do not skip after 2026-09-06 loss)
 

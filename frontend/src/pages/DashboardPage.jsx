@@ -124,12 +124,16 @@ export default function DashboardPage() {
     return src.map(e => ({ ...e, label: e.date ? e.date.slice(5) : e.label }));
   }, [analytics]);
 
-  // Fixed: EST OUTPUT = completed_last_30d * 4.3, TOTAL EST COST = EST OUTPUT * 3cr (1 render = 3cr)
+  // EST OUTPUT = completed_last_7d * 4.3 (weekly pace); TOTAL EST COST =
+  // EST OUTPUT * per-render credits (6/7/23 by length, 7 default). The
+  // per-render rate is derived from the backend totals below so this
+  // panel can never disagree with itself again (was hardcoded 3cr).
   const estOutput = analytics?.monthly_output_projection ?? 0;
   const totalCostCredits = analytics?.total_estimated_cost_credits ?? analytics?.total_estimated_cost ?? 0;
   const creditEstimate = `${totalCostCredits} credits`;
-  const creditContext = `1 render = 3cr · ${estOutput} videos × 3cr`;
-  const estTooltip = `EST OUTPUT = completed_last_30d (${analytics?.completed_last_30d ?? 0}) × 4.3 = ${estOutput} videos; TOTAL = ${estOutput} × 3cr = ${totalCostCredits}cr`;
+  const perRenderCredits = estOutput ? Math.round((totalCostCredits / estOutput) * 10) / 10 : 7;
+  const creditContext = `1 render = ${perRenderCredits}cr · ${estOutput} videos × ${perRenderCredits}cr`;
+  const estTooltip = `EST OUTPUT = completed_last_7d (${analytics?.completed_last_7d ?? 0}) × 4.3 = ${estOutput} videos; TOTAL = ${estOutput} × ${perRenderCredits}cr = ${totalCostCredits}cr`;
 
   return (
     <AppShell>
@@ -174,7 +178,7 @@ export default function DashboardPage() {
                 {analytics?.monthly_output_projection ?? "—"}
                 <span className="text-[var(--ff-text-dim)] text-base"> videos</span>
               </div>
-              <span className="text-xs text-[var(--ff-text-dim)]" title={analytics?.monthly_output_formula || "completed_last_30d * 4.3"}>1 render = 3cr · {analytics?.completed_last_30d ?? 0} completed last 30d × 4.3</span>
+              <span className="text-xs text-[var(--ff-text-dim)]" title={analytics?.monthly_output_formula || "completed_last_7d * 4.3"}>1 render = {perRenderCredits}cr · {analytics?.completed_last_7d ?? 0} completed last 7d × 4.3</span>
             </div>
             <div className="pt-4 border-t border-[var(--ff-border)]" title={estTooltip}>
               <span className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-muted)]">
@@ -184,8 +188,8 @@ export default function DashboardPage() {
                 <DollarSign size={16} strokeWidth={1.5} />
                 <span data-testid="credit-estimate">{creditEstimate}</span>
               </div>
-              {creditContext && <span className="text-xs text-[var(--ff-text-dim)]" title={analytics?.total_estimated_cost_formula || "1 render = 3cr"}>{creditContext}</span>}
-              <div className="mt-1 text-[10px] text-[var(--ff-text-dim)] font-mono">Formula: 1 render = 3cr · e.g. 231 videos → 693cr (not 572 min ×20)</div>
+              {creditContext && <span className="text-xs text-[var(--ff-text-dim)]" title={analytics?.total_estimated_cost_formula || "1 render = 7cr"}>{creditContext}</span>}
+              <div className="mt-1 text-[10px] text-[var(--ff-text-dim)] font-mono">Formula: {analytics?.total_estimated_cost_formula ?? "1 render = 7cr"} · e.g. 231 videos → {231 * perRenderCredits}cr (not 572 min ×20)</div>
               <div className="mt-3">
                 <BillingBar />
               </div>

@@ -1,4 +1,4 @@
-"""TTS service — ElevenLabs primary, deterministic mock fallback. Fixed v3"""
+"""TTS service — ElevenLabs primary, Kokoro sovereign option, deterministic mock fallback. Fixed v3"""
 from __future__ import annotations
 import asyncio
 import logging, os, re, shutil, struct, uuid, wave
@@ -49,6 +49,36 @@ VOICE_STYLE_MAP = {
 SUPPORTED_STYLES = list(VOICE_STYLE_MAP.keys())
 MAX_CHARS_PER_CHUNK = 4500
 ELEVENLABS_BASE_URL = "https://api.elevenlabs.io/v1"
+
+# Sovereign self-hosted TTS (Kokoro sidecar). Selected by TTS_PROVIDER=kokoro.
+# ElevenLabs remains the default; the Kokoro path never touches ElevenLabs quota.
+def _tts_provider() -> str:
+    # MERGE NOTE (AUD-08 reverted default): AUD-08 flipped the default to
+    # "kokoro". Live default is "elevenlabs" (live comment: "ElevenLabs
+    # remains the default"; 3 live tests in test_media_providers_fail_closed
+    # assert it). A provider switch needs its own staging decision — the
+    # AUD-08 resilience refactor (fallback chain, retries, timeout) is kept,
+    # the default flip is not. Kokoro stays selectable via TTS_PROVIDER=kokoro.
+    return os.environ.get("TTS_PROVIDER", "elevenlabs").strip().lower() or "elevenlabs"
+def _tts_fallback_provider() -> str:
+    raw = os.environ.get("TTS_FALLBACK_PROVIDER", "").strip().lower()
+    if raw:
+        return raw
+    return "elevenlabs" if _tts_provider() == "kokoro" else "kokoro"
+def _kokoro_url() -> str:
+    return os.environ.get("KOKORO_TTS_URL", "http://host.docker.internal:8765").strip().rstrip("/") or "http://host.docker.internal:8765"
+def _kokoro_timeout_seconds() -> float:
+    try:
+        return max(30.0, float(os.environ.get("KOKORO_TTS_TIMEOUT_SECONDS", "300")))
+    except ValueError:
+        return 300.0
+def _kokoro_voice() -> str:
+    return os.environ.get("KOKORO_VOICE", "bm_george").strip() or "bm_george"
+def _kokoro_speed() -> float:
+    try:
+        return max(0.5, min(1.5, float(os.environ.get("KOKORO_SPEED", "1.0"))))
+    except ValueError:
+        return 1.0
 STABILITY_FOR_TONE = {"calm": 0.70, "energetic": 0.30, "dramatic": 0.30, "narrator": 0.55, "corporate": 0.60, "documentary": 0.65, "mysterious": 0.45}
 PRONUNCIATION_DICT = {"Palotine": "Palatine", "salutateo": "salutatio", "Hora Prima": "Hora Prima pause"}
 
@@ -156,6 +186,8 @@ def is_mock_mode() -> bool: return _use_mock()
 def provider_info() -> dict:
     try:
         mock = _use_mock()
+        if _tts_provider() == "kokoro" and not mock:
+            return {"mock": False, "configured": True, "provider": "kokoro", "model": "Kokoro-82M", "voice_id": f"kokoro-{_kokoro_voice()}", "voices": SUPPORTED_STYLES, "styles": [{"id": k, "label": k.title()} for k in VOICE_STYLE_MAP.keys()], "voice_presets": list(VOICE_MAP.keys()), "display_voices": DISPLAY_VOICES, "voice_map": VOICE_MAP, "style_map": VOICE_STYLE_MAP, "default_voice": os.environ.get("DEFAULT_VOICE", "NEUTRAL_MALE_NARRATOR"), "default_voice_style": os.environ.get("DEFAULT_VOICE_STYLE", "narrator"), "cloned_voice_id": DEFAULT_CLONED_ID}
         return {"mock": mock, "configured": mock or bool(_elevenlabs_key()), "provider": "mock" if mock else "elevenlabs", "model": "mock" if mock else "eleven_multilingual_v2", "voice_id": _voice_id(), "voices": SUPPORTED_STYLES, "styles": [{"id": k, "label": k.title()} for k in VOICE_STYLE_MAP.keys()], "voice_presets": list(VOICE_MAP.keys()), "display_voices": DISPLAY_VOICES, "voice_map": VOICE_MAP, "style_map": VOICE_STYLE_MAP, "default_voice": os.environ.get("DEFAULT_VOICE", "NEUTRAL_MALE_NARRATOR"), "default_voice_style": os.environ.get("DEFAULT_VOICE_STYLE", "narrator"), "cloned_voice_id": DEFAULT_CLONED_ID}
     except Exception as e:
         logger.exception(f"provider_info error: {e}")
@@ -191,6 +223,107 @@ async def _elevenlabs_tts(text: str, voice_style: str, voice_id: str | None = No
             resp = await client.post(f"{ELEVENLABS_BASE_URL}/text-to-speech/{vid}", headers={"xi-api-key": api_key, "Content-Type": "application/json", "Accept": "audio/mpeg"}, json={"text": chunk, "model_id": "eleven_multilingual_v2", "voice_settings": {"stability": settings["stability"], "similarity_boost": settings["similarity_boost"], "style": settings.get("style", 0.0), "use_speaker_boost": True}})
             resp.raise_for_status(); audio_parts.append(resp.content)
     return b"".join(audio_parts)
+async def _kokoro_tts(text: str, voice_style: str | None = None, tone: str | None = None) -> bytes:
+    """Synthesize via the self-hosted Kokoro sidecar with bounded timeout and transient retry."""
+    base = _kokoro_url()
+    voice = _kokoro_voice()
+    speed = _kokoro_speed()
+    timeout = httpx.Timeout(_kokoro_timeout_seconds(), connect=10.0)
+    last_exc: Exception | None = None
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        for attempt in range(2):
+            try:
+                resp = await client.post(f"{base}/synthesize", json={"text": text, "voice": voice, "speed": speed})
+                resp.raise_for_status()
+                if not resp.content:
+                    raise RuntimeError("Kokoro sidecar returned empty audio payload")
+                return resp.content
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.HTTPStatusError) as exc:
+                last_exc = exc
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                if attempt == 0 and (status is None or status >= 500):
+                    logger.warning("[tts] Kokoro attempt 1 failed (%s); retrying once", type(exc).__name__)
+                    await asyncio.sleep(1.5)
+                    continue
+                raise
+    raise RuntimeError("Kokoro sidecar unreachable") from last_exc
+
+
+def _is_elevenlabs_quota_or_auth_error(exc: Exception) -> bool:
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        return exc.response.status_code in (401, 402, 429)
+    msg = str(exc).lower()
+    return "quota" in msg or "402" in msg or "429" in msg
+
+
+async def _synthesize_with_kokoro(text: str, voice_style: str, tone: str | None, project_id: str, asset_id: str, scene_id: str | None, name_suffix: str | None) -> dict:
+    logger.info("[tts] Kokoro: voice=%s speed=%.2f chars=%d", _kokoro_voice(), _kokoro_speed(), len(text))
+    wav_bytes = await _kokoro_tts(text, voice_style, tone)
+    fname = f"{asset_id}.wav"
+    local_path = STATIC_ROOT / fname
+    local_path.write_bytes(wav_bytes)
+    measured = await _measure_audio_duration(local_path)
+    estimated = _estimate_duration_seconds(text)
+    if measured is None:
+        logger.warning("[tts] using word-count duration estimate (ffprobe unavailable)")
+    store = get_storage()
+    key = f"audio/{project_id}/{fname}"
+    info = store.save_file(local_path, key, "audio/wav")
+    local_path.unlink(missing_ok=True)
+    result = {
+        "id": asset_id, "project_id": project_id, "name": f"Voiceover {name_suffix or ''}".strip(),
+        "asset_type": "voiceover_audio", "storage_key": info.key, "url": info.url,
+        "preview_url": info.preview_path or info.url, "file_path": str(info.file_path or ""),
+        "duration": measured if measured else estimated, "duration_estimate": estimated,
+        "duration_measured": bool(measured), "word_count": len(re.findall(r"\b\w+\b", text or "")),
+        "provider": "kokoro", "voice_id": f"kokoro-{_kokoro_voice()}",
+        "voice_style": voice_style or "narrator", "tone": tone, "source": "kokoro", "mock": False,
+    }
+    if scene_id:
+        result["scene_id"] = scene_id
+    return result
+
+
+async def _synthesize_with_elevenlabs(text: str, voice_style: str, tone: str | None, project_id: str, asset_id: str, scene_id: str | None, name_suffix: str | None) -> dict:
+    if not _elevenlabs_key():
+        raise RuntimeError("ElevenLabs is not configured; add a valid ELEVENLABS_API_KEY before generating voiceover.")
+    payload = {'voiceStyle': voice_style}
+    voice_id = VOICE_MAP.get(payload.get('voiceStyle') if isinstance(payload, dict) else getattr(payload, 'voiceStyle', 'female-narrator'), 'EXAVITQu4vr4xnSDxMaL')
+    _low = (voice_style or '').strip().lower()
+    if _low in VOICE_MAP and VOICE_MAP[_low] != voice_id:
+        voice_id = VOICE_MAP[_low]
+    elif _low not in VOICE_MAP and voice_style:
+        _preset = _voice_id_for(voice_style)
+        if _preset != voice_id and _preset != DEFAULT_CLONED_ID:
+            voice_id = _preset
+    style_key = _style_key_for(voice_style, tone)
+    logger.info("[tts] ElevenLabs: voice=%s preset=%s style=%s tone=%s chars=%d", voice_id, voice_style, style_key, tone or "-", len(text))
+    mp3_bytes = await _elevenlabs_tts(text, voice_style, voice_id=voice_id, tone=tone)
+    fname = f"{asset_id}.mp3"
+    local_path = STATIC_ROOT / fname
+    local_path.write_bytes(mp3_bytes)
+    measured = await _measure_audio_duration(local_path)
+    estimated = _estimate_mp3_duration(mp3_bytes)
+    if measured is None:
+        logger.warning("[tts] using byte-size duration estimate (ffprobe unavailable)")
+    store = get_storage()
+    key = f"audio/{project_id}/{fname}"
+    info = store.save_file(local_path, key, "audio/mpeg")
+    local_path.unlink(missing_ok=True)
+    result = {
+        "id": asset_id, "project_id": project_id, "name": f"Voiceover {name_suffix or ''}".strip(),
+        "asset_type": "voiceover_audio", "storage_key": info.key, "url": info.url,
+        "preview_url": info.preview_path or info.url, "file_path": str(info.file_path or ""),
+        "duration": measured if measured else estimated, "duration_estimate": estimated,
+        "duration_measured": bool(measured), "word_count": len(re.findall(r"\b\w+\b", text or "")),
+        "provider": "elevenlabs", "voice_id": voice_id, "voice_style": voice_style or "narrator",
+        "tone": tone, "source": "elevenlabs", "mock": False,
+    }
+    if scene_id:
+        result["scene_id"] = scene_id
+    return result
+
+
 def _estimate_mp3_duration(mp3_bytes: bytes) -> float: return max(1.0, len(mp3_bytes) / (128 * 1000 / 8))
 
 
@@ -228,39 +361,46 @@ async def generate_voiceover(text: str, voice_style: str = "narrator", tone: str
         logger.info("[tts] mock mode"); result = _mock_voiceover(text, asset_id, project_id, name_suffix)
         if scene_id: result["scene_id"] = scene_id
         return result
+    primary = _tts_provider()
+    fallback = _tts_fallback_provider()
+    if primary == "kokoro":
+        try:
+            return await _synthesize_with_kokoro(text, voice_style, tone, project_id, asset_id, scene_id, name_suffix)
+        except Exception as exc:
+            logger.warning("[tts] Kokoro primary failed (%s); checking fallback=%s", type(exc).__name__, fallback)
+            if fallback == "elevenlabs" and _elevenlabs_key():
+                try:
+                    res = await _synthesize_with_elevenlabs(text, voice_style, tone, project_id, asset_id, scene_id, name_suffix)
+                    res["failover_from"] = "kokoro"
+                    return res
+                except Exception as fb_exc:
+                    logger.exception("[tts] ElevenLabs fallback also failed: %s", fb_exc)
+            raise RuntimeError(
+                "Kokoro voiceover generation failed and no healthy fallback TTS provider succeeded."
+            ) from exc
+
+    # MERGE NOTE: pristine live fails fast here with the unwrapped
+    # "ElevenLabs is not configured" error (test_media_providers_fail_closed
+    # asserts it). AUD-08's refactor routed the missing-key error through the
+    # generic wrapper below, changing the observable error — restored.
     if not _elevenlabs_key():
         raise RuntimeError(
             "ElevenLabs is not configured; add a valid ELEVENLABS_API_KEY before generating voiceover."
         )
-    # Task spec voice resolver (ensures female-narrator -> Bella EXAVITQu4vr4xnSDxMaL)
-    payload = {'voiceStyle': voice_style}
-    voice_id = VOICE_MAP.get(payload.get('voiceStyle') if isinstance(payload,dict) else getattr(payload,'voiceStyle','female-narrator'), 'EXAVITQu4vr4xnSDxMaL')
-    # Hybrid: also check lowercase hyphen and preset resolver for env overrides
-    _low = (voice_style or '').strip().lower()
-    if _low in VOICE_MAP and VOICE_MAP[_low] != voice_id:
-        # Prefer hyphen direct lookup if it differs (handles case sensitivity)
-        voice_id = VOICE_MAP[_low]
-    elif _low not in VOICE_MAP and voice_style:
-        # Fallback to preset resolver for uppercase preset names like NEUTRAL_FEMALE_NARRATOR
-        _preset = _voice_id_for(voice_style)
-        if _preset != voice_id and _preset != DEFAULT_CLONED_ID:
-            voice_id = _preset
-    style_key = _style_key_for(voice_style, tone)
     try:
-        logger.info("[tts] ElevenLabs: voice=%s preset=%s style=%s tone=%s chars=%d", voice_id, voice_style, style_key, tone or "-", len(text))
-        mp3_bytes = await _elevenlabs_tts(text, voice_style, voice_id=voice_id, tone=tone); fname = f"{asset_id}.mp3"; local_path = STATIC_ROOT / fname; local_path.write_bytes(mp3_bytes)
-        measured = await _measure_audio_duration(local_path)
-        estimated = _estimate_mp3_duration(mp3_bytes)
-        if measured is None:
-            logger.warning("[tts] using byte-size duration estimate (ffprobe unavailable)")
-        store = get_storage(); key = f"audio/{project_id}/{fname}"; info = store.save_file(local_path, key, "audio/mpeg"); local_path.unlink(missing_ok=True)
-        result = {"id": asset_id, "project_id": project_id, "name": f"Voiceover {name_suffix or ''}".strip(), "asset_type": "voiceover_audio", "storage_key": info.key, "url": info.url, "preview_url": info.preview_path or info.url, "file_path": str(info.file_path or ""), "duration": measured if measured else estimated, "duration_estimate": estimated, "duration_measured": bool(measured), "word_count": len(re.findall(r"\b\w+\b", text or "")), "provider": "elevenlabs", "voice_id": voice_id, "voice_style": voice_style or "narrator", "tone": tone, "source": "elevenlabs", "mock": False}
-        if scene_id: result["scene_id"] = scene_id
-        return result
+        return await _synthesize_with_elevenlabs(text, voice_style, tone, project_id, asset_id, scene_id, name_suffix)
     except Exception as exc:
+        if fallback == "kokoro" and (_is_elevenlabs_quota_or_auth_error(exc) or os.environ.get("KOKORO_TTS_URL")):
+            logger.warning("[tts] ElevenLabs failed (%s); failing over to Kokoro sidecar", type(exc).__name__)
+            try:
+                res = await _synthesize_with_kokoro(text, voice_style, tone, project_id, asset_id, scene_id, name_suffix)
+                res["failover_from"] = "elevenlabs"
+                return res
+            except Exception as fb_exc:
+                logger.exception("[tts] Kokoro failover also failed: %s", fb_exc)
         logger.exception("[tts] ElevenLabs voiceover generation failed: %s", exc)
         raise RuntimeError(
-            "ElevenLabs voiceover generation failed; verify the API key, quota, and selected voice."
+            "ElevenLabs voiceover generation failed; verify the API key, quota, or Kokoro sidecar availability."
         ) from exc
 def generate_tts_audio(text: str, voice_style: Optional[str] = None, tone: Optional[str] = None, model_id: str = "eleven_multilingual_v2") -> bytes:
     import asyncio

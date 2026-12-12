@@ -33,17 +33,17 @@ export default function ApprovalPanel({ projectId, jobId }) {
     }
   };
 
-  if (!manifest) return <div className="text-xs text-slate-500">No manifest — render not completed</div>;
+  if (!manifest) return <div className="text-xs text-[var(--ff-text-muted)]">No manifest — render not completed</div>;
 
   return (
-    <div className="border border-zinc-800 bg-[#121212] p-4 rounded-sm space-y-3">
-      <div className="font-mono text-[10px] uppercase tracking-widest text-zinc-500">Exact-version Approval</div>
+    <div className="border border-[var(--ff-border)] bg-[var(--ff-surface)] p-4 rounded-sm space-y-3">
+      <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)]">Exact-version Approval</div>
       <div className="text-xs font-mono break-all">video_hash: {manifest.video_hash}</div>
       <div className="text-xs font-mono break-all">manifest_hash: {hash?.checks ? JSON.stringify(hash).slice(0,60) : "..."}</div>
       <video src={manifest.video_hash ? `/api/projects/${projectId}/download` : ""} controls onTimeUpdate={handleWatch} className="w-full aspect-video bg-black" />
       <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={watch.completed} readOnly /> I watched entire video ({Math.round(watch.currentTime)}s / {Math.round(watch.duration)}s)</label>
       <button onClick={approve} disabled={!watch.completed} className="w-full bg-blue-600 text-white text-xs font-mono uppercase tracking-widest px-3 py-2 rounded-sm disabled:opacity-50">Approve exact version</button>
-      {!watch.completed && <div className="text-[10px] text-amber-400">Approve disabled until watched</div>}
+      {!watch.completed && <div className="text-[10px] text-[var(--ff-warning)]">Approve disabled until watched</div>}
     </div>
   );
 }

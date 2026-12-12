@@ -38,3 +38,14 @@ export function finishAssetAttachment(operation, summary) {
   window.sessionStorage.removeItem(storageKey(operation.projectId));
   return true;
 }
+
+export function operationIdFor(operation) {
+  return `${operation.projectId}:${operation.payload.idempotency_key}`;
+}
+
+export function discardPendingAssetAttachment(projectId) {
+  // The pending key is dropped only when the work it stood for is known done:
+  // another operation finished the attach, or the run never started and
+  // nothing was charged. Never call this while a run may still be in flight.
+  window.sessionStorage.removeItem(storageKey(projectId));
+}

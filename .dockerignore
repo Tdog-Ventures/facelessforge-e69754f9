@@ -10,3 +10,13 @@ frontend/node_modules/
 backend/static/renders/
 backend/static/audio/
 backend/tests/.pytest_cache/
+**/.env
+**/.env.*
+**/*.env
+**/*.env.*
+**/*.pem
+**/*.key
+**/*credentials.json*
+**/*password*.txt
+backup/
+backups/

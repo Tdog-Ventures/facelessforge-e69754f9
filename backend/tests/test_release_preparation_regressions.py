@@ -42,6 +42,10 @@ def test_manual_scene_zero_match_compensates_own_asset_and_reports_conflict(monk
     other = _stock("other", "other", "Other scene", scene_id="scene-2")
     db = _db(assets=[other])
     monkeypatch.setattr(api, "get_db", lambda: db)
+    async def accept(candidates, *_args, **_kwargs):
+        return ([{**candidates[0], "visual_relevance": {"accepted": True, "score": 90},
+                  "relevance_score": 90, "relevance_reason": "fixture"}], [])
+    monkeypatch.setattr(api, "select_footage_candidates", accept)
     db.assets.on_insert = lambda doc: db.scenes.docs.clear()
     with pytest.raises(HTTPException) as caught:
         bounded(api.attach_scene_asset(PID, "scene-1", StockAttachRequest(

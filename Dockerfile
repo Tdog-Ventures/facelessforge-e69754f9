@@ -24,6 +24,7 @@ RUN test -f /app/deploy/frontend/build/index.html || cp /app/frontend/build/inde
 
 # Set PYTHONPATH
 ENV PYTHONPATH=/app/backend:/app/deploy/backend:/app
+ENV FACELESSFORGE_ENV=production
 
 EXPOSE 8080
 ENTRYPOINT ["uvicorn","main:app","--host","0.0.0.0","--port","8080","--workers","1"]

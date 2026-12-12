@@ -28,9 +28,10 @@ export default function RenderPanel({
   const [activeJob, setActiveJob] = useState(null);
   const [starting, setStarting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [addingCaptions, setAddingCaptions] = useState(false);
   const [fitting, setFitting] = useState(false);
   const [voiceStyle, setVoiceStyle] = useState(project?.voice_style || project?.voice_id || "narrator");
-  const [burnSubtitles, setBurnSubtitles] = useState(false);
+  const [burnSubtitles, setBurnSubtitles] = useState(true);
   // was: aspect_ratio: "9:16"
   const [aspect, setAspect] = useState(project?.aspect_ratio || "9:16");
   const pollRef = useRef(null);
@@ -167,12 +168,16 @@ export default function RenderPanel({
       const detail = err.response?.data?.detail;
       const msg = typeof detail === "object" ? JSON.stringify(detail) : String(detail || err.message);
       console.error("[Render] Start failed", err, detail, err.stack);
-      if (typeof detail === "object" && detail?.issues) {
-        toast.error("Cannot start render", { description: detail.issues.join(" · ") + ` | VO vs Scenes check: ${msg}` });
+      if (err.response?.status === 429) {
+        const retryAfter = parseInt(err.response?.headers?.["retry-after"] || err.response?.headers?.["Retry-After"] || "0", 10);
+        const mins = retryAfter > 0 ? Math.max(1, Math.ceil(retryAfter / 60)) : null;
+        toast.error("Too many render attempts", { description: mins ? `Too many render attempts — rate limited, try again in about ${mins} min` : "Too many render attempts — rate limited, try again in a few minutes", duration: 10000 });
+      } else if (typeof detail === "object" && detail?.issues) {
+        toast.error("Cannot start render", { description: detail.issues.join(" · ") + ` | VO vs Scenes check: ${msg}`, duration: 10000 });
       } else if (err.response?.status === 409) {
-        toast.error("Render already running", { description: msg });
+        toast.error("Render already running", { description: msg, duration: 10000 });
       } else {
-        toast.error("Start failed: something went wrong please try again", { description: formatApiError(detail) || err.message + ` | ${msg}` });
+        toast.error("Start failed: something went wrong please try again", { description: formatApiError(detail) || err.message + ` | ${msg}`, duration: 10000 });
       }
       // Surface server logs
       try {
@@ -198,9 +203,28 @@ export default function RenderPanel({
     }
   };
 
+  // Add captions to the finished video: burns captions onto a NEW copy.
+  // The original clean MP4 is never overwritten. The new job is polled
+  // by the same active-job poller as a normal render.
+  const addCaptions = async () => {
+    if (!activeJob || addingCaptions) return;
+    setAddingCaptions(true);
+    try {
+      const { data } = await api.post(`/projects/${projectId}/render/jobs/${activeJob.id}/add-captions`);
+      setActiveJob(normalizeJob(data));
+      toast.success("Adding captions", { description: "Burning captions onto a new copy — your original stays clean." });
+      const jl = await api.get(`/projects/${projectId}/render/jobs`);
+      setJobs((jl.data || []).map(normalizeJob));
+    } catch (err) {
+      toast.error("Could not add captions", { description: formatApiError(err.response?.data?.detail) || err.message });
+    } finally {
+      setAddingCaptions(false);
+    }
+  };
+
   if (!preflight) {
     return (
-      <div className="p-8 text-sm text-zinc-500 font-mono">Loading render state…</div>
+      <div className="p-8 text-sm text-[var(--ff-text-dim)] font-mono">Loading render state…</div>
     );
   }
 
@@ -218,15 +242,15 @@ export default function RenderPanel({
   return (
     <div className="space-y-6">
       {timing && (
-        <div className="border border-[#00E5FF]/30 bg-[#00E5FF]/5 rounded-sm p-4" data-testid="timing-contract">
-          <div className="font-mono text-[10px] uppercase tracking-widest text-[#00E5FF] mb-3">
+        <div className="border border-[var(--ff-accent)]/30 bg-[#00E5FF]/5 rounded-sm p-4" data-testid="timing-contract">
+          <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-accent)] mb-3">
             Selected duration controls the final video
           </div>
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-sm">
-            <div><span className="block text-zinc-500 text-xs">Final</span>{Number(timing.target_seconds).toFixed(1)}s</div>
-            <div><span className="block text-zinc-500 text-xs">Intro</span>{Number(timing.intro_seconds).toFixed(1)}s</div>
-            <div><span className="block text-zinc-500 text-xs">Narration + scenes</span>{Number(timing.narration_seconds).toFixed(1)}s</div>
-            <div><span className="block text-zinc-500 text-xs">Voiceover</span>{timing.voiceover_seconds ? `${Number(timing.voiceover_seconds).toFixed(1)}s` : "Not generated"}</div>
+            <div><span className="block text-[var(--ff-text-dim)] text-xs">Final</span>{Number(timing.target_seconds).toFixed(1)}s</div>
+            <div><span className="block text-[var(--ff-text-dim)] text-xs">Intro</span>{Number(timing.intro_seconds).toFixed(1)}s</div>
+            <div><span className="block text-[var(--ff-text-dim)] text-xs">Narration + scenes</span>{Number(timing.narration_seconds).toFixed(1)}s</div>
+            <div><span className="block text-[var(--ff-text-dim)] text-xs">Voiceover</span>{timing.voiceover_seconds ? `${Number(timing.voiceover_seconds).toFixed(1)}s` : "Not generated"}</div>
           </div>
           {(!timing.scenes_match || timing.voiceover_action === "rebuild") && (
             <p className="font-mono text-[10px] text-amber-300 mt-3">
@@ -235,7 +259,7 @@ export default function RenderPanel({
             </p>
           )}
           {timing.voiceover_action === "tempo_fit" && (
-            <p className="font-mono text-[10px] text-zinc-400 mt-3">
+            <p className="font-mono text-[10px] text-[var(--ff-text-muted)] mt-3">
               Voiceover is within 5% and will be tempo-fitted to the narration budget.
             </p>
           )}
@@ -244,8 +268,8 @@ export default function RenderPanel({
       <PrereqChecklist preflight={preflight} onRefresh={refreshAll} />
 
       {canEdit && preflight.autofit_suggestion && (
-        <div className="border border-[#00E5FF]/30 bg-[#00E5FF]/5 rounded-sm px-4 py-3 flex items-center gap-3 flex-wrap">
-          <p className="flex-1 text-sm text-zinc-300 min-w-[220px]">
+        <div className="border border-[var(--ff-accent)]/30 bg-[#00E5FF]/5 rounded-sm px-4 py-3 flex items-center gap-3 flex-wrap">
+          <p className="flex-1 text-sm text-[var(--ff-text)] min-w-[220px]">
             Narration runs {preflight.autofit_suggestion.voiceover_seconds?.toFixed(1)}s — apply a{" "}
             {preflight.autofit_suggestion.from}s → {preflight.autofit_suggestion.to}s duration fit?
           </p>
@@ -274,11 +298,11 @@ export default function RenderPanel({
       )}
 
       {canEdit && (
-        <div className="border border-zinc-800 bg-[#121212] rounded-sm p-4 space-y-4">
+        <div className="border border-[var(--ff-border)] bg-[var(--ff-surface)] rounded-sm p-4 space-y-4">
           <div>
-            <div className="font-mono text-[10px] uppercase tracking-widest text-zinc-500 mb-3">Narrator voice — change until render</div>
+            <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)] mb-3">Narrator voice — change until render</div>
             <VoiceStylePicker value={voiceStyle} onChange={setVoiceStyle} />
-            <p className="font-mono text-[10px] text-zinc-600 mt-2">Voice selector stays enabled right up to the Render button, not locked after Part generation.</p>
+            <p className="font-mono text-[10px] text-[var(--ff-text-dim)] mt-2">Voice selector stays enabled right up to the Render button, not locked after Part generation.</p>
           </div>
           <MusicPanel
             projectId={projectId}
@@ -287,23 +311,23 @@ export default function RenderPanel({
             canEdit={canEdit}
             onProjectChange={async (view) => { await refreshAll(); onChange(view); }}
           />
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-4 border-t border-zinc-800">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-4 border-t border-[var(--ff-border)]">
             <div>
-              <div className="font-mono text-[10px] uppercase tracking-widest text-zinc-500 mb-2">Aspect ratio</div>
-              <select value={aspect} onChange={e=>setAspect(e.target.value)} className="w-full bg-[#0A0A0A] border border-zinc-800 px-3 py-2 text-sm rounded-sm focus:border-[#00E5FF]">
+              <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)] mb-2">Aspect ratio</div>
+              <select value={aspect} onChange={e=>setAspect(e.target.value)} className="w-full bg-[var(--ff-input-bg)] border border-[var(--ff-input-border)] text-[var(--ff-input-text)] px-3 py-2 text-sm rounded-sm focus:border-[var(--ff-accent)]">
                 <option value="9:16">9:16 Tall - TikTok / Reels / Shorts</option>
                 <option value="16:9">16:9 Wide - YouTube</option>
                 <option value="1:1">1:1 Square - Feed</option>
               </select>
-              <p className="font-mono text-[10px] text-zinc-600 mt-1">Choose at render — no need to regenerate.</p>
+              <p className="font-mono text-[10px] text-[var(--ff-text-dim)] mt-1">Choose at render — no need to regenerate.</p>
             </div>
             <div>
-              <div className="font-mono text-[10px] uppercase tracking-widest text-zinc-500 mb-2">Captions</div>
-              <label className="flex items-center gap-2 text-sm text-zinc-300">
-                <input type="checkbox" checked={burnSubtitles} onChange={(e) => setBurnSubtitles(e.target.checked)} className="h-4 w-4 accent-[#00E5FF] bg-[#0A0A0A] border-zinc-700 rounded" />
+              <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)] mb-2">Captions</div>
+              <label className="flex items-center gap-2 text-sm text-[var(--ff-text)]">
+                <input type="checkbox" checked={burnSubtitles} onChange={(e) => setBurnSubtitles(e.target.checked)} className="h-4 w-4 accent-[#00E5FF] bg-[var(--ff-input-bg)] border-[var(--ff-input-border)] rounded" />
                 Burn captions into video
               </label>
-              <p className="font-mono text-[10px] text-zinc-600 mt-1">Off = clean video. SRT still saved for CapCut. Platforms auto-caption anyway.</p>
+              <p className="font-mono text-[10px] text-[var(--ff-text-dim)] mt-1">On = captions burned into the video. Untick for a clean video — SRT still saved for CapCut.</p>
             </div>
           </div>
         </div>
@@ -326,6 +350,21 @@ export default function RenderPanel({
           onRetry={start}
           downloadUrl={`${API}/projects/${projectId}/render/jobs/${activeJob.id}/download`}
         />
+      )}
+
+      {activeJob && String(activeJob.status || "").toLowerCase() === "completed" && canEdit && activeJob.kind !== "add_captions" && activeJob.burn_subtitles !== true && (
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            data-testid="add-captions-btn"
+            onClick={addCaptions}
+            disabled={addingCaptions}
+            className="flex items-center gap-2 border border-[var(--ff-accent)] text-[var(--ff-accent)] text-sm px-5 py-2.5 rounded-sm hover:bg-[rgba(0,229,255,0.08)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+          >
+            {addingCaptions ? <Loader2 size={14} className="animate-spin" /> : <Film size={14} />}
+            {addingCaptions ? "Adding captions…" : "Add captions to this video"}
+          </button>
+          <span className="font-mono text-[10px] text-[var(--ff-text-dim)]">Burns captions onto a new copy — the original stays clean.</span>
+        </div>
       )}
 
       {!activeJob && jobs[0] && (String(jobs[0].status || "").toLowerCase() === "cancelled" || String(jobs[0].status || "").toLowerCase() === "failed") && (
@@ -354,7 +393,7 @@ export default function RenderPanel({
         <a
           data-testid="export-package-zip"
           href={`${API}/projects/${projectId}/export/package.zip`}
-          className="flex items-center gap-2 border border-zinc-800 text-white text-sm px-5 py-2.5 rounded-sm hover:border-[#00E5FF] hover:text-[#00E5FF] transition-colors"
+          className="flex items-center gap-2 border border-[var(--ff-border)] text-[var(--ff-text)] text-sm px-5 py-2.5 rounded-sm hover:border-[var(--ff-accent)] hover:text-[var(--ff-accent)] transition-colors"
         >
           <Film size={14} /> Export package (ZIP)
         </a>

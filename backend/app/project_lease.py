@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -38,6 +39,9 @@ ASSET_LEASE = "asset_lease"
 
 RENDER_LEASE_TTL_SECONDS = 90
 ASSET_LEASE_TTL_SECONDS = 120
+# Hard wall-clock cap for a single auto-attach workflow (prevents 30+ min stuck locks).
+AUTO_ATTACH_MAX_WALL_SECONDS = max(60, int(os.getenv("AUTO_ATTACH_MAX_SECONDS", "300")))
+STALE_ASSET_LOCK_RECOVERY_SECONDS = max(300, int(os.getenv("STALE_ASSET_LOCK_RECOVERY_SECONDS", "600")))
 
 # Project fields that the render prerequisite checks and the commercial release
 # gates read. Writes to any of them must be serialized with render submission.
@@ -140,10 +144,25 @@ async def release(db, lease: Optional[Lease]) -> None:
         query = {"id": lease.project_id, **lease.guard()}
         if lease.prefix == ASSET_LEASE:
             query["asset_commit_barrier"] = None
-        await db.projects.update_one(
+        result = await db.projects.update_one(
             query,
             {"$set": {f"{lease.prefix}_holder": None, f"{lease.prefix}_expires": None}},
         )
+        if getattr(result, "matched_count", 0) != 1 and lease.prefix == ASSET_LEASE:
+            # A pinned commit barrier makes this CAS match nothing, so the
+            # lease is never freed by any code path. That used to fail
+            # silently; log it as an error so a wedged project is visible
+            # instead of surfacing only as endless 409s.
+            doc = await db.projects.find_one(
+                {"id": lease.project_id}, {"_id": 0, "asset_commit_barrier": 1}
+            )
+            if (doc or {}).get("asset_commit_barrier"):
+                logger.error(
+                    "asset lease release blocked by pinned commit barrier "
+                    "project=%s barrier=%s -- reconciliation required",
+                    lease.project_id,
+                    doc["asset_commit_barrier"],
+                )
     except Exception:  # noqa: BLE001 - expiry releases it anyway
         logger.exception("lease release failed project=%s prefix=%s", lease.project_id, lease.prefix)
 
@@ -153,6 +172,74 @@ def strip_lease_fields(doc: Optional[dict]) -> Optional[dict]:
     if not doc:
         return doc
     return {k: v for k, v in doc.items() if not k.startswith((*_LEASE_FIELD_PREFIXES, "asset_commit_"))}
+
+
+async def force_release_stale_asset_lock(
+    db, project_id: str, *, stale_after_seconds: int = STALE_ASSET_LOCK_RECOVERY_SECONDS
+) -> dict:
+    """Operator recovery for a stuck asset lease or orphaned commit barrier older than stale_after_seconds."""
+    now = _now()
+    cutoff = now - timedelta(seconds=max(60, int(stale_after_seconds)))
+    doc = await db.projects.find_one(
+        {"id": project_id},
+        {
+            "_id": 0,
+            "id": 1,
+            "asset_lease_holder": 1,
+            "asset_lease_expires": 1,
+            "asset_commit_barrier": 1,
+            "asset_commit_started": 1,
+        },
+    )
+    if not doc:
+        return {"released": False, "reason": "project_not_found"}
+
+    holder = doc.get("asset_lease_holder")
+    expires = doc.get("asset_lease_expires")
+    barrier = doc.get("asset_commit_barrier")
+    started = doc.get("asset_commit_started")
+
+    if not holder and not barrier:
+        return {"released": False, "reason": "not_locked"}
+
+    lease_expired = expires is None or (isinstance(expires, datetime) and expires < now)
+    barrier_stale = (
+        barrier is None
+        or started is None
+        or (isinstance(started, datetime) and started < cutoff)
+    )
+    if not (lease_expired and barrier_stale):
+        return {
+            "released": False,
+            "reason": "lock_still_active",
+            "asset_lease_expires": expires.isoformat() if isinstance(expires, datetime) else None,
+            "has_commit_barrier": bool(barrier),
+        }
+
+    result = await db.projects.update_one(
+        {
+            "id": project_id,
+            "asset_lease_holder": holder,
+            "asset_commit_barrier": barrier,
+        },
+        {
+            "$set": {
+                "asset_lease_holder": None,
+                "asset_lease_expires": None,
+                "asset_commit_barrier": None,
+                "asset_commit_started": None,
+            },
+            "$inc": {"asset_lease_fence": 1},
+        },
+    )
+    released = getattr(result, "matched_count", 0) == 1
+    if released:
+        logger.warning(
+            "Operator force-released stale asset lock project=%s had_barrier=%s",
+            project_id,
+            bool(barrier),
+        )
+    return {"released": released, "reason": "released" if released else "concurrent_update"}
 
 
 def render_input_snapshot(project: Optional[dict]) -> dict:

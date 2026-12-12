@@ -3,39 +3,163 @@
     <head>
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
-        <meta name="theme-color" content="#000000" />
-        <meta name="description" content="FacelessForge — AI-powered YouTube content production" />
+        <meta name="theme-color" content="#0f141f" />
+        <meta name="description" content="Automated faceless YouTube channel: script, AI voiceover, stock footage, and a finished video ready to upload — no filming required." />
+        <link rel="canonical" href="https://facelessforge.ethinx.solutions/" />
+        <meta property="og:title" content="FacelessForge — Post a faceless video every day, without a camera" />
+        <meta property="og:description" content="Automated faceless YouTube channel: script, AI voiceover, stock footage, and a finished video ready to upload — no filming required." />
+        <meta property="og:type" content="website" />
+        <meta property="og:url" content="https://facelessforge.ethinx.solutions/" />
+        <meta property="og:image" content="https://facelessforge.ethinx.solutions/og-image.png" />
+        <meta property="og:image:width" content="1200" />
+        <meta property="og:image:height" content="630" />
+        <meta name="twitter:card" content="summary_large_image" />
+        <meta name="twitter:title" content="FacelessForge — Post a faceless video every day, without a camera" />
+        <meta name="twitter:description" content="Automated faceless YouTube channel: script, AI voiceover, stock footage, and a finished video ready to upload — no filming required." />
+        <meta name="twitter:image" content="https://facelessforge.ethinx.solutions/og-image.png" />
+        <link rel="icon" href="/favicon.ico" sizes="any" />
+        <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+        <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+        <link rel="manifest" href="/site.webmanifest" />
         <script>
-          // Apply persisted theme before first paint to avoid flash of wrong theme.
           try {
             var saved = window.localStorage.getItem("theme");
             var theme = saved === "light" || saved === "dark" ? saved : "dark";
             document.documentElement.dataset.theme = theme;
             document.documentElement.style.colorScheme = theme;
+            var themeMeta = document.querySelector('meta[name="theme-color"]');
+            if (themeMeta) themeMeta.setAttribute("content", theme === "light" ? "#f4f6fb" : "#0f141f");
           } catch (e) {
-            // Storage unavailable — fall back to dark (default).
             document.documentElement.dataset.theme = "dark";
             document.documentElement.style.colorScheme = "dark";
           }
         </script>
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-        <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-        <title>FacelessForge — Turn any idea into a YouTube-ready content package</title>
+        <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+        <title>FacelessForge — Post a faceless video every day, without a camera</title>
+        <script type="application/ld+json">
+          {
+            "@context": "https://schema.org",
+            "@type": "SoftwareApplication",
+            "name": "FacelessForge",
+            "applicationCategory": "MultimediaApplication",
+            "operatingSystem": "Web",
+            "url": "https://facelessforge.ethinx.solutions/",
+            "description": "Automated faceless YouTube channel: script, AI voiceover, stock footage, and a finished video ready to upload — no filming required.",
+            "offers": [
+              {"@type": "Offer", "name": "Basic", "price": "29", "priceCurrency": "AUD"},
+              {"@type": "Offer", "name": "Pro", "price": "85", "priceCurrency": "AUD"},
+              {"@type": "Offer", "name": "Advanced", "price": "299", "priceCurrency": "AUD"}
+            ]
+          }
+        </script>
+        <script type="application/ld+json">
+          {
+            "@context": "https://schema.org",
+            "@type": "FAQPage",
+            "mainEntity": [
+              {
+                "@type": "Question",
+                "name": "What does FacelessForge make?",
+                "acceptedAnswer": {"@type": "Answer", "text": "You bring a topic. It writes the script, records the voiceover, adds footage, and gives you a finished video to upload to your YouTube channel."}
+              },
+              {
+                "@type": "Question",
+                "name": "What is a credit?",
+                "acceptedAnswer": {"@type": "Answer", "text": "Renders cost 6 credits up to 90 seconds, 7 up to 3 minutes, 23 up to 30 minutes, and 46 up to an hour. Basic includes 150 credits a month, Pro 600, and Advanced 2,000."}
+              },
+              {
+                "@type": "Question",
+                "name": "Can I get a refund?",
+                "acceptedAnswer": {"@type": "Answer", "text": "You can ask for a refund of unused credits within 14 days of purchase. Used credits are not refundable. Nothing in the terms limits your rights under the Australian Consumer Law."}
+              }
+            ]
+          }
+        </script>
+        <style>
+          .static-landing { background: #0f141f; color: #e2e8f0; font-family: Inter, ui-sans-serif, system-ui, sans-serif; line-height: 1.5; }
+          .static-landing a { color: #00e5ff; }
+          .static-landing header, .static-landing main, .static-landing footer { max-width: 72rem; margin: 0 auto; padding: 1.25rem 1.25rem; }
+          .static-landing h1 { font-size: 2.25rem; line-height: 1.1; letter-spacing: -0.02em; }
+          .static-landing h2 { font-size: 1.5rem; margin-top: 2rem; }
+          .static-landing .muted { color: #94a3b8; }
+          .static-landing .cta { display: inline-block; background: #00e5ff; color: #0f141f; text-decoration: none; font-weight: 600; padding: 0.7rem 1rem; border-radius: 2px; }
+        </style>
         <script>window.addEventListener("error",function(e){if(e.error instanceof DOMException&&e.error.name==="DataCloneError"&&e.message&&e.message.includes("PerformanceServerTiming")){e.stopImmediatePropagation();e.preventDefault()}},true);</script>
     </head>
     <body>
-        <noscript>You need to enable JavaScript to run this app.</noscript>
-        <div id="root"></div>
-        <!--
-      This HTML file is a template.
-      If you open it directly in the browser, you will see an empty page.
+        <div id="root">
+          <div class="static-landing">
+            <a href="#main">Skip to content</a>
+            <header>
+              <strong>FacelessForge</strong>
+              <nav>
+                <a href="/#how-it-works">How it works</a>
+                <a href="/pricing">Pricing</a>
+                <a href="/#faq">FAQ</a>
+                <a href="/login">Log in</a>
+                <a class="cta" href="/register">Create an account</a>
+              </nav>
+            </header>
+            <main id="main">
+              <h1>Post a faceless video every day. Never pick up a camera.</h1>
+              <p class="muted">You bring the topic. FacelessForge writes the script, records the voice, finds the footage, and hands you a finished video, ready to upload.</p>
+              <p><a class="cta" href="/register">Create an account</a> <a href="/pricing">View pricing</a></p>
+              <video poster="/hero-poster.jpg" src="/hero-render.mp4" controls muted playsinline preload="metadata"></video>
+              <p>One topic in. A finished video out.</p>
 
-      You can add webfonts, meta tags, or analytics to this file.
-      The build step will place the bundled scripts into the <body> tag.
+              <h2 id="how-it-works">From a topic to a video on your channel</h2>
+              <p class="muted">Five steps. You stay off camera the whole way.</p>
+              <ol>
+                <li><strong>Script.</strong> A hook and a full script, written from the topic you type.</li>
+                <li><strong>Voice.</strong> A natural voiceover, recorded for you.</li>
+                <li><strong>Footage.</strong> Licensed clips matched to every scene.</li>
+                <li><strong>Captions.</strong> Captions are on by default — untick the box on the render page to render without them, or leave it ticked for captions burned into the video.</li>
+                <li><strong>Upload.</strong> A finished video, ready for you to upload.</li>
+              </ol>
 
-      To begin the development, run `npm start` or `yarn start`.
-      To create a production bundle, use `npm run build` or `yarn build`.
-    -->
+              <h2 id="pricing">A plan for the pace you post</h2>
+              <p class="muted">Renders cost 6 credits up to 90 seconds, 7 up to 3 minutes, 23 up to 30 minutes, and 46 up to an hour.</p>
+              <ul>
+                <li>Basic — $29 a month, or $290 a year. 150 credits a month. 10 clips per 30-second scene, 3 seconds each. 7-day trial.</li>
+                <li>Pro — $85 a month, or $850 a year. 600 credits a month. 4K assets. Priority stock. 7-day trial.</li>
+                <li>Advanced — $299 a month, or $2990 a year. 2,000 credits a month. White-label. Team seats. 7-day trial.</li>
+              </ul>
+              <p><a href="/pricing">Full pricing</a></p>
+
+              <h2>You decide what gets uploaded</h2>
+              <p class="muted">When you connect YouTube, FacelessForge asks for one permission: to upload videos to your channel. It uses that permission only to upload videos you generated, when you press upload. It does not read your watch history, your subscriptions or any other part of your Google account. You can disconnect inside the app at any time, and you can also remove access at myaccount.google.com/permissions. FacelessForge use and transfer of information received from Google APIs adheres to the Google API Services User Data Policy, including the Limited Use requirements.</p>
+
+              <h2 id="faq">Questions</h2>
+              <h3>What does FacelessForge make?</h3>
+              <p class="muted">You bring a topic. It writes the script, records the voiceover, adds footage, and gives you a finished video to upload to your YouTube channel.</p>
+              <h3>How does YouTube access work?</h3>
+              <p class="muted">FacelessForge asks for one permission: to upload videos to your channel. It does not read your watch history, your subscriptions, or any other part of your Google account.</p>
+              <h3>What is a credit?</h3>
+              <p class="muted">Renders cost 6 credits up to 90 seconds, 7 up to 3 minutes, 23 up to 30 minutes, and 46 up to an hour. Basic includes 150 credits a month, Pro 600, and Advanced 2,000.</p>
+              <h3>Can I get a refund?</h3>
+              <p class="muted">You can ask for a refund of unused credits within 14 days of purchase. Used credits are not refundable. Nothing in the terms limits your rights under the Australian Consumer Law.</p>
+              <h3>Who is responsible for YouTube's rules?</h3>
+              <p class="muted">You review content before it is published, and you are responsible for what you publish. You must follow the YouTube Terms of Service. FacelessForge is not liable for demonetisation, copyright strikes, or lost revenue.</p>
+              <h3>Where does the footage come from?</h3>
+              <p class="muted">Stock footage is searched on Pexels, with Pixabay and Unsplash as fallbacks. You are responsible for checking the licence before you publish. Attribution is shown in the app and is not burned into the video file.</p>
+              <h3>How do I contact you?</h3>
+              <p class="muted">Email support@ethinx.solutions. To delete your account and data, use that address. The privacy policy says those requests are acted on within 30 days.</p>
+              <h2>Your next video can start with a topic.</h2>
+              <p><a class="cta" href="/register">Create an account</a> <a href="/pricing">View pricing</a></p>
+            </main>
+            <footer>
+              <p>FacelessForge by ETHINX Systems, Adelaide, South Australia. © 2026 ETHINX Systems.</p>
+              <p><a href="mailto:support@ethinx.solutions">support@ethinx.solutions</a></p>
+              <p>
+                <a href="/pricing">Pricing</a>
+                <a href="/privacy">Privacy policy</a>
+                <a href="/terms">Terms of service</a>
+                <a href="/license">License</a>
+              </p>
+            </footer>
+          </div>
+        </div>
     </body>
 </html>

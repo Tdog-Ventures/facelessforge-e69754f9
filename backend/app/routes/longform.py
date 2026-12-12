@@ -14,22 +14,27 @@ Thumbnail: optional Unsplash + drawtext (future).
 """
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import os
 import re
+import shutil
 import subprocess
-import time
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, List
+from typing import Literal, Optional, List
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from ..auth import get_current_user
 from ..db import get_db
 from ..publishing_access import ensure_operator
+from ..storage import get_storage
 
 logger = logging.getLogger("facelessforge.longform")
 
@@ -45,28 +50,70 @@ TEASER_API_URL = os.environ.get("TEASER_API_URL", "http://host.docker.internal:8
 YOUTUBE_CLIENT_ID = os.environ.get("YOUTUBE_CLIENT_ID", "").strip()
 YOUTUBE_CLIENT_SECRET = os.environ.get("YOUTUBE_CLIENT_SECRET", "").strip()
 YOUTUBE_REFRESH_TOKEN = os.environ.get("YOUTUBE_REFRESH_TOKEN", "").strip()
+LONGFORM_MAX_CONCURRENCY = max(1, int(os.environ.get("LONGFORM_MAX_CONCURRENCY", "1")))
+LONGFORM_RENDER_TIMEOUT = max(60, int(os.environ.get("LONGFORM_RENDER_TIMEOUT_SECONDS", "900")))
+LONGFORM_UPLOAD_TIMEOUT = max(60, int(os.environ.get("LONGFORM_UPLOAD_TIMEOUT_SECONDS", "600")))
+_RENDER_SEMAPHORE = asyncio.Semaphore(LONGFORM_MAX_CONCURRENCY)
 
 
 def _now():
     return datetime.now(timezone.utc)
 
 
-def _scrub(text: str, max_len: int = 80) -> str:
-    if not text:
-        return ""
-    t = text.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("\n", " ")
-    return t[:max_len]
+_LABEL_PATTERN = r"^[\w .&'’-]*[\w][\w .&'’-]*$"
+_OVERLAY_FONT = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
+_OVERLAY_FILTER = (
+    "drawtext=fontfile=overlay.ttf:textfile=company.txt:expansion=none:"
+    "fontcolor=white:fontsize=72:x=(w-text_w)/2:y=(h-text_h)/2-100:box=1:boxcolor=black@0.55:boxborderw=18,"
+    "drawtext=fontfile=overlay.ttf:textfile=industry.txt:expansion=none:"
+    "fontcolor=#00E5FF:fontsize=42:x=(w-text_w)/2:y=(h-text_h)/2+10,"
+    "drawtext=fontfile=overlay.ttf:text='Case Study':expansion=none:"
+    "fontcolor=white:fontsize=32:x=(w-text_w)/2:y=(h-text_h)/2+90"
+)
+ALLOWED_MEDIA_ROOT = Path(os.environ.get("BROLL_DIR", str(STORAGE_DIR))).resolve()
+
+
+class UnsafeClipPath(ValueError):
+    """The teaser service did not provide a usable local media file."""
+
+
+def _safe_clip_path(raw_path: str, media_root: Optional[Path] = None) -> Path:
+    """Confine B-roll clip paths to media_root and reject traversal, symlinks outside root, or unsafe chars."""
+    root = (media_root or Path(os.getenv("BROLL_DIR") or STORAGE_DIR)).resolve()
+    if (
+        not isinstance(raw_path, str)
+        or not raw_path.strip()
+        or any(ord(c) < 32 for c in raw_path)
+        or any(ch in raw_path for ch in ("'", '"', "\n", "\r", "\x00"))
+    ):
+        raise UnsafeClipPath("Invalid B-roll path")
+    candidate = Path(raw_path)
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    try:
+        candidate_abs = Path(os.path.abspath(candidate))
+        if not candidate_abs.is_relative_to(root):
+            raise UnsafeClipPath("B-roll path is outside the configured media directory")
+        resolved = candidate_abs.resolve(strict=True)
+        if not resolved.is_relative_to(root) or not resolved.is_file():
+            raise UnsafeClipPath("B-roll file must exist inside the configured media directory")
+        if any(ch in str(resolved) for ch in ("'", "\n", "\r", "\x00")):
+            raise UnsafeClipPath("Unsupported character in resolved clip path")
+        return resolved
+    except UnsafeClipPath:
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise UnsafeClipPath("B-roll file must exist inside the configured media directory") from exc
 
 
 class LongformRequest(BaseModel):
-    companyName: str = Field(..., min_length=1)
-    industry: str = Field(default="Builder")
+    companyName: str = Field(..., min_length=1, max_length=80, pattern=_LABEL_PATTERN)
+    industry: str = Field(default="Builder", min_length=1, max_length=80, pattern=_LABEL_PATTERN)
     channelId: Optional[str] = None
     plan: Optional[str] = None
     jobId: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
-    privacy: str = "public"  # public|private|unlisted
-    duration_minutes: int = 10
-    jobId: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    privacy: Literal["private", "unlisted", "public"] = "private"  # private-only default
+    duration_minutes: int = Field(default=10, ge=1, le=60)
 
 
 class LongformResponse(BaseModel):
@@ -84,35 +131,52 @@ class LongformResponse(BaseModel):
 
 
 @router.get("/health")
-async def longform_health():
+async def longform_health(user=Depends(get_current_user)):
+    """Authenticated operator health check; never leaks internal hostnames, paths, or bucket names."""
+    ensure_operator(user)
     return {
         "ok": True,
         "service": "facelessforge-longform",
-        "openrouter": "SET" if OPENROUTER_API_KEY else "MISSING",
-        "teaser_api": TEASER_API_URL,
+        "openrouter_configured": bool(OPENROUTER_API_KEY),
+        "teaser_api_configured": bool(TEASER_API_URL),
         "youtube": {
             "client_configured": bool(YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET),
             "refresh_token_present": bool(YOUTUBE_REFRESH_TOKEN),
         },
-        "storage": str(STORAGE_DIR),
-        "r2_bucket": R2_BUCKET,
-        "r2_public": R2_PUBLIC,
+        "storage_configured": bool(R2_BUCKET),
         "timestamp": _now().isoformat(),
     }
 
 
-def _call_openrouter_10min(companyName: str, industry: str) -> dict:
-    """Returns {title, description, tags, script} via openrouter/free."""
+def _allow_static_template_fallback() -> bool:
+    return os.environ.get("ALLOW_STATIC_TEMPLATE_FALLBACK", "false").strip().lower() in ("1", "true", "yes")
+
+
+def _static_fallback_payload(companyName: str, industry: str) -> dict:
+    return {
+        "title": f"{companyName} {industry} Empire Case Study | Faceless Forge",
+        "description": f"How {companyName} scaled their {industry.lower()} empire using FacelessForge. Subscribe for more.",
+        "tags": [industry.lower(), "case study", "faceless", "facelessforge", "ethinx"],
+        "script": f"Welcome to Faceless Forge case studies. Today we look at {companyName}, a leading {industry.lower()} business. They scaled...",
+        "template_fallback": True,
+        "monetization_eligible": False,
+    }
+
+
+async def _call_openrouter_10min(companyName: str, industry: str) -> dict:
+    """Returns {title, description, tags, script} via openrouter/free without blocking the event loop.
+
+    Fails closed by default when LLM generation is unavailable to prevent
+    silent boilerplate output that risks YouTube inauthentic-content demonetization.
+    """
     if not OPENROUTER_API_KEY:
-        logger.info("OPENROUTER_API_KEY not set, using static script")
-        return {
-            "title": f"{companyName} {industry} Empire Case Study | Faceless Forge",
-            "description": f"How {companyName} scaled their {industry.lower()} empire using FacelessForge. Subscribe for more.",
-            "tags": [industry.lower(), "case study", "faceless", "facelessforge", "ethinx"],
-            "script": f"Welcome to Faceless Forge case studies. Today we look at {companyName}, a leading {industry.lower()} business. They scaled...",
-        }
+        if _allow_static_template_fallback():
+            logger.warning("OPENROUTER_API_KEY not set; using opt-in static fallback (non-monetizable)")
+            return _static_fallback_payload(companyName, industry)
+        raise RuntimeError(
+            "OPENROUTER_API_KEY not set; silent static script fallback is disabled for content authenticity compliance."
+        )
     try:
-        import requests
         prompt = f"""You are a YouTube strategist. Generate a JSON object with keys: title (<=90 chars), description (<=500 chars, 1 paragraph + CTA + 5 hashtags), tags (10 tags), script (10 minute voiceover, ~1500 words, hook in first 30s, 5 chapters, ends with CTA to https://facelessforge.ethinx.solutions). Company: {companyName}. Industry: {industry}. Return only valid JSON, no markdown."""
         payload = {
             "model": "openrouter/free",
@@ -129,183 +193,183 @@ def _call_openrouter_10min(companyName: str, industry: str) -> dict:
             "HTTP-Referer": "https://facelessforge.ethinx.solutions",
             "X-Title": "FacelessForge Longform",
         }
-        for attempt in range(3):
-            r = requests.post(
-                "https://openrouter.ai/api/v1/chat/completions",
-                json=payload, headers=headers, timeout=30,
-            )
-            logger.info(f"OPENROUTER longform attempt {attempt+1} status={r.status_code}")
-            if r.status_code == 429:
-                time.sleep(5)
-                continue
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
+            for attempt in range(3):
+                r = await client.post(
+                    "https://openrouter.ai/api/v1/chat/completions",
+                    json=payload,
+                    headers=headers,
+                )
+                logger.info(f"OPENROUTER longform attempt {attempt+1} status={r.status_code}")
+                if r.status_code == 429:
+                    await asyncio.sleep(min(5 * (attempt + 1), 15))
+                    continue
+                if r.status_code == 200:
+                    data = r.json()
+                    content = (data.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
+                    if content.startswith("```"):
+                        content = re.sub(r"^```(?:json)?\s*", "", content)
+                        content = re.sub(r"\s*```$", "", content)
+                    try:
+                        parsed = json.loads(content)
+                    except Exception:
+                        m = re.search(r"\{[\s\S]*\}", content)
+                        if m:
+                            parsed = json.loads(m.group(0))
+                        else:
+                            raise ValueError(f"OpenRouter returned non-JSON: {content[:200]}")
+                    if not isinstance(parsed, dict) or not str(parsed.get("script") or "").strip():
+                        raise ValueError("OpenRouter returned empty script payload")
+                    parsed["template_fallback"] = False
+                    parsed["monetization_eligible"] = True
+                    return parsed
+        if _allow_static_template_fallback():
+            logger.warning("OPENROUTER longform exhausted retries; using opt-in static fallback (non-monetizable)")
+            return _static_fallback_payload(companyName, industry)
+        raise RuntimeError("OpenRouter script generation failed after 3 attempts; static fallback is disabled.")
+    except Exception as e:
+        if _allow_static_template_fallback():
+            logger.warning("OPENROUTER longform failed (%s); using opt-in static fallback (non-monetizable)", e)
+            return _static_fallback_payload(companyName, industry)
+        logger.error("OPENROUTER longform failed with strict authenticity gate enabled: %s", e)
+        raise RuntimeError(f"Longform script generation failed: {type(e).__name__}") from e
+
+
+async def _get_broll_clips_via_teaser(industry: str, jobId: str) -> List[dict]:
+    """Ask teaser-api to render the 10-min B-roll asynchronously without blocking the event loop."""
+    try:
+        url = TEASER_API_URL.rstrip("/") + "/generate-longform-broll"
+        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0)) as client:
+            r = await client.post(url, json={"industry": industry, "jobId": jobId, "clips": 10})
             if r.status_code == 200:
                 data = r.json()
-                content = (data.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
-                if content.startswith("```"):
-                    content = re.sub(r"^```(?:json)?\s*", "", content)
-                    content = re.sub(r"\s*```$", "", content)
-                try:
-                    import json
-                    return json.loads(content)
-                except Exception:
-                    m = re.search(r"\{[\s\S]*\}", content)
-                    if m:
-                        return json.loads(m.group(0))
-                    raise ValueError(f"OpenRouter returned non-JSON: {content[:200]}")
-        return {
-            "title": f"{companyName} {industry} Empire Case Study | Faceless Forge",
-            "description": f"How {companyName} scaled their {industry.lower()} empire using FacelessForge. Subscribe for more.",
-            "tags": [industry.lower(), "case study", "faceless", "facelessforge", "ethinx"],
-            "script": f"Welcome to Faceless Forge case studies. Today we look at {companyName}, a leading {industry.lower()} business. They scaled...",
-        }
-    except Exception as e:
-        logger.warning(f"OPENROUTER longform failed: {e}")
-        return {
-            "title": f"{companyName} {industry} Empire Case Study | Faceless Forge",
-            "description": f"How {companyName} scaled their {industry.lower()} empire using FacelessForge. Subscribe for more.",
-            "tags": [industry.lower(), "case study", "faceless", "facelessforge", "ethinx"],
-            "script": f"Welcome to Faceless Forge case studies. Today we look at {companyName}, a leading {industry.lower()} business. They scaled...",
-        }
-
-
-def _get_broll_clips_via_teaser(industry: str, jobId: str) -> List[dict]:
-    """Ask teaser-api to render the 10-min B-roll for us, returns [{path, source, duration}].
-    Calls teaser-api POST /generate-longform-broll which uses the same _get_broll_clips chain.
-    """
-    try:
-        import requests
-        url = TEASER_API_URL.rstrip("/") + "/generate-longform-broll"
-        r = requests.post(url, json={"industry": industry, "jobId": jobId, "clips": 10}, timeout=120)
-        if r.status_code == 200:
-            data = r.json()
-            return data.get("clips", [])
+                return data.get("clips", [])
     except Exception as e:
         logger.warning(f"teaser-api b-roll call failed: {e}")
     return []
 
 
-def _render_longform(jobId: str, companyName: str, industry: str, script: str, clip_paths: List[str], target_seconds: int = 600) -> Path:
-    """Concatenate clip_paths into ~target_seconds total, scale 1280x720, add drawtext overlays + audio track (silent if no voice)."""
+async def _run_ffmpeg_async(cmd: List[str], *, cwd: Optional[Path] = None, timeout: int = LONGFORM_RENDER_TIMEOUT) -> tuple[int, bytes, bytes]:
+    """Execute FFmpeg in an async subprocess with bounded concurrency and guaranteed kill on timeout/cancel."""
+    async with _RENDER_SEMAPHORE:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=str(cwd) if cwd else None,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            return int(proc.returncode or 0), stdout, stderr
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+            raise
+
+
+def _build_longform_cmd(jobId: str, companyName: str, industry: str, clip_paths: List[str], target_seconds: int, work: Path) -> tuple[Path, List[str]]:
+    """Stage clips + overlays under `work` and build the FFmpeg command.
+
+    Merged AUD-02 (path confinement, ffconcat staging, text-file overlays)
+    with AUD-04 (separable cmd construction for the async renderer). The
+    caller owns `work` (a TemporaryDirectory) and must keep it alive while
+    FFmpeg runs, because the command references staged files inside it.
+    """
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", jobId):
         raise ValueError("Invalid longform job ID")
     root = STORAGE_DIR.resolve()
     out_path = root / f"{jobId}.mp4"
     if not out_path.resolve().is_relative_to(root):
         raise ValueError("Longform output escapes storage")
-    if out_path.exists():
-        try:
-            out_path.unlink()
-        except Exception:
-            pass
-    font_bold = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-    company_e = _scrub(companyName.upper()[:40])
-    industry_e = _scrub(f"{industry} • Adelaide"[:48])
-    overlay_filter = (
-        f"drawtext=fontfile={font_bold}:text='{company_e}':fontcolor=white:fontsize=72:x=(w-text_w)/2:y=(h-text_h)/2-100:box=1:boxcolor=black@0.55:boxborderw=18,"
-        f"drawtext=fontfile={font_bold}:text='{industry_e}':fontcolor=#00E5FF:fontsize=42:x=(w-text_w)/2:y=(h-text_h)/2+10,"
-        f"drawtext=fontfile={font_bold}:text='Case Study':fontcolor=white:fontsize=32:x=(w-text_w)/2:y=(h-text_h)/2+90"
-    )
-    if not clip_paths:
-        # fallback: navy + noise + scale
-        cmd = [
-            "ffmpeg", "-y",
-            "-f", "lavfi", "-i", f"color=c=0x0f172a:s=1280x720:r=30:d={target_seconds}",
-            "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
-            "-vf", f"noise=alls=25:allf=t,{overlay_filter}",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-b:v", "2000k", "-preset", "fast",
-            "-c:a", "aac", "-shortest",
-            str(out_path),
+
+    media_root = Path(os.getenv("BROLL_DIR") or root).resolve()
+    clips = [_safe_clip_path(raw_path, media_root) for raw_path in clip_paths]
+
+    (work / "company.txt").write_text(companyName.strip().upper()[:40], encoding="utf-8")
+    (work / "industry.txt").write_text(f"{industry.strip()} - Adelaide"[:48], encoding="utf-8")
+    shutil.copyfile(_OVERLAY_FONT, work / "overlay.ttf")
+    cmd = ["ffmpeg", "-y"]
+    if clips:
+        entries = ["ffconcat version 1.0"]
+        per_clip = max(5.0, target_seconds / len(clips))
+        for index, source in enumerate(clips):
+            name = f"clip_{index:03d}.media"
+            staged = work / name
+            try:
+                os.link(source, staged, follow_symlinks=False)
+            except OSError:
+                shutil.copyfile(source, staged)
+            if staged.is_symlink() or not staged.is_file():
+                raise UnsafeClipPath("B-roll staging requires a regular media file")
+            entries.extend((f"file {name}", "inpoint 0", f"outpoint {per_clip}"))
+        (work / "clips.ffconcat").write_text("\n".join(entries) + "\n", encoding="ascii")
+        cmd += [
+            "-f", "concat", "-safe", "1", "-protocol_whitelist", "file",
+            "-format_whitelist", "concat,mov,matroska,avi,mpegts",
+            "-i", "clips.ffconcat",
         ]
+        video_filter = (
+            "scale=1280:720:force_original_aspect_ratio=decrease,"
+            "pad=1280:720:(ow-iw)/2:(oh-ih)/2:black,setsar=1"
+        )
     else:
-        # Build concat list
-        list_file = root / f"{jobId}_list.txt"
-        if not list_file.resolve().is_relative_to(root):
-            raise ValueError("Longform list escapes storage")
-        per_clip = max(5.0, target_seconds / len(clip_paths))
-        with open(list_file, "w") as f:
-            for cp in clip_paths:
-                f.write(f"file '{cp}'\n")
-                f.write(f"inpoint 0\n")
-                f.write(f"outpoint {per_clip}\n")
-        cmd = [
-            "ffmpeg", "-y",
-            "-f", "concat", "-safe", "0", "-i", str(list_file),
-            "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
-            "-vf", f"scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:black,setsar=1,{overlay_filter}",
-            "-t", str(target_seconds),
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-b:v", "2000k", "-preset", "fast",
-            "-c:a", "aac", "-shortest",
-            str(out_path),
-        ]
-    logger.info(f"FFMPEG longform jobId={jobId} clips={len(clip_paths)} target={target_seconds}s")
-    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=900)
-    if not out_path.exists():
-        raise RuntimeError(f"longform render failed: stderr={result.stderr.decode()[:500]}")
+        if not _allow_static_template_fallback():
+            raise ValueError(
+                "No real B-roll clips available; synthetic navy/noise placeholder rendering is disabled."
+            )
+        # opt-in dev fallback only: navy + noise + scale
+        cmd += ["-f", "lavfi", "-i", f"color=c=0x0f172a:s=1280x720:r=30:d={target_seconds}"]
+        video_filter = "noise=alls=25:allf=t"
+    cmd += [
+        "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+        "-vf", f"{video_filter},{_OVERLAY_FILTER}",
+        "-t", str(target_seconds),
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-b:v", "2000k", "-preset", "fast",
+        "-c:a", "aac", "-shortest", "output.mp4",
+    ]
+    logger.info("FFmpeg longform job=%s clips=%d target=%ss", jobId, len(clips), target_seconds)
+    return out_path, cmd
+
+
+async def _render_longform_async(jobId: str, companyName: str, industry: str, script: str, clip_paths: List[str], target_seconds: int = 600) -> Path:
+    """Async non-blocking FFmpeg longform renderer."""
+    root = STORAGE_DIR.resolve()
+    with tempfile.TemporaryDirectory(prefix="longform-", dir=root) as work_dir:
+        work = Path(work_dir)
+        out_path, cmd = _build_longform_cmd(jobId, companyName, industry, clip_paths, target_seconds, work)
+        logger.info(f"FFMPEG longform jobId={jobId} clips={len(clip_paths)} target={target_seconds}s")
+        try:
+            rc, _stdout, stderr = await _run_ffmpeg_async(cmd, cwd=work, timeout=LONGFORM_RENDER_TIMEOUT)
+        except asyncio.TimeoutError as exc:
+            raise RuntimeError(f"longform render timed out after {LONGFORM_RENDER_TIMEOUT}s") from exc
+        rendered = work / "output.mp4"
+        if rc != 0 or not rendered.is_file() or rendered.stat().st_size == 0:
+            raise RuntimeError(f"longform render failed (rc={rc}): stderr={stderr.decode(errors='replace')[:500]}")
+        rendered.replace(out_path)
     return out_path
 
 
-def _upload_to_youtube(path: Path, title: str, description: str, tags: List[str], privacy: str = "public", made_for_kids: bool = False) -> dict:
-    """Upload to YouTube using OAuth refresh token. Returns {videoId, status, url, mock}."""
-    if not (YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET and YOUTUBE_REFRESH_TOKEN):
-        return {
-            "videoId": None,
-            "status": "mock",
-            "url": None,
-            "mock": True,
-            "reason": "YOUTUBE_CLIENT_ID/SECRET/REFRESH_TOKEN not all set",
-            "size_bytes": path.stat().st_size if path.exists() else 0,
-        }
-    try:
-        from google.oauth2.credentials import Credentials
-        from googleapiclient.discovery import build
-        from googleapiclient.http import MediaFileUpload
-        creds = Credentials(
-            token=None,
-            refresh_token=YOUTUBE_REFRESH_TOKEN,
-            token_uri="https://oauth2.googleapis.com/token",
-            client_id=YOUTUBE_CLIENT_ID,
-            client_secret=YOUTUBE_CLIENT_SECRET,
-            scopes=["https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/youtube"],
-        )
-        youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
-        body = {
-            "snippet": {
-                "title": title[:100],
-                "description": description[:5000],
-                "tags": tags[:15],
-                "categoryId": "28",
-            },
-            "status": {
-                "privacyStatus": privacy if privacy in ("public", "private", "unlisted") else "public",
-                "selfDeclaredMadeForKids": made_for_kids,
-            },
-        }
-        media = MediaFileUpload(str(path), mimetype="video/mp4", resumable=True)
-        upload = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
-        response = None
-        while response is None:
-            status, response = upload.next_chunk()
-        video_id = response.get("id")
-        return {
-            "videoId": video_id,
-            "status": "uploaded",
-            "url": f"https://youtu.be/{video_id}",
-            "mock": False,
-        }
-    except Exception as e:
-        logger.warning(f"YouTube upload failed: {e}")
-        return {
-            "videoId": None,
-            "status": "failed",
-            "error": str(e),
-            "mock": True,
-            "size_bytes": path.stat().st_size if path.exists() else 0,
-        }
+def _render_longform(jobId: str, companyName: str, industry: str, script: str, clip_paths: List[str], target_seconds: int = 600) -> Path:
+    """Synchronous compatibility wrapper around _build_longform_cmd."""
+    root = STORAGE_DIR.resolve()
+    with tempfile.TemporaryDirectory(prefix="longform-", dir=root) as work_dir:
+        work = Path(work_dir)
+        out_path, cmd = _build_longform_cmd(jobId, companyName, industry, clip_paths, target_seconds, work)
+        logger.info(f"FFMPEG longform jobId={jobId} clips={len(clip_paths)} target={target_seconds}s")
+        result = subprocess.run(cmd, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=LONGFORM_RENDER_TIMEOUT)
+        rendered = work / "output.mp4"
+        if result.returncode != 0 or not rendered.is_file() or rendered.stat().st_size == 0:
+            raise RuntimeError("Longform render failed")
+        rendered.replace(out_path)
+    return out_path
 
 
 @router.post("/generate", response_model=LongformResponse)
 async def longform_generate(req: LongformRequest, request: Request, user=Depends(get_current_user)):
-    """Generate a 10-min case study video and (optionally) upload to YouTube.
+    """Generate a local case study video preview.
 
     Auth: standard JWT (Bearer). Channel ID is taken from req or user record.
     Returns: projectId, videoPath, publicUrl (R2 after upload), youtube status.
@@ -318,26 +382,54 @@ async def longform_generate(req: LongformRequest, request: Request, user=Depends
     user_id = user.get("id") or user.get("user_id")
     user_email = user.get("email")
 
-    # 1. OpenRouter: 10-min script + title/desc/tags
-    meta = _call_openrouter_10min(companyName, industry)
+    # 1. OpenRouter: 10-min script + title/desc/tags (non-blocking async HTTP)
+    try:
+        meta = await _call_openrouter_10min(companyName, industry)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     title = meta.get("title", f"{companyName} {industry} Case Study")
     description = meta.get("description", "")
     tags = meta.get("tags", [industry.lower(), "case study"])
     script = meta.get("script", "")
 
-    # 2. Get B-roll from teaser-api
-    clips = _get_broll_clips_via_teaser(industry, jobId)
-    clip_paths = [c.get("path") for c in clips if c.get("path") and Path(c["path"]).exists()]
-    # 3. Render 10 min
+    # 2. Get B-roll from teaser-api (non-blocking async HTTP)
+    clips = await _get_broll_clips_via_teaser(industry, jobId)
+    if not isinstance(clips, list) or any(not isinstance(c, dict) or "path" not in c for c in clips):
+        raise HTTPException(status_code=502, detail="B-roll service returned invalid clip metadata")
+    clip_paths = [c["path"] for c in clips]
+    # 3. Render 10 min (non-blocking async subprocess under bounded semaphore)
     target_seconds = max(60, req.duration_minutes * 60)
-    out_path = _render_longform(jobId, companyName, industry, script, clip_paths, target_seconds=target_seconds)
+    try:
+        out_path = await _render_longform_async(jobId, companyName, industry, script, clip_paths, target_seconds=target_seconds)
+    except UnsafeClipPath as exc:
+        raise HTTPException(status_code=502, detail="B-roll service returned an unusable clip") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    # 4. Upload to YouTube (or mock)
-    yt = _upload_to_youtube(out_path, title, description, tags, privacy=req.privacy)
+    # 4. Upload rendered artifact to configured storage (R2/S3 in production).
+    # AUD-04 invariant: the upload is blocking I/O, so it runs off the event
+    # loop via to_thread (AUD-05's hunk called save_file directly; the call,
+    # args and error handling are unchanged, only the execution context).
+    storage_key = f"longform/{jobId}.mp4"
+    try:
+        saved = await asyncio.to_thread(get_storage().save_file, out_path, storage_key, "video/mp4")
+    except Exception as exc:
+        logger.error("Longform storage upload failed for jobId=%s: %s", jobId, exc)
+        raise HTTPException(status_code=502, detail="Failed to upload rendered video to storage") from exc
+    public_url = saved.url
+    public_path = str(saved.file_path) if saved.file_path else storage_key
 
-    # 5. Persist project
-    public_path = str(out_path)
-    public_url = f"{R2_PUBLIC}/longform/{jobId}.mp4" if R2_PUBLIC else ""
+    # 5. Upload to YouTube — BLOCKED by AUD-01: the legacy route has no QA
+    # record to authorize an upload, so the stub below stays. AUD-05's
+    # _upload_to_youtube hardening (private default, ALLOW_PUBLIC_YOUTUBE_UPLOAD
+    # gate, no fake mock success) must be re-applied to whatever upload path
+    # replaces this stub.
+    yt = {"videoId": None, "status": "blocked", "url": None, "mock": False,
+          "reason": "Render is not release_eligible"}
+
+    # 6. Persist project (avoid $set/$setOnInsert conflict on created_at; never swallow DB errors)
+    now_iso = _now().isoformat()
+    file_size = await asyncio.to_thread(lambda p: p.stat().st_size if p.exists() else 0, out_path)
     project = {
         "id": projectId,
         "jobId": jobId,
@@ -351,22 +443,24 @@ async def longform_generate(req: LongformRequest, request: Request, user=Depends
         "tags": tags,
         "script": script[:10000] if script else "",
         "videoPath": public_path,
+        "storageKey": saved.key,
         "publicUrl": public_url,
         "youtube": yt,
         "privacy": req.privacy,
         "duration": target_seconds,
-        "size": out_path.stat().st_size if out_path.exists() else 0,
-        "created_at": _now().isoformat(),
+        "size": file_size,
+        "updated_at": now_iso,
     }
     try:
         db = get_db()
         await db.longform_projects.update_one(
             {"id": projectId},
-            {"$set": project, "$setOnInsert": {"created_at": _now().isoformat()}},
+            {"$set": project, "$setOnInsert": {"created_at": now_iso}},
             upsert=True,
         )
-    except Exception as e:
-        logger.warning(f"persist longform project failed: {e}")
+    except Exception as exc:
+        logger.error("Persist longform project failed for jobId=%s: %s", jobId, exc)
+        raise HTTPException(status_code=503, detail="Failed to persist longform project record") from exc
 
     return LongformResponse(
         jobId=jobId,
@@ -379,5 +473,5 @@ async def longform_generate(req: LongformRequest, request: Request, user=Depends
         description=description,
         tags=tags,
         status="completed",
-        createdAt=project["created_at"],
+        createdAt=now_iso,
     )

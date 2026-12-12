@@ -3,6 +3,7 @@ from app.auth import get_current_user
 from app.publishing_access import ensure_operator
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.routing import Match
 from contextlib import asynccontextmanager
 # Production observability: surface module INFO logs (render progress, Pexels
@@ -26,6 +27,8 @@ if DISABLE_GOOGLE_OAUTH or ALLOW_INVITE_BYPASS:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from app.production_secrets import validate_production_secrets
+    validate_production_secrets()
     # startup
     try:
         from app.db import init_db, ensure_indexes
@@ -88,9 +91,34 @@ app = FastAPI(title="FacelessForge Production", version="5.0", docs_url="/api/do
 # Static mount for /api/static/* - must be before routers
 app.mount("/api/static", StaticFiles(directory=str(_static_dir)), name="static")
 
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    """Attach baseline HTTP security headers to all responses (AUD-11)."""
+
+    async def dispatch(self, request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; img-src 'self' data: https:; media-src 'self' https: blob:; "
+            "style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self' data:; "
+            "connect-src 'self' https:; frame-ancestors 'none'; base-uri 'self'",
+        )
+        proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").lower()
+        if proto == "https" or os.getenv("FACELESSFORGE_ENV", "").strip().lower() in ("production", "prod"):
+            response.headers.setdefault(
+                "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+            )
+        return response
+
+
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["https://ethinx.solutions","https://facelessforge.ethinx.solutions","https://www.ethinx.solutions"],
+    allow_origins=["https://ethinx.solutions","https://facelessforge.ethinx.solutions","https://www.ethinx.solutions","https://revenue.ethinx.solutions"],
     allow_credentials=True, allow_methods=["*"], allow_headers=["*"],
 )
 
@@ -99,6 +127,11 @@ try:
     app.add_middleware(ComplianceGuard)
 except ImportError:
     pass
+
+# AUD-11: added last so SecurityHeaders is outermost (Starlette: the last
+# added middleware runs first) and its headers attach even to responses
+# rejected by ComplianceGuard.
+app.add_middleware(SecurityHeadersMiddleware)
 
 app.include_router(api_router)
 app.include_router(billing_router)

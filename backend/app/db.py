@@ -8,7 +8,13 @@ _db = None
 
 def init_db():
     global _client, _db
-    _client = AsyncIOMotorClient(os.environ["MONGO_URL"])
+    _client = AsyncIOMotorClient(
+        os.environ["MONGO_URL"],
+        connectTimeoutMS=5000,
+        socketTimeoutMS=5000,
+        serverSelectionTimeoutMS=5000,
+        timeoutMS=8000,
+    )
     _db = _client[os.environ["DB_NAME"]]
     return _db
 
@@ -74,6 +80,16 @@ async def ensure_indexes():
         pass
     # Assets
     await db.assets.create_index([("project_id", 1), ("scene_id", 1), ("external_id", 1), ("source", 1)])
+    # Stock clip cache: every clip auto-attach fetches is cached once and
+    # reused first, so the same footage is never searched or paid for twice.
+    # One document per (source, external_id); `queries` holds the terms that
+    # found it, so a later scene can match on term overlap.
+    try:
+        await db.stock_clip_cache.create_index([("source", 1), ("external_id", 1)], unique=True)
+        await db.stock_clip_cache.create_index("queries")
+        await db.stock_clip_cache.create_index("last_used_at")
+    except Exception:
+        pass
     # Unique only when external_id is set — protects scene stock attachments from double-attach
     # races without conflicting with briefs / generated_thumbnail assets that have no external_id.
     try:

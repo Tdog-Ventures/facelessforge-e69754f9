@@ -7,9 +7,14 @@ class YoutubePoster(PlatformPoster):
     platform = "youtube"
     def is_configured(self) -> bool:
         return bool(self.vault_tokens.get("youtube_refresh"))
-    async def post(self, project: dict, video_url: str, metadata: dict, tenant_id: str) -> dict:
-        from ...publishing_access import ensure_operator_project
+    async def post(self, project: dict, video_url: str, metadata: dict, tenant_id: str, *, render_job=None) -> dict:
+        from ...publishing_access import ensure_operator_project, verified_local_render_path
+        from ...db import get_db
+        from fastapi import HTTPException
         await ensure_operator_project(project)
+        if not render_job or render_job.get("project_id") != project.get("id"):
+            raise HTTPException(status_code=409, detail="Render is not release_eligible")
+        video_path = await verified_local_render_path(get_db(), render_job)
         title = (metadata.get("selected_title") or project.get("name") or project.get("topic") or "")[:95]
         if "Faceless Forge" not in title:
             title = f"{title} | Faceless Forge"
@@ -26,16 +31,13 @@ class YoutubePoster(PlatformPoster):
             raise RuntimeError("YouTube upload failed — not configured, mock IDs forbidden per BOOT.md HARD RULE 3")
         # Real upload - reuse existing logic from routes/youtube.py
         try:
-            from ...routes.youtube import _get_youtube_credentials, _resolve_video_path
+            from ...routes.youtube import _get_youtube_credentials
             from googleapiclient.discovery import build
             from googleapiclient.http import MediaFileUpload
             from google.auth.transport.requests import Request as GoogleRequest
             creds = _get_youtube_credentials()
             creds.refresh(GoogleRequest())
             service = build("youtube","v3", credentials=creds, cache_discovery=False)
-            video_path = _resolve_video_path(project["id"])
-            if not video_path:
-                raise RuntimeError("video_path not found")
             media = MediaFileUpload(str(video_path), mimetype="video/mp4", resumable=True)
             body = {"snippet":{"title":title,"description":description[:5000],"tags": metadata.get("tags",[])[:15],"categoryId":"28"},"status":{"privacyStatus":"public","selfDeclaredMadeForKids":False}}
             req = service.videos().insert(part="snippet,status", body=body, media_body=media)

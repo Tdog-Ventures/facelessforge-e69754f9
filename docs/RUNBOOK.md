@@ -6,9 +6,9 @@
 
 | Layer | Process | Port / Path | Config |
 |-------|---------|-------------|--------|
-| **Systemd** | `facelessforge.service` (host-native) | `127.0.0.1:8081` `2 workers` | `/etc/systemd/system/facelessforge.service` `User=www-data` `WorkingDirectory=/opt/facelessforge/deploy/backend` (drop-in `.../releases/ff-youtube-20260908/backend` overrides `WorkingDirectory` + `Environment=AUTO_POST_ENABLED=false`) `EnvironmentFile=/opt/facelessforge/deploy/backend/.env` `ExecStart=.../venv/bin/uvicorn server:app --host 127.0.0.1 --port 8081 --workers 2` |
-| **Docker** | `facelessforge-app` | `127.0.0.1:7001 → 8080` (`facelessforge-mongo` → `127.0.0.1:27017`) | `docker-compose.facelessforge.yml` `env_file: /opt/facelessforge/deploy/.env.facelessforge` volumes `facelessforge_renders:/app/backend/static/renders` `facelessforge_audio:/app/backend/static/audio` healthcheck `GET http://127.0.0.1:8080/api/health` |
-| **Caddy** | `caddy` | `443` (+ `:80` → TLS) via `acme.sh --dns dns_cf` at `/etc/caddy/Caddyfile:112` | `facelessforge.ethinx.solutions { tls /etc/caddy/certs/ethinx.solutions.crt .key; reverse_proxy 127.0.0.1:7001 }` `content.ethinx.solutions → 7001`, `api.ethinx.solutions → 3100`. Cert renewal hook copies to `/etc/caddy/certs/ethinx.solutions.{crt,key}` then `systemctl reload caddy` |
+| **Docker (Authoritative)** | `facelessforge-app` | `127.0.0.1:7001 → 8080` (`facelessforge-mongo` → `127.0.0.1:27017`) | `docker-compose.facelessforge.yml` `env_file: ${FACELESSFORGE_ENV_FILE:-/opt/ethinx/deployment/secrets-vault/facelessforge-deploy.env}` healthcheck `GET http://127.0.0.1:8080/api/health` |
+| **Systemd (Retired — AUD-07)** | `facelessforge.service` | **DISABLED / MASKED** (legacy `127.0.0.1:8081` retired to prevent split-brain releases) | Do not deploy to port 8081 or `/opt/facelessforge/releases/ff-youtube-20260908` |
+| **Caddy** | `caddy` | `443` (+ `:80` → TLS) via `acme.sh --dns dns_cf` at `/etc/caddy/Caddyfile` | `facelessforge.ethinx.solutions { tls /etc/caddy/certs/ethinx.solutions.crt .key; reverse_proxy 127.0.0.1:7001 }`. Always validate with `caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile` before `caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile` |
 | **DB** | `mongod --bind_ip_all` (docker `facelessforge-mongo:7`) + `postgres` (optional) | `mongodb://localhost:27017/facelessforge` (`MONGO_URL`) `DB_NAME=facelessforge` | `backend/.env:2` `REDIS_URL=redis://127.0.0.1:6379` (`ethinx-redis`) |
 | **LLM** | `ollama serve` (system) | `http://localhost:11434` | `OLLAMA_MODEL=llama3:latest` (also `qwen2.5:7b-instruct`, `ethinx-sovereign:latest`) `OLLAMA_URL=http://localhost:11434/api/generate` `OLLAMA_TIMEOUT_SECONDS=20` |
 | **Frontend** | React `craco` SPA | `frontend/build` → served by FastAPI `server.py` at `/` fallback `index.html` + `/static`, `/api/static` | `frontend/.env` `REACT_APP_BACKEND_URL=https://facelessforge.ethinx.solutions` `REACT_APP_DISABLE_WAITLIST=true` |
@@ -87,7 +87,7 @@ curl -s http://localhost:11434/api/tags | jq          # should list llama3:lates
 curl -s http://localhost:11434/api/generate -d '{"model":"llama3:latest","prompt":"Return JSON {\"a\":1}","stream":false,"format":"json"}' | jq .response
 # Expected: {"a":1} in <10s warm (first load 5s). If >20s, we timeout and fallback.
 # Generation uses http://localhost:11434/api/generate system+prompt, format=json, options {temperature:0.7,num_ctx:8192}
-# Timeout: OLLAMA_TIMEOUT_SECONDS=20 (backend/.env:128). 2 attempts → fallback to DeepSeek (sk-c447...) → Kimi → Claude.
+# Timeout: OLLAMA_TIMEOUT_SECONDS=20. 2 attempts → fallback to DeepSeek (<redacted>) → Kimi → Claude.
 # Symptoms: journal shows "Ollama (llama3:latest) timeout for script-... attempt 1/2" then "DeepSeek ...". That's normal if Ollama cold; if always timeout, check `ollama serve` RAM (8GB) and `df -h` (150G, 76% used).
 # Test scene regeneration topic-specificity:
 # POST /api/projects/{id}/generate-scenes with "How pets improve mental health" should return search_terms like ["dog brain scan","oxytocin"] not ["cinematic b-roll"].
@@ -95,14 +95,14 @@ curl -s http://localhost:11434/api/generate -d '{"model":"llama3:latest","prompt
 
 ## 6. ElevenLabs timeout symptoms
 
-* **Config:** `ELEVENLABS_API_KEY=sk_d71...` `ELEVENLABS_VOICE_ID=f1cjR1...` `TTS_PROVIDER=elevenlabs` `DEFAULT_VOICE_STYLE=narrator` `GROQ_API_KEY` as fallback. `tts.py` splits at 4500 chars, posts to `https://api.elevenlabs.io/v1/text-to-speech/{voice_id}` with `voice_settings {stability, similarity_boost, style}` + `use_speaker_boost`.
+* **Config:** `ELEVENLABS_API_KEY=<vault>` `ELEVENLABS_VOICE_ID=<vault>` `TTS_PROVIDER=kokoro` (with ElevenLabs fallback when funded) `DEFAULT_VOICE_STYLE=narrator`. `tts.py` splits at 4500 chars, posts to `https://api.elevenlabs.io/v1/text-to-speech/{voice_id}` with `voice_settings {stability, similarity_boost, style}` + `use_speaker_boost`.
 * **Forge loop timeout:** `backend/app/workers/forge_loop.py:321` `wait_for(tts.generate_voiceover(...), timeout=120)` — was 15s, now 120s. If you see `voiceover timeout — using mock` → mock wav (silent zeros) inserted with `source=mock_tts, mock=True, preview_url=/api/static/audio/{pid}_mock.mp3`. Render then skips it (`render.py:856 _is_real = not mock and source != "mock_tts"`) and falls back to `music-bed-only` mux (still audible via `default_bed.mp3`).
 * **Check:** `curl -s http://127.0.0.1:8081/api/tts/meta | jq` → `{"mock":false,"provider":"elevenlabs"}` if key present. Test: `POST /api/projects/{id}/voiceover/generate-script` should return `mock:false, duration~20s` not `mock:true`.
 * **Fix:** If ElevenLabs 429/401, check `journalctl -u facelessforge | grep "\[tts\]"`, verify `ELEVENLABS_API_KEY` not expired, increase `VOICEOVER_TIMEOUT` only via env, not code.
 
 ## 7. Pexels 429 / stock handling
 
-* **Keys:** `PEXELS_API_KEY=sBQps...` `PIXABAY_API_KEY=572...` `UNSPLASH_ACCESS_KEY=MLY...` (`backend/.env:49-50`). `USE_MOCK_PEXELS=false`.
+* **Keys:** `PEXELS_API_KEY=<vault>` `PIXABAY_API_KEY=<vault>` `UNSPLASH_ACCESS_KEY=<vault>`. `USE_MOCK_PEXELS=false`.
 * **Search:** `backend/app/stock.py:371 _search_pexels` → `GET https://api.pexels.com/v1/search?query=...&per_page=40` with `Authorization: PEXELS_API_KEY`. On `429` raises `RuntimeError("pexels_rate_limited")` (`stock.py:405,423`). `render.py:559-734` then retries via `stock_service.search_stock` with `build_scene_query(scene, visual_tone)` + `extract_visual_keywords` + `page=2..` and dedup by `external_id`/`url` hash. If all fail, Pillow fallback `_pil_caption_frame` (dark `0A0A0A` grid, accent bar, caption text truncated `80` via `truncate_words`).
 * **Symptoms:** `journal: FOOTAGE_REJECT reason=no_motion` or `download_failed` or `FOOTAGE_FALLBACK reason=all_candidates_rejected` → editorial projects still render (0.5 coverage ok), `commercial_ad` requires `validate_commercial_grounding` → `422`.
 * **Handling:** 429 is logged `FOOTAGE_RETRY_ERROR` and automatically falls back to Pixabay/Unsplash mixed search (`stock.py:724 providers=["pexels","pixabay","unsplash"]`) then to caption frame. No manual action; if sustained, check `curl -I https://api.pexels.com/v1/search?query=test -H "Authorization: $PEXELS_API_KEY"` for `X-Ratelimit-Remaining`. Increase `MAX_VIDEO_DOWNLOAD_BYTES=60MB`, `per_page=20` → `40` pagination already.

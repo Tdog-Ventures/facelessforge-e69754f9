@@ -180,6 +180,19 @@ def _extract_json(text: str) -> Optional[dict]:
 
 
 
+def _ollama_reachability_hint(url: str) -> str:
+    """Tell operators why a localhost Ollama URL fails inside a bridge container."""
+    host = (url or "").lower()
+    if "127.0.0.1" not in host and "localhost" not in host:
+        return ""
+    return (
+        " A container on a Docker bridge cannot reach the host at 127.0.0.1. "
+        "Keep Ollama bound to the host loopback, start the app with "
+        "--add-host=host.docker.internal:host-gateway, and set "
+        "OLLAMA_URL=http://host.docker.internal:11434/api/generate."
+    )
+
+
 async def _llm_json(system: str, user: str, cache_key: str = "") -> Optional[dict]:
     """Ollama PRIMARY, then DeepSeek, Kimi, Claude backup.
 
@@ -193,15 +206,28 @@ async def _llm_json(system: str, user: str, cache_key: str = "") -> Optional[dic
         pass
     last_error: str = ""
 
-    # 1. Local Ollama (PRIMARY) — 2 attempts, 600s timeout per attempt
-    ollama_model = os.environ.get("OLLAMA_MODEL", "llama3:latest").strip() or "llama3:latest"
-    ollama_timeout = float(os.environ.get("OLLAMA_TIMEOUT_SECONDS", "600") or 600)
+    # 1. Local Ollama only when a model is configured. A blank OLLAMA_MODEL
+    # must not spend two 600s attempts on llama3 before the cloud fallbacks,
+    # and a bad timeout value must not block the cloud providers either.
+    ollama_model = os.environ.get("OLLAMA_MODEL", "").strip()
+    ollama_read = 60.0
+    ollama_timeout = httpx.Timeout(connect=2.0, read=ollama_read, write=10.0, pool=2.0)
     ollama_url = os.environ.get("OLLAMA_URL", "http://localhost:11434/api/generate").strip() or "http://localhost:11434/api/generate"
-    # Support both /api/generate and /api/chat style URLs
     use_chat = ollama_url.rstrip("/").endswith("/chat")
-    for attempt in range(2):
+    if not ollama_model:
+        logger.info("Ollama skipped for %s; OLLAMA_MODEL is not set", cache_key)
+    else:
         try:
-            logger.info("Ollama (%s) request for %s attempt %d", ollama_model, cache_key, attempt + 1)
+            ollama_read = min(90.0, float(os.environ.get("OLLAMA_TIMEOUT_SECONDS", "60") or 60))
+        except (TypeError, ValueError):
+            ollama_read = 60.0
+        ollama_timeout = httpx.Timeout(connect=2.0, read=ollama_read, write=10.0, pool=2.0)
+    for attempt in range(2 if ollama_model else 0):
+        try:
+            logger.info(
+                "Ollama (%s) request for %s attempt %d url=%s connect_timeout=2s",
+                ollama_model, cache_key, attempt + 1, ollama_url,
+            )
             async with httpx.AsyncClient(timeout=ollama_timeout) as client:
                 if use_chat:
                     resp = await client.post(
@@ -250,15 +276,24 @@ async def _llm_json(system: str, user: str, cache_key: str = "") -> Optional[dic
                         logger.warning("Ollama non-200 %s %s - %s", resp.status_code, resp.reason_phrase, resp.text[:500])
                         last_error = f"Ollama HTTP {resp.status_code}"
         except httpx.TimeoutException as e:
-            last_error = f"Ollama timeout ({ollama_timeout}s)"
-            logger.warning("Ollama (%s) timeout for %s attempt %d: %s", ollama_model, cache_key, attempt + 1, e)
+            last_error = f"Ollama timeout (connect 2s, read {ollama_read}s)"
+            logger.warning(
+                "Ollama (%s) timeout for %s attempt %d url=%s: %s%s",
+                ollama_model, cache_key, attempt + 1, ollama_url, e, _ollama_reachability_hint(ollama_url),
+            )
         except Exception as e:
             last_error = f"Ollama {type(e).__name__}: {e}"
-            logger.warning("Ollama (%s) call failed for %s attempt %d: %s", ollama_model, cache_key, attempt + 1, e)
+            logger.warning(
+                "Ollama (%s) call failed for %s attempt %d url=%s: %s%s",
+                ollama_model, cache_key, attempt + 1, ollama_url, e, _ollama_reachability_hint(ollama_url),
+            )
 
-    # 2. DeepSeek — cloud backup
+    # 2. DeepSeek — cloud backup. Local Ollama is free; cloud providers
+    # are paid and are gated by the same authorisation switch.
+    from . import api_limits
+    cloud_allowed = api_limits.paid_call_permitted()
     deepseek_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-    if deepseek_key:
+    if deepseek_key and cloud_allowed:
         try:
             logger.info("Falling back to DeepSeek for %s", cache_key)
             async with httpx.AsyncClient(timeout=60.0) as client:
@@ -284,7 +319,7 @@ async def _llm_json(system: str, user: str, cache_key: str = "") -> Optional[dic
 
     # 3. Kimi — second cloud backup
     kimi_key = os.environ.get("KIMI_API_KEY", "").strip() or os.environ.get("MOONSHOT_API_KEY", "").strip()
-    if kimi_key:
+    if kimi_key and cloud_allowed:
         try:
             kimi_model = os.environ.get("KIMI_MODEL", "kimi-k2-0711-preview").strip() or "kimi-k2-0711-preview"
             logger.info("Kimi %s for %s", kimi_model, cache_key)
@@ -306,11 +341,11 @@ async def _llm_json(system: str, user: str, cache_key: str = "") -> Optional[dic
 
     # 4. Claude — final backup (per skill: Claude is backup only)
     anthropic_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
-    if anthropic_key:
+    if anthropic_key and cloud_allowed:
         try:
             # NOTE: "claude-3-5-sonnet-latest" and "claude-3-5-sonnet-20241022" are
-            # RETIRED (404 not_found). Use the pinned snapshot claude-sonnet-4-5-20250929.
-            anthropic_model = os.environ.get("LLM_MODEL", "claude-sonnet-4-5-20250929").strip() or "claude-sonnet-4-5-20250929"
+            # RETIRED (404 not_found). Sonnet 4.5 retired 30 Nov 2026; default is now claude-sonnet-5-5.
+            anthropic_model = os.environ.get("LLM_MODEL", "claude-sonnet-5-5").strip() or "claude-sonnet-5-5"
             logger.info("Claude %s for %s (backup)", anthropic_model, cache_key)
             async with httpx.AsyncClient(timeout=90.0) as client:
                 resp = await client.post(
@@ -376,25 +411,78 @@ def _coerce_script(result: dict) -> dict:
     return out
 
 
+# Spoken narration must contain no digit strings, phone numbers, or URLs.
+# The renderer's word aligner matches Whisper's spoken words to the script,
+# and Whisper hears "08 7073 5044" as merged digit groups ("808", "-70073",
+# "-5044") that can never match the script tokens, so the render fails at
+# 34% ("Scene 1 does not match the spoken words at '08'") — and the
+# voiceover speaks a wrong number. Contact details belong in cta_block
+# (shown on screen / in metadata), never in the spoken narration.
+_PHONE_RE = re.compile(r"\(?\d[\d\s().-]{5,}\d")
+_URL_RE = re.compile(r"(?:https?://|www\.)\S+|\b[\w-]+(?:\.[\w-]+)+\.[a-z]{2,}\b", re.IGNORECASE)
+_DIGIT_TOKEN_RE = re.compile(r"\S*\d\S*")
+_TLD_TOKEN_RE = re.compile(r"\b(?:com|net|org|io|au)\b", re.IGNORECASE)
+
+
+def _sanitize_narration(text: str) -> str:
+    """Strip phone numbers, URLs and digit tokens from spoken narration.
+
+    A trailing contact clause left dangling by the removal ("Call or visit
+    today.") is replaced with a speakable call to action.
+    """
+    if not text:
+        return text
+    cleaned = _PHONE_RE.sub(" ", text)
+    cleaned = _URL_RE.sub(" ", cleaned)
+    cleaned = _DIGIT_TOKEN_RE.sub(" ", cleaned)
+    # A bare domain split across two tokens ("texasdiner com") — drop both.
+    cleaned = re.sub(r"\b[\w-]+\s+(?:com|net|org|io|au)\b", " ", cleaned)
+    cleaned = _TLD_TOKEN_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = re.sub(r"\s+([,.!?])", r"\1", cleaned)
+    cleaned = re.sub(
+        r"\b[Cc]all\s+or\s+visit\b(?:\s+today)?\s*\.",
+        "Call us today or visit our website.",
+        cleaned,
+    )
+    cleaned = re.sub(r"\b[Cc]all\s+or\s+visit\b[^.]*$", "Call us today or visit our website.", cleaned)
+    cleaned = re.sub(r"\bor\s+visit\s*$", "or visit our website.", cleaned)
+    cleaned = re.sub(r"\b[Cc]all\s*\.\s*$", "Call us today.", cleaned)
+    cleaned = re.sub(r"\b[Cc]all\s*$", "Call us today.", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = re.sub(r"\s+([,.!?])", r"\1", cleaned)
+    if cleaned != text:
+        logger.info("Narration sanitized for alignment: %r -> %r", text[:200], cleaned[:200])
+    return cleaned
+
+
 def _finalize_script(out: dict, narration_duration: float = None) -> dict:
     """Attach derived stats so API consumers never see missing fields. Enforce target duration if given."""
     full = out.get("full_script") or ""
+    # Narration must be speakable AND alignable: strip phone numbers, URLs
+    # and digit tokens before any truncation/stats (see _sanitize_narration).
+    sanitized = _sanitize_narration(full)
+    if sanitized != full:
+        out["full_script"] = sanitized
+        full = sanitized
     # Enforce target duration: truncate to target words if too long (LLM often ignores word count)
     if narration_duration is not None:
         try:
             target_dur = float(narration_duration)
             target_words = target_word_count(target_dur)
-            # Allow 30% overrun, then word-boundary truncate
-            max_words = int(target_words * 1.5)
+            # Voiceover rejects speech outside 5% of this budget. A draft only
+            # 7% over used to be stored, so the page showed 2:23 against a 2:16 target.
             words_list = re.findall(r"\b\w+\b", full)
-            if len(words_list) > max_words:
-                # Truncate to target_words at word boundary, keep sentences
+            high = max(target_words, math.ceil(target_words * 1.05))
+            low = max(1, math.floor(target_words * 0.95))
+            if len(words_list) > high:
                 truncated = " ".join(words_list[:target_words])
-                # Try to end at sentence boundary if possible
                 if "." in truncated:
                     last_dot = truncated.rfind(".")
                     if last_dot > len(truncated) * 0.7:
-                        truncated = truncated[: last_dot + 1]
+                        snapped = truncated[: last_dot + 1]
+                        if len(re.findall(r"\b\w+\b", snapped)) >= low:
+                            truncated = snapped
                 out["full_script"] = truncated
                 full = truncated
                 logger.info("Script truncated from %s to %s words for narration budget %.2fs", len(words_list), len(re.findall(r"\b\w+\b", truncated)), target_dur)
@@ -413,6 +501,88 @@ def _finalize_script(out: dict, narration_duration: float = None) -> dict:
     out["word_budget"] = budget
     out["budget_coverage"] = round(words / budget, 3) if budget else None
     return out
+
+
+
+def _script_words(text: str) -> int:
+    return len(re.findall(r"\b\w+\b", text or ""))
+
+
+def _word_window(target_words: int) -> tuple[int, int]:
+    """Same 5% band as the voiceover tempo gate."""
+    low = max(1, math.floor(target_words * 0.95))
+    high = max(low, math.ceil(target_words * 1.05))
+    return low, high
+
+
+async def _rewrite_to_word_budget(coerced: dict, target_words: int, cache_key: str) -> dict:
+    """Retry when a draft is too short or too long for the narration budget.
+
+    The voiceover fit loop speaks whatever this returns. A short draft burns
+    the correction budget, returns 400, and drops scenes. Two rewrites, then
+    the draft closest to the budget. A caller whose model returns one fixed
+    script still receives that script.
+    """
+    if not coerced or not (coerced.get("full_script") or "").strip():
+        return coerced
+    low, high = _word_window(target_words)
+    best = coerced
+    best_words = _script_words(best.get("full_script"))
+    best_gap = abs(best_words - target_words)
+    if low <= best_words <= high:
+        return best
+    for attempt in range(2):
+        words = _script_words(best.get("full_script"))
+        if words < low:
+            direction = (
+                f"The draft is {words} words, which is short. Rewrite full_script to "
+                f"between {low} and {high} words by adding concrete steps, times, and "
+                "examples from the same topic."
+            )
+        else:
+            direction = (
+                f"The draft is {words} words, which is long. Rewrite full_script to "
+                f"between {low} and {high} words without changing the topic."
+            )
+        user = (
+            "Rewrite this faceless narration as strict JSON with keys "
+            "hook_option_one, hook_option_two, hook_option_three, selected_hook, "
+            "full_script, retention_beats, cta_block. "
+            f"{direction} full_script must be one string. Count the words before answering. "
+            "Do not add BEAT markers or section labels.\n\n"
+            f"DRAFT full_script:\n{best.get('full_script')}"
+        )
+        result = await _llm_json(SCRIPT_SYSTEM, user, f"{cache_key}-words-{attempt + 1}")
+        if not result:
+            break
+        rewritten = _coerce_script(result)
+        if not rewritten or not (rewritten.get("full_script") or "").strip():
+            break
+        got = _script_words(rewritten.get("full_script"))
+        logger.info(
+            "Script word rewrite %s attempt %s: %s words, target %s, window %s-%s",
+            cache_key, attempt + 1, got, target_words, low, high,
+        )
+        if abs(got - target_words) < best_gap:
+            best = rewritten
+            best_gap = abs(got - target_words)
+        if low <= got <= high:
+            return rewritten
+    final_words = _script_words(best.get("full_script"))
+    if not (low <= final_words <= high):
+        logger.warning(
+            "Script %s stayed outside the word window: %s words, target %s, window %s-%s",
+            cache_key, final_words, target_words, low, high,
+        )
+    return best
+
+
+async def _accept_script(coerced: dict, project: dict, target_words: int, narration_dur: float, cache_key: str) -> dict:
+    rewritten = await _rewrite_to_word_budget(coerced, target_words, cache_key)
+    if find_unsupported_tool_claims(rewritten, project):
+        logger.warning("Keeping the pre-rewrite script; the length rewrite named an unsupported tool")
+        rewritten = coerced
+    return _finalize_script(rewritten, narration_dur)
 
 
 async def generate_script(project: dict) -> dict:
@@ -443,7 +613,8 @@ async def generate_script(project: dict) -> dict:
                     if unsupported:
                         logger.warning("Discarding generated script with unsupported tool claims: %s", unsupported)
                     else:
-                        return _finalize_script(coerced, narration_dur)
+                        accepted = await _accept_script(coerced, project, target_words, narration_dur, f"script-{project.get('id') or 'x'}")
+                        return accepted
             logger.warning("Educational template LLM failed - using on-topic deterministic fallback")
         # Educational topics never fall through to the generic business prompt:
         # straight to the on-topic deterministic fallback below.
@@ -466,7 +637,9 @@ Tone: {project.get('tone', 'documentary')}
 
 CRITICAL: full_script must be ONE continuous string of ~{target_words} words, not a list or object. Count words before responding.
 Write specifically about the Topic above. Do NOT fall back to a generic entrepreneur/startup origin story (instant noodles, sleeping in the office, investors saying no, first 100 customers) unless the Topic explicitly asks for one.
-Do not include BEAT markers, section headers, or structural labels (such as "BEAT 1", "INTRO:", "HOOK:", "CTA:", "SCENE 1:", etc.) in the output. All text must read as continuous voiceover."""
+Do not include BEAT markers, section headers, or structural labels (such as "BEAT 1", "INTRO:", "HOOK:", "CTA:", "SCENE 1:", etc.) in the output. All text must read as continuous voiceover.
+Never put a phone number, email address, website URL, or any number written as digits in full_script. Contact details belong in cta_block only. If you mention a year, write it out in words. End the narration with a speakable call to action that contains no digits, for example "Call us today or visit our website."
+"""
 
         result = await _llm_json(SCRIPT_SYSTEM, user, f"script-{project.get('id', uuid.uuid4())}")
         if result:
@@ -476,25 +649,33 @@ Do not include BEAT markers, section headers, or structural labels (such as "BEA
                 if unsupported:
                     logger.warning("Discarding generated script with unsupported tool claims: %s", unsupported)
                 else:
-                    return _finalize_script(coerced, narration_dur)
+                    accepted = await _accept_script(coerced, project, target_words, narration_dur, f"script-{project.get('id') or 'x'}")
+                    return accepted
 
-    # Deterministic fallback - on-topic skeleton, never a canned unrelated story.
+    # Deterministic fallback risks YouTube inauthentic/repetitious-content demonetization
+    # if shipped silently in production. Fail closed in production unless explicitly opted in.
+    env_mode = os.environ.get("FACELESSFORGE_ENV", "development").strip().lower()
+    allow_det_env = os.environ.get("ALLOW_DETERMINISTIC_TEMPLATE_FALLBACK", "").strip().lower()
+    allow_deterministic = (
+        allow_det_env in ("1", "true", "yes")
+        if allow_det_env
+        else env_mode not in ("production", "prod")
+    )
+    if not allow_deterministic:
+        raise RuntimeError(
+            "All LLM providers failed for script generation; silent deterministic template fallback is disabled in production."
+        )
+
+    # Explicit non-production deterministic fallback — explicitly flagged non-monetizable.
     topic = (project.get("topic") or project.get("title") or "this subject").strip().rstrip("?")
     if _is_edu:
         if target_words <= 32:
-            # Short narration budgets (a 5s editorial target leaves ~2.5s of
-            # speech, i.e. ~6 words): the long skeleton below truncates to its
-            # generic opening ("Today we are looking at what") and drops the
-            # topic entirely. Ship a concise, topic-bearing script instead.
             topic_words = len(re.findall(r"\b\w+\b", topic))
             if topic_words + 5 <= target_words:
                 narration = f"What the science says about {topic}"
             else:
-                # An over-budget topic is cut to the budget itself. Finalization tolerates
-                # a 50% overrun, but render timing only absorbs a 5% tempo change, so a
-                # full 7-9 word topic against a 6-word budget would fail render preflight.
                 narration = " ".join(re.findall(r"\b\w+\b", topic)[: max(1, target_words)])
-            return _finalize_script({
+            res = _finalize_script({
                 "hook_option_one": f"What science says about {topic}",
                 "hook_option_two": f"The science of {topic}, truthfully",
                 "hook_option_three": f"How {topic} affects us - the evidence",
@@ -503,7 +684,10 @@ Do not include BEAT markers, section headers, or structural labels (such as "BEA
                 "retention_beats": [f"The evidence on {topic}"],
                 "cta_block": f"Follow for more evidence on {topic}.",
             }, narration_dur)
-        return _finalize_script({
+            res["template_fallback"] = True
+            res["monetization_eligible"] = False
+            return res
+        res = _finalize_script({
             "hook_option_one": f"What the research really says about {topic}",
             "hook_option_two": f"The science behind {topic} most people miss",
             "hook_option_three": f"How {topic} actually affects us - the evidence",
@@ -530,8 +714,11 @@ Do not include BEAT markers, section headers, or structural labels (such as "BEA
             ],
             "cta_block": "If this was useful, subscribe. New evidence-based videos every week.",
         }, narration_dur)
+        res["template_fallback"] = True
+        res["monetization_eligible"] = False
+        return res
 
-    return _finalize_script({
+    res = _finalize_script({
         "hook_option_one": f"What nobody tells you about {topic}",
         "hook_option_two": f"The truth about {topic} most people miss",
         "hook_option_three": f"Why {topic} matters more than you think",
@@ -559,6 +746,9 @@ Do not include BEAT markers, section headers, or structural labels (such as "BEA
         ],
         "cta_block": "If this was useful, subscribe. New videos like this every week.",
     }, narration_dur)
+    res["template_fallback"] = True
+    res["monetization_eligible"] = False
+    return res
 
 
 # ------------------------------ SCENE PLAN ------------------------------
@@ -717,20 +907,26 @@ def _split_script_exact(full_script: str, scene_count: int) -> list[str]:
     return chunks
 
 
-async def generate_scene_plan(project: dict, script: dict) -> list[dict]:
-    target_dur = int(project.get("target_duration", 300))
-    timing = TimingContract.from_project(project)
-    narration_dur = timing.narration_seconds
-    # The model decides semantics only. Code owns all frame timestamps.
-    scene_duration = 30
-    scene_count = max(1, math.ceil(narration_dur / scene_duration))
-    full_script = script.get("full_script", "")
-    if not isinstance(full_script, str):
-        full_script = ""
-    exact_chunks = _split_script_exact(full_script, scene_count)
-
-    user = f"""Break this script into {scene_count} semantic scenes for a {narration_dur}s narration inside a {target_dur}s faceless YouTube video.
+def _scene_visual_prompt(
+    exact_chunks: list[str],
+    *,
+    narration_dur: float,
+    target_dur: int,
+    scene_duration: int,
+    topic: str,
+    niche: str,
+) -> str:
+    """Ask for visuals per scene. Each scene's own narration is the source, not a prefix of the script."""
+    scene_count = len(exact_chunks)
+    blocks = []
+    for index, chunk in enumerate(exact_chunks, start=1):
+        visible = chunk if len(chunk) <= 1500 else chunk[:1500].rsplit(" ", 1)[0]
+        blocks.append(f"Scene {index} narration:\n{visible}")
+    narrations = "\n\n".join(blocks)
+    return f"""Break this script into {scene_count} semantic scenes for a {narration_dur}s narration inside a {target_dur}s faceless YouTube video.
 Do not calculate timestamps. The application assigns an exact frame budget after generation.
+Use the whole story below to resolve the subject of each scene. Plan each
+scene's visuals against its own narrated claim and keep distinct eras separate.
 Return strict JSON with this exact shape:
 {{"scenes": [
   {{
@@ -746,13 +942,41 @@ Return strict JSON with this exact shape:
 ]}}
 
 The visual_direction and search_terms MUST be specific to the topic, not generic business footage.
+Retain the exact sport or activity, named event, person, team, place and date
+in the search phrases where they matter. Never substitute a similar event or
+label an unidentified subject. Describe a factual map, score graphic, or
+timeline when that communicates the claim better than generic stock.
 You MUST generate exactly {scene_count} scenes - no more, no less.
 
-Do not include BEAT markers, section headers, or structural labels (such as "BEAT 1", "INTRO:", "HOOK:", "SCENE 1:", etc.) in narration_text or caption_text. Text must read as continuous voiceover.
+Do not include BEAT markers, section headers, or structural labels in narration_text or caption_text.
 
-Script: {full_script[:3000]}
-Topic: {project.get('topic', project.get('title', ''))}
-Niche: {project.get('niche', 'business')}"""
+Topic: {topic}
+Niche: {niche}
+
+{narrations}
+"""
+
+
+async def generate_scene_plan(project: dict, script: dict) -> list[dict]:
+    target_dur = int(project.get("target_duration", 300))
+    timing = TimingContract.from_project(project)
+    narration_dur = timing.narration_seconds
+    # The model decides semantics only. Code owns all frame timestamps.
+    scene_duration = 30
+    scene_count = max(1, math.ceil(narration_dur / scene_duration))
+    full_script = script.get("full_script", "")
+    if not isinstance(full_script, str):
+        full_script = ""
+    exact_chunks = _split_script_exact(full_script, scene_count)
+
+    user = _scene_visual_prompt(
+        exact_chunks,
+        narration_dur=narration_dur,
+        target_dur=target_dur,
+        scene_duration=scene_duration,
+        topic=project.get("topic", project.get("title", "")),
+        niche=project.get("niche", "business"),
+    )
 
     result = await _llm_json(SCENE_SYSTEM, user, f"scenes-{project.get('id', uuid.uuid4())}")
     if result and isinstance(result.get("scenes"), list):
@@ -831,6 +1055,45 @@ META_SYSTEM = (
 )
 
 
+def normalize_chapters(chapters) -> list[dict]:
+    """Accept either ``{time, label}`` or ``{timestamp, title}`` and emit the UI shape."""
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for raw in chapters or []:
+        if not isinstance(raw, dict):
+            continue
+        timestamp = str(raw.get("timestamp") or raw.get("time") or "").strip()
+        title = str(raw.get("title") or raw.get("label") or "").strip()
+        if not timestamp and not title:
+            continue
+        key = (timestamp, title)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"timestamp": timestamp, "title": title})
+    return out
+
+
+def chapters_from_scenes(scenes) -> list[dict]:
+    """Build chapter rows from a contiguous scene timeline when the model omitted them."""
+    rows: list[dict] = []
+    for scene in scenes or []:
+        try:
+            start = float(scene.get("start_time") or 0)
+        except (TypeError, ValueError):
+            start = 0.0
+        if not math.isfinite(start) or start < 0:
+            start = 0.0
+        minutes, seconds = divmod(int(round(start)), 60)
+        title = str(scene.get("caption_text") or "").strip()
+        if not title:
+            title = " ".join(str(scene.get("narration_text") or "").split()[:6])
+        if not title:
+            continue
+        rows.append({"timestamp": f"{minutes}:{seconds:02d}", "title": title})
+    return rows
+
+
 async def generate_metadata(project: dict, script: dict, scenes: list = None) -> dict:
     if isinstance(script, str):
         script = {"full_script": script}
@@ -855,7 +1118,11 @@ Write specifically about this Topic. Do NOT use a generic entrepreneur/startup o
 Do not include BEAT markers, section headers, or structural labels in any output text."""
 
     result = await _llm_json(META_SYSTEM, user, f"meta-{project.get('id', uuid.uuid4())}")
-    if result:
+    if isinstance(result, dict):
+        result = dict(result)
+        result["chapters"] = normalize_chapters(result.get("chapters"))
+        if not result["chapters"]:
+            result["chapters"] = chapters_from_scenes(scenes)
         return result
 
     short_topic = truncate_words(topic, 60)
@@ -874,13 +1141,13 @@ Do not include BEAT markers, section headers, or structural labels in any output
         ),
         "tags": [short_topic, project.get("niche", "education"), "explained", "guide", "how it works"],
         "hashtags": ["#explained", "#education", "#howto"],
-        "chapters": [
+        "chapters": normalize_chapters([
             {"time": "0:00", "label": "Introduction"},
             {"time": "1:00", "label": "The Fundamentals"},
             {"time": "2:30", "label": "Key Insights"},
             {"time": "4:00", "label": "Practical Takeaways"},
             {"time": "5:00", "label": "Wrap-Up"},
-        ],
+        ]),
         "pinned_comment": f"What surprised you most about {short_topic}? Comment below 👇",
     }
 
@@ -909,10 +1176,23 @@ def _coerce_thumbnail_concepts(concepts: list) -> list[dict]:
     return out
 
 
-async def generate_thumbnail_concepts(project: dict, script: dict) -> list[dict]:
+def _thumbnail_title(script: dict, metadata: dict = None) -> str:
+    """The video title, not the spoken hook. A hook can disagree with the title."""
+    if isinstance(metadata, dict) and str(metadata.get("selected_title") or "").strip():
+        return str(metadata.get("selected_title")).strip()
+    if isinstance(script, dict) and str(script.get("selected_title") or "").strip():
+        return str(script.get("selected_title")).strip()
+    return ""
+
+
+async def generate_thumbnail_concepts(project: dict, script: dict, metadata: dict = None) -> list[dict]:
     topic = project.get("topic", project.get("title", "business story"))
     niche = project.get("niche", "business")
 
+    selected_title = _thumbnail_title(script, metadata)
+    excerpt = ""
+    if isinstance(script, dict):
+        excerpt = " ".join(str(script.get("full_script") or "").split())[:800]
     user = f"""Generate 3 YouTube thumbnail concepts as JSON:
 {{"concepts": [
   {{
@@ -923,12 +1203,17 @@ async def generate_thumbnail_concepts(project: dict, script: dict) -> list[dict]
     "subject_focal_point": "the single dominant subject",
     "colour_direction": "primary and accent colors",
     "click_trigger": "why a viewer would click",
-    "image_prompt": "detailed image-generation prompt, no text baked in, 16:9"
+    "image_prompt": "detailed image-generation prompt, 16:9, no text, no letters, no captions"
   }}
 ]}}
 
+The thumbnail_title_text is metadata for the concept card. Do not bake words, letters, or captions into the image.
+image_prompt must describe a picture with no text.
+
 Topic: {topic}
-Niche: {niche}"""
+Niche: {niche}
+Selected title: {selected_title or topic}
+Script excerpt: {excerpt or topic}"""
 
     result = await _llm_json(THUMB_SYSTEM, user, f"thumb-{project.get('id', uuid.uuid4())}")
     if result and isinstance(result.get("concepts"), list):
@@ -950,8 +1235,8 @@ Niche: {niche}"""
             "click_trigger": "Contradiction — implies common belief is wrong",
             "image_prompt": (
                 f"YouTube thumbnail, 16:9, ultra-sharp, high contrast, dark textured background, "
-                f"large bold yellow headline text, green accent graphic related to {short_topic}, "
-                "cinematic lighting, no baked text"
+                f"green accent graphic related to {short_topic}, "
+                "cinematic lighting, no text, no letters, no captions"
             ),
         },
         {
@@ -964,7 +1249,7 @@ Niche: {niche}"""
             "click_trigger": "Transformation and revelation",
             "image_prompt": (
                 f"YouTube thumbnail, 16:9, dramatic split-screen composition, dark red and black, "
-                f"contrasting visuals representing {short_topic}, cinematic lighting, no baked text"
+                f"contrasting visuals representing {short_topic}, cinematic lighting, no text, no letters, no captions"
             ),
         },
         {
@@ -977,15 +1262,15 @@ Niche: {niche}"""
             "click_trigger": "Hidden story promise",
             "image_prompt": (
                 "YouTube thumbnail, 16:9, documentary style, dark teal background, gold accents, "
-                "mysterious central subject, film grain, cinematic lighting, no baked text"
+                "mysterious central subject, film grain, cinematic lighting, no text, no letters, no captions"
             ),
         },
     ]
 
 # Alias for backwards compat - routes.py expects generate_thumbnails
-async def generate_thumbnails(project: dict, script: dict = None):
+async def generate_thumbnails(project: dict, script: dict = None, metadata: dict = None):
     if script is None:
         script = project.get("full_script", {}) if isinstance(project, dict) else {}
         if isinstance(script, str):
             script = {"full_script": script}
-    return await generate_thumbnail_concepts(project, script)
+    return await generate_thumbnail_concepts(project, script, metadata)

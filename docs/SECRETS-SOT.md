@@ -1,16 +1,12 @@
 # FacelessForge Secrets Source of Truth
 
-Status: migration prepared; no production cutover has occurred.
+Status: **AUD-03 remediation ready** — single vault file (`/opt/ethinx/deployment/secrets-vault/facelessforge-deploy.env`, `root:root`, `0600`) or systemd `LoadCredentialEncrypted` (`/etc/credstore.encrypted/facelessforge/`) with FastAPI startup validation (`backend/app/production_secrets.py`).
 
 ## Authoritative runtime
 
-- Runtime: `systemd` (unit file: `/etc/systemd/system/facelessforge.service`).
-- Unit working directory: `/opt/facelessforge/deploy/backend`.
-- Current runtime environment file: `/opt/facelessforge/deploy/backend/.env`.
-- Docker Compose file: `/opt/facelessforge/deploy/docker-compose.facelessforge.yml` (not the active runtime).
-- Repository defaults and legacy copies (`.env`, `.env.facelessforge`, and frontend `.env*` files) are retained pending verified migration.
-
-The systemd unit must be treated as authoritative when this document conflicts with older repository documentation.
+- Active production container: `facelessforge-app` (Docker Compose env file: `${FACELESSFORGE_ENV_FILE:-/opt/ethinx/deployment/secrets-vault/facelessforge-deploy.env}`, mode `0600`, owner `root:root`).
+- Legacy `systemd` unit (`/etc/systemd/system/facelessforge.service`) must either be retired (see AUD-07) or cut over to `LoadCredentialEncrypted` (`/etc/credstore.encrypted/facelessforge/`); `backend/app/production_secrets.py` automatically hydrates `CREDENTIALS_DIRECTORY` and fails closed on missing/placeholder production secrets.
+- Plaintext password backups (`/opt/facelessforge/backup/beta-test*-password.txt`) and duplicate `.env` / `.env.facelessforge.save` / legacy release `.env` files are forbidden and must be shredded via `scripts/cleanup_plaintext_secrets.sh --apply` after rollback verification (see `patches/AUD-03-runbook.md`).
 
 ## Operational secrets in the active runtime file
 

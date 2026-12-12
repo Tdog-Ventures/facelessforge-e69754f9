@@ -41,7 +41,7 @@ def test_release_eligibility_requires_every_gate_to_pass():
     assert render.release_eligible_after_qa(
         commercial=False,
         deterministic_blocked=[],
-        video_qa={"release_eligible": True},
+        video_qa={"release_eligible": True, "qa_passes": 1, "status": "PASS"},
         verification_passed=True,
     ) is True
     assert render.release_eligible_after_qa(
@@ -63,7 +63,7 @@ async def test_deterministic_stock_query_runs_before_optional_llm(monkeypatch, t
     async def fail_if_llm_is_called(*_args, **_kwargs):
         raise AssertionError("optional LLM must not delay a usable deterministic stock query")
 
-    async def fake_search_stock_videos(_query, per_page):
+    async def fake_search_stock_videos(_query, per_page, **_kwargs):
         assert per_page == 30
         return [{
             "external_id": "clip-1",

@@ -224,7 +224,7 @@ def test_submitted_job_records_the_validated_mode(render_env):
     job = asyncio.run(render_service.queue_render(PID, requested_by="u1"))
     assert job["render_mode"] == "commercial_ad"
     assert db.render_jobs.docs[0]["render_mode"] == "commercial_ad"
-    assert db.subscriptions.docs[0]["credits_remaining"] == 47
+    assert db.subscriptions.docs[0]["credits_remaining"] == 44  # 30s project = 6 credits
 
 
 def test_release_skips_auto_post_when_mode_changed_after_validation(monkeypatch, render_env):

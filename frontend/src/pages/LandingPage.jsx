@@ -14,8 +14,8 @@ const stages = [
   ["Script", "Writes the hook, the script and the scene list from your topic."],
   ["Voice", "Records the narration in a natural voice."],
   ["Footage", "Finds licensed stock clips that match each scene."],
-  ["Captions", "Burns in subtitles and checks the sound levels."],
-  ["Upload", "Sends the finished video to your YouTube channel."],
+  ["Captions", "Captions are on by default — untick the box on the render page to render without them, or leave it ticked for captions burned into the video."],
+  ["Upload", "A finished video, ready for you to upload."],
 ];
 
 export default function LandingPage() {
@@ -46,7 +46,7 @@ export default function LandingPage() {
               A finished YouTube video, every day, without filming anything.
             </h1>
             <p className="mt-6 text-lg leading-relaxed max-w-xl" style={{ color: SLATE }}>
-              Give FacelessForge a topic. It writes the script, records the voiceover, adds footage and captions, and uploads the video to your channel on the schedule you set.
+              Give FacelessForge a topic. It writes the script, records the voiceover, adds footage, and hands you a finished video, ready to upload.
             </p>
             <div className="mt-8 flex flex-wrap items-center gap-4">
               <Link to="/register" className={"px-6 py-3 rounded-md text-white font-medium " + focus} style={{ background: REC }}>Create an account</Link>
@@ -60,6 +60,7 @@ export default function LandingPage() {
                 ref={videoRef}
                 autoPlay muted loop playsInline
                 src="/hero-render.mp4"
+                poster="/hero-poster.jpg"
                 aria-label="A video made by FacelessForge"
                 className="w-full rounded-[22px] block"
                 style={{ aspectRatio: "9 / 16", objectFit: "cover", background: "#2A303A" }}
@@ -88,7 +89,7 @@ export default function LandingPage() {
           <div className="max-w-3xl mx-auto px-6 py-16">
             <h2 className="text-2xl md:text-3xl font-semibold" style={serif}>How FacelessForge uses your YouTube account</h2>
             <p className="mt-5 leading-relaxed" style={{ color: SLATE }}>
-              When you connect YouTube, FacelessForge asks for one permission: to upload videos to your channel. It uses that permission only to upload videos you generated, either when you press upload or on a schedule you turn on.
+              When you connect YouTube, FacelessForge asks for one permission: to upload videos to your channel. It uses that permission only to upload videos you generated, when you press upload.
             </p>
             <p className="mt-4 leading-relaxed" style={{ color: SLATE }}>
               It does not read your watch history, your subscriptions or any other part of your Google account. You can disconnect inside the app at any time, and you can also remove access at myaccount.google.com/permissions.

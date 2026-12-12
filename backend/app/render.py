@@ -46,21 +46,30 @@ import random
 import re
 import shutil
 import uuid
+from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
 import httpx
 from PIL import Image, ImageDraw, ImageFont
+from pymongo.errors import PyMongoError
 
 from .db import get_db
-from .storage import get_storage
-from .subtitles import write_srt, write_srt_from_cues, write_srt_from_words
+from .storage import STATIC_ROOT, get_storage
+from .subtitles import subtitle_region, write_srt, write_srt_from_cues, write_srt_from_words
 from .transcribe import transcribe_words
 from .visual_query import truncate_words
-from .timing import TimingContract, build_timing_status, normalize_scene_timeline
 from .timing import (
     MIN_AUTOFIT_MOVE_SECONDS,
+    SceneAlignmentError,
+    TimingContract,
+    align_scene_timeline,
+    build_timing_status,
+    narration_fits_budget,
+    normalize_scene_timeline,
+    split_segment_holds,
     suggest_fitted_duration,
 )
 from . import audio_mix as audio_mix
@@ -68,6 +77,17 @@ from . import stock as stock_service
 from .grounding import CLIENT_VISUAL_TYPES, validate_commercial_grounding
 from .scoring import commercial_scorecard
 from . import project_lease
+from .footage_reuse import (
+    borrow_order,
+    ken_burns_direction,
+    own_sources_needed,
+    reuse_capacity,
+    reuse_offset,
+    scene_can_fill_by_reuse,
+    schedule_reuse,
+    video_reuse_motion,
+)
+from .content_revision import ContentRevisionError, require_consistent_content, scenes_match_revision
 try:
     from .verify import verify_render as _verify_render_constitution
     VERIFY_AVAILABLE = True
@@ -133,14 +153,44 @@ def release_eligible_after_qa(
     deterministic_blocked: list[str],
     video_qa: dict | None,
     verification_passed: bool,
+    template_fallback: bool = False,
 ) -> bool:
-    """A render is releasable only when every independent QA gate passes."""
+    """A render is releasable only when every independent QA gate passes and no silent template fallback occurred."""
+    from .publishing_access import visual_qa_passed
     return bool(
         not commercial
+        and not template_fallback
         and not deterministic_blocked
-        and (video_qa or {}).get("release_eligible") is True
+        and visual_qa_passed(video_qa)
         and verification_passed
     )
+
+
+def has_visual_release_evidence(job: dict | None) -> bool:
+    from .publishing_access import visual_qa_passed
+    return bool(job and job.get("release_eligible") is True and visual_qa_passed(job.get("video_qa")))
+
+
+def visual_qa_disabled() -> bool:
+    return (
+        os.getenv("FFORGE_SKIP_QA") == "1"
+        or os.getenv("VIDEO_QA_ENABLED", "").strip().lower() == "false"
+    )
+
+
+def local_range_qa(reviews: list[dict]) -> dict:
+    passed = bool(reviews) and all(
+        review.get("accepted") is True and len(review.get("timestamps") or []) >= 3
+        for review in reviews
+    )
+    return {
+        "release_eligible": passed,
+        "status": "PASS" if passed else "BLOCKED",
+        "qa_passes": int(passed),
+        "evaluated_ranges": len(reviews),
+        "evaluator": "local_render_ranges",
+        "escalation_reason": None if passed else "visual_evidence_missing",
+    }
 
 # FIX Visual mismatch blocklist (mirror stock.py) — discard attached asset if blocklisted
 _BLOCKLIST = ["split", "saldi", "slack", "2026", "sale", "umbrella", "tourist", "beach hut", "pink house", "bangles", "peeling orange", "orange peel", "pottery painting", "beach huts", "hand jewelry", "bracelet", "food closeup", "generic beach", "tourist beach"]
@@ -180,6 +230,24 @@ def _resolve_ffprobe_bin() -> Optional[str]:
     return shutil.which("ffprobe")
 
 
+async def _stop_media_process(proc: asyncio.subprocess.Process) -> None:
+    with suppress(ProcessLookupError):
+        proc.kill()
+    # Drain pipes after killing so a full pipe cannot delay process cleanup.
+    await proc.communicate()
+
+
+async def _communicate_with_deadline(
+    proc: asyncio.subprocess.Process, timeout: float,
+) -> tuple[bytes | None, bytes | None]:
+    try:
+        async with asyncio.timeout(timeout):
+            return await proc.communicate()
+    except (TimeoutError, asyncio.CancelledError):
+        await _stop_media_process(proc)
+        raise
+
+
 async def _probe_duration_seconds(path: Path) -> Optional[float]:
     """Return media duration in seconds via ffprobe, or None on failure."""
     bin_ = _resolve_ffprobe_bin()
@@ -191,8 +259,11 @@ async def _probe_duration_seconds(path: Path) -> Optional[float]:
             "-of", "default=noprint_wrappers=1:nokey=1", str(path),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         )
-        out, _ = await proc.communicate()
+        out, _ = await _communicate_with_deadline(proc, 10)
         return float(out.decode().strip())
+    except TimeoutError:
+        logger.warning("ffprobe duration timed out for %s", path.name)
+        return None
     except Exception:  # noqa: BLE001
         return None
 
@@ -229,19 +300,53 @@ async def _final_has_audio_stream(path: Optional[Path]) -> Optional[bool]:
             "-of", "default=noprint_wrappers=1:nokey=1", str(path),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         )
-        out, _ = await proc.communicate()
+        out, _ = await _communicate_with_deadline(proc, 10)
         return bool((out or b"").decode().strip())
     except Exception:  # noqa: BLE001
         return None
 
 
-def _build_subclip_plan(scenes: list[dict], timeline_duration: Optional[float]) -> list[dict]:
+def _build_subclip_plan(
+    scenes: list[dict],
+    timeline_duration: Optional[float],
+    *,
+    word_aligned: bool = False,
+    fps: int = 30,
+) -> list[dict]:
     """Return a per-scene plan describing how many sub-clips to render and
     each sub-clip's duration. ``timeline_duration`` is derived from the
     selected project duration, never from measured voiceover length.
 
+    Word-aligned scenes already sum to that budget. Flooring a short scene
+    or rescaling the set pulls the picture off the spoken words, so that
+    path stays only for callers with no word timestamps.
+
     Each scene entry: ``{"scene_index": i, "subclips": [seconds, ...]}``.
     """
+    if word_aligned:
+        if fps <= 0:
+            raise ValueError("FPS must be positive")
+        plan: list[dict] = []
+        for i, scene in enumerate(scenes):
+            frames = scene.get("duration_frames")
+            if not frames:
+                start = float(scene.get("start_time") or 0)
+                end = float(scene.get("end_time") or 0)
+                frames = int(round((end - start) * fps))
+            frames = int(frames)
+            if frames < 1:
+                raise ValueError("Word-aligned scene has no positive duration")
+            pieces = split_segment_holds(frames, max_seconds=MAX_SUBCLIP_SECONDS, fps=fps)
+            seconds = [piece / fps for piece in pieces]
+            if len(seconds) > 1:
+                seconds[-1] = (frames / fps) - sum(seconds[:-1])
+            plan.append({
+                "scene_index": i,
+                "subclips": seconds,
+                "target": frames / fps,
+            })
+        return plan
+
     def _scene_dur(s: dict) -> float:
         return max(2.0, float((s.get("end_time") or 0) - (s.get("start_time") or 0)) or 4.0)
 
@@ -335,7 +440,6 @@ async def _resolve_selected_music(project: dict, assets: list[dict],
 
 
 FFMPEG_BIN = _resolve_ffmpeg_bin()
-FFPROBE_BIN = _resolve_ffprobe_bin()
 
 # FacelessForge's launch product is vertical short-form commercial creative.
 # Do not silently encode a landscape YouTube export for a 9:16 client brief.
@@ -349,6 +453,24 @@ def get_dims(aspect_ratio: str):
     if aspect_ratio == "1:1":
         return 1080, 1080
     return 1080, 1920  # 9:16 default
+
+def burn_subtitles_enabled(job_doc: dict, project: dict) -> bool:
+    """Job choice, then project choice, then the env default.
+
+    A missing or null job value means the request did not choose. An explicit
+    false is off, even when the project or the environment would burn captions.
+    """
+    if job_doc.get("burn_subtitles") is not None:
+        return bool(job_doc.get("burn_subtitles"))
+    if project.get("burn_subtitles") is not None:
+        return bool(project.get("burn_subtitles"))
+    return os.getenv("RENDER_BURN_SUBTITLES", "true").lower() in ("1", "true", "yes")
+
+
+def recorded_burn_subtitles(requested: Optional[bool]) -> Optional[bool]:
+    """Keep omission distinct from an explicit false."""
+    return requested
+
 
 def subtitle_style_for(w,h):
     if w>h:  # 16:9 wide
@@ -367,6 +489,15 @@ _LOCKS: dict[str, asyncio.Lock] = {}
 # Hetzner 16GB: 3 parallel renders (queue limit) — rest queued, thread-capped BullMQ + Redis style
 MAX_CONCURRENT_RENDERS = int(os.environ.get("MAX_CONCURRENT_RENDERS", "3"))
 _RENDER_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_RENDERS)
+
+
+def is_renderable_voice(asset: dict) -> bool:
+    """Real narration. Mock and rejected takes cannot satisfy preflight or the mix."""
+    if not asset or asset.get("asset_type") != "voiceover_audio" or asset.get("status") == "rejected":
+        return False
+    if asset.get("mock") or str(asset.get("source") or "").lower() in {"mock", "mock_tts"}:
+        return False
+    return True
 
 
 def _now() -> datetime:
@@ -417,15 +548,17 @@ def validate_prerequisites(project: dict, script: dict | None,
     if not commercial:
         _add("thumbnail", "Selected thumbnail", bool(sel_thumb), "Pick a thumbnail in the Thumbnails tab.")
 
+    def _real_voice(asset: dict) -> bool:
+        return is_renderable_voice(asset)
+
     full_voice = next((a for a in assets
-                       if a.get("asset_type") == "voiceover_audio"
+                       if _real_voice(a)
                        and not a.get("scene_id")
                        and a.get("id") == project.get("selected_voiceover_asset_id")), None)
-    scene_voices = [a for a in assets if a.get("asset_type") == "voiceover_audio"
-                    and a.get("scene_id") and a.get("status") != "rejected"]
+    scene_voices = [a for a in assets if _real_voice(a) and a.get("scene_id")]
     has_voice = bool(full_voice) or len(scene_voices) > 0
     _add("voiceover", "Voiceover ready (full or per-scene)", has_voice,
-         "Generate a full-script voiceover, or scene voiceovers.")
+         "Generate a real voiceover. Mock audio cannot be rendered.")
 
     music_enabled = bool(project.get("music_enabled"))
     sel_music = next((a for a in assets
@@ -496,24 +629,54 @@ def validate_prerequisites(project: dict, script: dict | None,
         for item in grounding["checklist"]:
             _add(item["key"], item["label"], item["ok"], "Resolve this commercial grounding requirement before rendering.")
     else:
-        # A single stock image in each 30-second scene is NOT sufficient.
-        # Gate render-readiness on visual segment coverage (max 3s per segment).
-        # Legacy mock items are never valid footage for customer-facing videos.
-        valid = [a for a in scene_assets if str(a.get("source") or "").lower() != "mock"
-                 and a.get("status") != "rejected"]
-        counts = {}
-        for asset in valid:
-            counts[asset["scene_id"]] = counts.get(asset["scene_id"], 0) + 1
-        needs = {
-            scene.get("id"): max(1, math.ceil(float(scene.get("duration") or 30) / 3))
-            for scene in scenes if scene.get("id")
-        }
-        missing = sum(max(0, count - counts.get(sid, 0)) for sid, count in needs.items())
-        total_required = sum(needs.values())
-        _add("scene_assets", "Scene visuals meet 3-second pacing",
-             bool(needs) and missing == 0,
-             f"{len(valid)}/{total_required} usable visual segments; {missing} still missing. "
-             "Run auto-attach top-up or select relevant footage before rendering.")
+        # Footage covers a scene when the stored holds sum to its duration.
+        # Older rows have no hold and still pass when there are enough 3-second
+        # clips. A short file or a still is looped for that hold at encode time
+        # (-stream_loop -1 for video, -loop 1 for an image). Mock clips never count.
+        from .scene_terms import (
+            distinct_downloadable_clips, footage_shortfall_message, min_distinct_clips,
+        )
+        scenes_by_id = {scene.get("id"): scene for scene in scenes if scene.get("id")}
+        needs = dict(scenes_by_id)
+        # A stale or empty director plan must not waive the stock requirement.
+        planned: dict[str, list] = {}
+        director = project.get("visual_director") or {}
+        if director.get("enabled"):
+            from .visual_director import DirectorError, checked_shots
+            try:
+                planned = checked_shots(
+                    director, scenes, (script or {}).get("full_script") or "",
+                ) or {}
+            except DirectorError:
+                planned = {}
+        # Fail closed: a scene without an id cannot be coverage-checked, so
+        # render-readiness is not granted. bool(needs) keeps legacy projects
+        # from being waved through with unverifiable footage.
+        shortfalls: list[str] = []
+        if needs:
+            for scene in sorted(needs.values(), key=lambda item: item.get("scene_number") or 0):
+                sid = scene.get("id")
+                required = min_distinct_clips(float(scene.get("duration") or 30))
+                have = distinct_downloadable_clips(scene_assets, scene_id=sid)
+                shots = planned.get(sid) or []
+                # Director shots are this scene's own pictures. Borrowed clips
+                # and Ken Burns repeats are not in this count.
+                if len(shots) > have:
+                    have = len(shots)
+                if have >= required:
+                    continue
+                shortfalls.append(footage_shortfall_message(scene.get("scene_number"), have, required))
+        _add(
+            "scene_assets",
+            "Scene visuals meet 3-second pacing",
+            bool(needs) and not shortfalls,
+            " ".join(shortfalls) if shortfalls else (
+                "Every scene has enough distinct, downloadable clips."
+                if needs else "Generate scenes with ids before rendering."
+            ),
+        )
+        if shortfalls:
+            issues.extend(shortfalls)
 
     return {
         "ok": all(c["ok"] for c in checklist),
@@ -602,19 +765,31 @@ async def _autofit_project_duration_locked(db, lease, project_id: str) -> dict:
         raise RuntimeError(f"Project {project_id} not found for duration auto-fit.")
     if await is_render_active(project_id):
         raise RenderSubmissionBusy("A render is active; wait before changing its selected duration.")
-    full_voice = await db.assets.find_one(
-        {
-            "project_id": project_id,
-            "asset_type": "voiceover_audio",
-            "id": project.get("selected_voiceover_asset_id"),
-        },
+    # Same voice-for-timing logic as validate_prerequisites: the selected
+    # full-script voiceover if present, else the sum of the latest real
+    # voiceover per scene. Only raise when neither exists.
+    voice_assets = await db.assets.find(
+        {"project_id": project_id, "asset_type": "voiceover_audio"},
         {"_id": 0},
-    )
-    if not full_voice or full_voice.get("scene_id"):
+    ).to_list(500)
+    full_voice = next((a for a in voice_assets
+                       if is_renderable_voice(a)
+                       and not a.get("scene_id")
+                       and a.get("id") == project.get("selected_voiceover_asset_id")), None)
+    scene_voices = [a for a in voice_assets if is_renderable_voice(a) and a.get("scene_id")]
+    voice_for_timing = full_voice
+    if not voice_for_timing and scene_voices:
+        latest_by_scene: dict[str, dict] = {}
+        for voice in scene_voices:
+            scene_id = voice.get("scene_id")
+            if scene_id not in latest_by_scene or str(voice.get("created_at") or "") > str(latest_by_scene[scene_id].get("created_at") or ""):
+                latest_by_scene[scene_id] = voice
+        voice_for_timing = {"duration": sum(float(voice.get("duration") or 0) for voice in latest_by_scene.values())}
+    if not voice_for_timing:
         raise RuntimeError(
-            "Duration auto-fit needs the selected full-script voiceover."
+            "Duration auto-fit needs a measured voiceover (full-script or per-scene)."
         )
-    suggestion = suggest_duration_autofit(project, full_voice)
+    suggestion = suggest_duration_autofit(project, voice_for_timing)
     if not suggestion:
         raise RuntimeError(
             "No in-bounds duration fits the measured narration; "
@@ -629,7 +804,7 @@ async def _autofit_project_duration_locked(db, lease, project_id: str) -> dict:
     logger.info(
         "duration autofit project=%s %ss -> %ss (VO %.2fs)",
         project_id, suggestion["from"], suggestion["to"],
-        suggestion["voiceover_seconds"],
+        float(voice_for_timing.get("duration") or suggestion["voiceover_seconds"] or 0),
     )
     return suggestion
 
@@ -663,7 +838,7 @@ def _resolve_font_path() -> str:
 def _wrap_text(text: str, max_chars: int = 30) -> str:
     """Wrap text into lines of at most max_chars characters.
 
-    CONSTITUTION §5: Intro title centered, wrapped, ≥80px side margins.
+    CONSTITUTION §5: Intro title wrapped, ≥80px side margins.
     At 72pt font, 30 chars ≈ safe width within 1760px usable area.
     """
     words = text.split()
@@ -679,10 +854,14 @@ def _wrap_text(text: str, max_chars: int = 30) -> str:
     return "\n".join(lines)
 
 
-def _intro_title_layout(text: str, *, width: int, height: int) -> tuple[str, int]:
+def _intro_title_layout(
+    text: str, *, width: int, height: int, max_block_height: Optional[int] = None,
+) -> tuple[str, int]:
     """Wrap an intro title using measured pixels for the actual canvas."""
     safe_width = max(1, width - 160)
     safe_height = max(1, height - 160)
+    if max_block_height is not None:
+        safe_height = max(1, min(safe_height, int(max_block_height)))
     start_size = 64 if height > width else 72
     words = " ".join((text or "").split()).split()
     if not words:
@@ -730,6 +909,37 @@ def _intro_title_text(raw_title: str) -> str:
     clean = " ".join(str(raw_title or "").split())
     first_sentence = re.split(r"(?<=[.!?])\s+", clean, maxsplit=1)[0]
     return truncate_words(first_sentence.rstrip(" .!?"), 120).upper()
+
+
+def intro_overlay_title(project: dict, script: Optional[dict], metadata: Optional[dict]) -> str:
+    """Burn the selected title. Topic keywords never substitute a canned line."""
+    raw = ((metadata or {}).get("selected_title")
+           or (project or {}).get("topic")
+           or (project or {}).get("name")
+           or "FacelessForge")
+    return _intro_title_text(str(raw))
+
+
+def _intro_title_placement(text: str, *, width: int, height: int) -> tuple[str, int, int]:
+    """Place the title above the burned-caption band.
+
+    A vertically centered title shares the frame with the first caption.
+    The block is pinned to the top safe margin and shortened so its bottom
+    stays above ``subtitle_region``.
+    """
+    _x0, sub_top, _x1, _y1 = subtitle_region(width, height)
+    top_margin = 80
+    gap = 48
+    max_block = max(48, sub_top - gap - top_margin)
+    wrapped, font_size = _intro_title_layout(
+        text, width=width, height=height, max_block_height=max_block,
+    )
+    lines = [line for line in (wrapped or "").split("\n") if line]
+    block_h = len(lines) * (font_size + 8)
+    y = top_margin
+    if block_h and y + block_h > sub_top - gap:
+        y = max(0, sub_top - gap - block_h)
+    return wrapped, font_size, int(y)
 
 
 def _pil_caption_frame(out_path: Path, *, title: str, subtitle: str = "",
@@ -786,9 +996,65 @@ def _pil_caption_frame(out_path: Path, *, title: str, subtitle: str = "",
     return out_path
 
 
-async def _download_to(url: str, out_path: Path, *, max_bytes: int,
-                       allow_audio: bool = False) -> bool:
-    """Best-effort download. Returns True on success, False on any failure."""
+# A stalled photo CDN used to trickle bytes for 5-7 minutes because the read
+# timeout reset on every chunk. One file gets this long, then one smaller retry.
+# Raised 30 -> 90s (Dec 2026): legitimate Pexels downloads through this path
+# took 77s during renders while the same file fetched in 0.2s in isolation,
+# so 30s was too tight for large files on a slow connection. 90s still bounds
+# a stalled CDN well below the original 5-7 minute trickle.
+DOWNLOAD_DEADLINE_SECONDS = 90.0
+
+
+def _discard_partial(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _smaller_download_url(url: str) -> str:
+    """Ask an image CDN for a smaller rendition. Other URLs are unchanged."""
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+    parts = urlsplit(url)
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    changed = False
+    for key in ("w", "width", "h", "height", "dpr"):
+        raw = query.get(key)
+        if raw is None:
+            continue
+        try:
+            size = int(float(raw))
+        except (TypeError, ValueError):
+            continue
+        query[key] = str(max(320, size // 2))
+        changed = True
+    path = parts.path.lower()
+    image_like = any(path.endswith(suffix) for suffix in (".jpg", ".jpeg", ".png", ".webp"))
+    image_like = image_like or "images.pexels.com" in parts.netloc or "images.unsplash.com" in parts.netloc
+    if not changed and image_like:
+        query["w"] = "640"
+        changed = True
+    # Pexels video files carry their rendition in the filename, not the query
+    # (e.g. 7964843-uhd_1440_2560_30fps.mp4), so the query-param shrink above
+    # is a no-op for them and the retry re-downloaded the same big file. Halve
+    # the UHD dimensions to the HD rendition (same fps); if Pexels has no such
+    # rendition the fetch 404s and the attempt fails exactly as before.
+    if "videos.pexels.com" in parts.netloc:
+        import re as _re
+        _m = _re.match(r"^(.*-)uhd_(\d+)_(\d+)_(\d+fps\.mp4)$", parts.path)
+        if _m:
+            _w, _h = int(_m.group(2)), int(_m.group(3))
+            parts = parts._replace(
+                path=f"{_m.group(1)}hd_{max(320, _w // 2)}_{max(320, _h // 2)}_{_m.group(4)}"
+            )
+            return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+    if not changed:
+        return url
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+
+
+async def _download_once(url: str, out_path: Path, *, max_bytes: int, allow_audio: bool = False) -> bool:
+    """One attempt. Returns True on success, False on any failure."""
     try:
         timeout = httpx.Timeout(20.0, connect=10.0)
         from .public_http import public_stream
@@ -810,16 +1076,39 @@ async def _download_to(url: str, out_path: Path, *, max_bytes: int,
                         total += len(chunk)
                         if total > max_bytes:
                             f.close()
-                            try:
-                                out_path.unlink(missing_ok=True)
-                            except Exception:
-                                pass
+                            _discard_partial(out_path)
                             return False
                         f.write(chunk)
         return out_path.exists() and out_path.stat().st_size > 0
+    except asyncio.CancelledError:
+        _discard_partial(out_path)
+        raise
     except Exception as e:  # noqa: BLE001
         logger.info("Download failed for %s: %s", url, e)
+        _discard_partial(out_path)
         return False
+
+
+async def _download_to(url: str, out_path: Path, *, max_bytes: int,
+                       allow_audio: bool = False) -> bool:
+    """Best-effort download. One overall deadline, then one smaller retry."""
+    attempts = (
+        (url, max_bytes),
+        (_smaller_download_url(url), max(256 * 1024, max_bytes // 4)),
+    )
+    for attempt_url, attempt_cap in attempts:
+        try:
+            ok = await asyncio.wait_for(
+                _download_once(attempt_url, out_path, max_bytes=attempt_cap, allow_audio=allow_audio),
+                timeout=DOWNLOAD_DEADLINE_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            logger.info("Download exceeded %.0fs for %s", DOWNLOAD_DEADLINE_SECONDS, attempt_url)
+            _discard_partial(out_path)
+            ok = False
+        if ok:
+            return True
+    return False
 
 
 def _order_scene_candidates(candidates: list[dict]) -> list[dict]:
@@ -830,30 +1119,113 @@ def _order_scene_candidates(candidates: list[dict]) -> list[dict]:
     )
 
 
+_AUDIO_SUFFIXES = {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac"}
+
+
+def _path_is_under_storage(path: Path) -> bool:
+    """True when the resolved file stays inside the asset storage root."""
+    try:
+        resolved = path.resolve()
+        root = STATIC_ROOT.resolve()
+    except OSError:
+        return False
+    return resolved == root or root in resolved.parents
+
+
 def _local_path_for_asset(asset: dict) -> Optional[Path]:
-    """If the asset already has a local file_path that exists, return it."""
+    """Return a local file only when it exists inside the storage root."""
     fp = asset.get("file_path")
-    if fp:
-        p = Path(fp)
-        if p.exists() and p.is_file():
-            return p
-    return None
+    if not fp:
+        return None
+    path = Path(fp)
+    if not _path_is_under_storage(path) or not path.is_file():
+        return None
+    return path
+
+
+def _audio_suffix_for(asset: dict) -> str:
+    key = str(asset.get("storage_key") or asset.get("file_path") or asset.get("preview_url") or "")
+    suffix = Path(key.split("?", 1)[0]).suffix.lower()
+    if suffix in _AUDIO_SUFFIXES:
+        return suffix
+    content_type = str(asset.get("content_type") or "").lower()
+    if "mpeg" in content_type or "mp3" in content_type:
+        return ".mp3"
+    if "mp4" in content_type or "m4a" in content_type or "aac" in content_type:
+        return ".m4a"
+    if "ogg" in content_type:
+        return ".ogg"
+    if "flac" in content_type:
+        return ".flac"
+    return ".wav"
+
+
+def _has_storage_key(asset: dict) -> bool:
+    key = asset.get("storage_key") if isinstance(asset, dict) else None
+    return isinstance(key, str) and bool(key.strip())
+
+
+async def _materialize_stored_object(asset: dict, dest: Path, *, max_bytes: int) -> bool:
+    """Copy an asset onto ``dest`` by ``storage_key``.
+
+    The URL saved on the asset is a presigned R2/S3 URL. It expires (default
+    24h) while the object remains. Read through the storage client so a render
+    does not depend on that URL. Returns False when there is no key or the
+    object cannot be read; callers then use a local file or the stored URL.
+    """
+    if not _has_storage_key(asset):
+        return False
+    store = get_storage()
+    download = getattr(store, "download_object", None)
+    if not callable(download):
+        return False
+    key = asset.get("storage_key")
+    try:
+        ok = await asyncio.to_thread(download, key, dest, max_bytes=max_bytes)
+    except Exception as exc:  # noqa: BLE001
+        logger.info("stored object fetch failed for %s: %s", key, type(exc).__name__)
+        ok = False
+    if ok and dest.is_file() and dest.stat().st_size > 0:
+        return True
+    try:
+        dest.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return False
 
 
 async def _ensure_audio_local(asset: dict, work_dir: Path, name: str) -> Optional[Path]:
-    """Return a local Path to the asset's audio file, downloading from remote
-    storage (R2/S3) if needed. Returns None if no usable source."""
+    """Return a local Path to the asset's audio file.
+
+    Order: an on-disk file_path inside the storage root, then the object
+    stored under storage_key, then the saved URL (stock or a still-valid
+    presigned URL). Returns None if no usable source.
+    """
     local = _local_path_for_asset(asset)
     if local:
         return local
+    suffix = _audio_suffix_for(asset)
+    out = work_dir / f"{name}{suffix}"
+    if await _materialize_stored_object(asset, out, max_bytes=80 * 1024 * 1024):
+        logger.info("audio loaded from storage_key %s", asset.get("storage_key"))
+        return out
     url = asset.get("preview_url") or asset.get("download_url")
     if not url:
         return None
-    key = asset.get("storage_key") or url
-    suffix = ".mp3" if key.lower().endswith(".mp3") else ".wav"
-    out = work_dir / f"{name}{suffix}"
     ok = await _download_to(url, out, max_bytes=80 * 1024 * 1024, allow_audio=True)
     return out if ok else None
+
+
+def _write_thumbnail_png(src: Path, out: Path) -> bool:
+    """Resize ``src`` to the render frame and save it as PNG. False if not an image."""
+    try:
+        img = Image.open(src).convert("RGB")
+        img = img.resize((WIDTH, HEIGHT), Image.LANCZOS)
+        img.save(out, format="PNG")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Thumbnail image load failed (%s)", type(exc).__name__)
+        return False
 
 
 async def _resolve_thumbnail(asset: dict, project: dict, work_dir: Path) -> Path:
@@ -867,26 +1239,28 @@ async def _resolve_thumbnail(asset: dict, project: dict, work_dir: Path) -> Path
     out = work_dir / "intro_fallback.png"
     local = _local_path_for_asset(asset)
     if local and local.suffix.lower() in (".png", ".jpg", ".jpeg"):
-        try:
-            img = Image.open(local).convert("RGB")
-            img = img.resize((WIDTH, HEIGHT), Image.LANCZOS)
-            img.save(out, format="PNG")
+        if _write_thumbnail_png(local, out):
             return out
-        except Exception as e:
-            logger.warning("Thumbnail PIL load failed (%s) — using caption frame", e)
-    elif asset.get("download_url") or asset.get("preview_url"):
-        url = asset.get("download_url") or asset.get("preview_url")
-        tmp = work_dir / "intro_dl.bin"
-        ok = await _download_to(url, tmp, max_bytes=20 * 1024 * 1024)
-        if ok:
+        logger.warning("Thumbnail PIL load failed — using caption frame")
+    else:
+        stored = work_dir / "intro_stored.bin"
+        if await _materialize_stored_object(asset, stored, max_bytes=20 * 1024 * 1024):
             try:
-                img = Image.open(tmp).convert("RGB")
-                img = img.resize((WIDTH, HEIGHT), Image.LANCZOS)
-                img.save(out, format="PNG")
-                tmp.unlink(missing_ok=True)
-                return out
-            except Exception:
-                tmp.unlink(missing_ok=True)
+                if _write_thumbnail_png(stored, out):
+                    logger.info("thumbnail loaded from storage_key %s", asset.get("storage_key"))
+                    return out
+            finally:
+                stored.unlink(missing_ok=True)
+        url = asset.get("download_url") or asset.get("preview_url")
+        if url:
+            tmp = work_dir / "intro_dl.bin"
+            ok = await _download_to(url, tmp, max_bytes=20 * 1024 * 1024)
+            if ok:
+                try:
+                    if _write_thumbnail_png(tmp, out):
+                        return out
+                finally:
+                    tmp.unlink(missing_ok=True)
     # Fallback caption frame
     title = (asset.get("brief_snapshot") or {}).get("thumbnail_title_text") or project.get("name") or "FacelessForge"
     return _pil_caption_frame(
@@ -921,7 +1295,7 @@ async def _video_has_motion(path: Path) -> bool:
             "-of", "default=noprint_wrappers=1:nokey=0", str(path),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         )
-        out, _ = await proc.communicate()
+        out, _ = await _communicate_with_deadline(proc, 10)
         text = out.decode(errors="ignore")
         fields: dict[str, str] = {}
         for line in text.splitlines():
@@ -963,7 +1337,7 @@ async def _video_has_motion(path: Path) -> bool:
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
-        _, motion_stderr = await motion_probe.communicate()
+        _, motion_stderr = await _communicate_with_deadline(motion_probe, 30)
         if motion_probe.returncode != 0:
             return False
         if _freezedetect_reports_freeze(motion_stderr.decode(errors="ignore")):
@@ -993,10 +1367,36 @@ def _asset_dedupe_id(asset: dict, url: Optional[str] = None,
     return "url-" + hashlib.sha1(basis.encode("utf-8")).hexdigest()[:12]
 
 
+class AttachedFootageUnavailable(RuntimeError):
+    """Every attached candidate failed and a stock retry was not wanted."""
+
+
+_STORED_VISUAL_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".mp4", ".mov", ".webm"}
+
+
+async def _fetch_stored_visual(asset: dict, out_dir: Path, idx: int) -> Optional[Path]:
+    """Download a client/generated visual from object storage by storage_key.
+
+    Provider stock keeps using its own URL. Only our objects (uploads,
+    generated thumbnails used as footage) have a storage_key, and the URL
+    stored next to it expires.
+    """
+    key = str(asset.get("storage_key") or "")
+    suffix = Path(key.split("?", 1)[0]).suffix.lower()
+    if suffix not in _STORED_VISUAL_SUFFIXES:
+        return None
+    digest = hashlib.sha256(key.encode()).hexdigest()[:24]
+    target = out_dir / f"scene_{idx:03d}_obj_{digest}{suffix}"
+    if await _materialize_stored_object(asset, target, max_bytes=MAX_VIDEO_DOWNLOAD_BYTES):
+        return target
+    return None
+
+
 async def _resolve_scene_visual(scene: dict, attached_assets: list[dict],
                                  project: dict, work_dir: Path, idx: int,
                                  used_ext_ids: Optional[set] = None,
-                                 allow_fallback: bool = True) -> tuple[Path, str, Optional[str]]:
+                                 allow_fallback: bool = True,
+                                 stock_retry: bool = True) -> tuple[Path, str, Optional[str]]:
     """Return (local_path, kind, external_id) where kind is 'image' or 'video'
     and external_id is the stock provider id (None for fallback frames).
     Always succeeds — falls back to caption frame on any error.
@@ -1031,8 +1431,18 @@ async def _resolve_scene_visual(scene: dict, attached_assets: list[dict],
             continue
         url = a.get("download_url") or a.get("preview_url") or a.get("source_url")
         local = _local_path_for_asset(a)
-        ext = (Path(local).suffix.lower() if local else "")
         ext_id = _asset_dedupe_id(a, url, local)
+        if ext_id and str(ext_id) in used_ext_ids:
+            logger.info(
+                "scene=%02d FOOTAGE_SKIP reason=ext_id_used_project_wide ext_id=%s",
+                idx + 1, ext_id,
+            )
+            continue
+        if local is None and _has_storage_key(a):
+            fetched = await _fetch_stored_visual(a, out_dir, idx)
+            if fetched is not None:
+                local = fetched
+        ext = (Path(local).suffix.lower() if local else "")
         # ── Local static images: return as 'image' for Ken Burns (not skip) ──
         if local and ext in (".png", ".jpg", ".jpeg", ".webp"):
             logger.info("scene=%02d FOOTAGE_SELECT type=local_image ext_id=%s path=%s",
@@ -1098,7 +1508,20 @@ async def _resolve_scene_visual(scene: dict, attached_assets: list[dict],
         return (target, "video", ext_id)
 
     if not allow_fallback:
+        # Stock misses use the footage error. The client sentence is only
+        # for a commercial asset, which must not be relabeled as stock.
+        if any(a.get("asset_type") not in CLIENT_VISUAL_TYPES for a in candidates):
+            raise RuntimeError(
+                f"scene {idx + 1} footage: all candidates rejected (candidates={len(candidates)}); "
+                "no valid stock video/image available — render failed, not completed"
+            )
         raise RuntimeError(f"Client asset for scene {idx + 1} is unavailable or invalid; no stock substitution is permitted")
+
+    if not stock_retry:
+        # Option 1 (reuse): a failed attached clip is skipped. The scene's
+        # other on-topic clips are reused instead of searching stock here.
+        raise AttachedFootageUnavailable(
+            f"scene {idx + 1}: attached candidate unavailable (candidates={len(candidates)})")
 
     # ---- Pexels retry: query for fresh results when attached candidates fail ----
     queries: list[str] = []
@@ -1115,6 +1538,7 @@ async def _resolve_scene_visual(scene: dict, attached_assets: list[dict],
         try:
             res = await stock_service.search_stock(
                 q, media_type="videos", per_page=20,
+                orientation="portrait" if (project or {}).get("aspect_ratio") == "9:16" else None,
             )
         except stock_service.RateLimitError as rle:
             logger.warning("scene=%02d FOOTAGE_RETRY_RATE_LIMITED query=%r (%s) — stopping retries",
@@ -1175,11 +1599,87 @@ async def _resolve_scene_visual(scene: dict, attached_assets: list[dict],
     )
 
 
+async def _topup_scene_visuals(scene: dict, project: dict, work_dir: Path, idx: int,
+                               visuals: list, seen: set, used_ext_ids: set,
+                               max_visuals: int) -> None:
+    """Search stock until ``visuals`` holds ``max_visuals`` distinct sources.
+
+    Appends to ``visuals``/``seen``/``used_ext_ids`` in place. Narration-driven
+    queries only, most specific first.
+    """
+    from .visual_query import build_scene_query, extract_visual_keywords
+    visual_tone = (project or {}).get("visual_tone") or ""
+    queries: list[str] = []
+    for q in (
+        build_scene_query(scene, visual_tone=visual_tone or None),
+        build_scene_query(scene),
+    ):
+        if q and q not in queries:
+            queries.append(q)
+    # B-roll keywords come from the LLM (caption NEVER used verbatim — it is
+    # only context for visual-keyword generation).
+    # Keep render-critical stock selection deterministic. Optional LLM
+    # providers must not add a timeout before a usable Pexels query.
+    kws = extract_visual_keywords(str(scene.get("narration_text") or ""), top_n=6)
+    # No single-keyword query: one bare word ("water", "pan") is where
+    # off-topic filler came from. Reuse fills the gap instead.
+    for n in (3, 2):
+        q = " ".join(kws[:n]).strip()
+        if q and q not in queries:
+            queries.append(q)
+
+    for q in queries:
+        if len(visuals) >= max_visuals:
+            break
+        logger.info("scene=%02d FOOTAGE_TOPUP query=%r have=%d need=%d",
+                    idx + 1, q[:60], len(visuals), max_visuals)
+        try:
+            results = await stock_service.search_stock_videos(
+                q, per_page=30,
+                orientation="portrait" if (project or {}).get("aspect_ratio") == "9:16" else None,
+            )
+        except stock_service.RateLimitError as rle:
+            logger.warning("scene=%02d FOOTAGE_TOPUP_RATE_LIMITED query=%r — stopping Pexels for this scene (%s)",
+                           idx + 1, q[:60], rle)
+            break
+        except Exception as e:  # noqa: BLE001
+            logger.warning("scene=%02d FOOTAGE_TOPUP_ERROR query=%r err=%s",
+                           idx + 1, q[:60], e)
+            continue
+        if not results:
+            logger.info("scene=%02d FOOTAGE_TOPUP_EMPTY query=%r — trying next keyword",
+                        idx + 1, q[:60])
+            continue
+        for r in results:
+            if len(visuals) >= max_visuals:
+                break
+            r_id = _asset_dedupe_id(r, r.get("download_url"))
+            if r_id and r_id in used_ext_ids:
+                logger.info("scene=%02d FOOTAGE_SKIP reason=duplicate_ext_id ext_id=%s",
+                            idx + 1, r_id)
+                continue
+            try:
+                path, kind, ext_id = await _resolve_scene_visual(
+                    scene, [r], project, work_dir, idx, used_ext_ids=used_ext_ids)
+            except RuntimeError as ffe:
+                # A single top-up candidate failing must not fail the render —
+                # it only skips that clip and tries the next one.
+                logger.warning("scene=%02d FOOTAGE_TOPUP_SKIP query=%r err=%s",
+                               idx + 1, q[:60], ffe)
+                continue
+            if kind not in ("video", "image") or str(path) in seen:
+                continue  # rejected/fell back — try the next fresh result
+            seen.add(str(path))
+            visuals.append((path, kind))
+            used_ext_ids.add(str(ext_id or r_id))
+
+
 async def _resolve_scene_visuals(scene: dict, attached_assets: list[dict],
                                  project: dict, work_dir: Path, idx: int,
                                  max_visuals: int = 4,
                                  used_ext_ids: Optional[set] = None,
-                                 allow_fallback: bool = True) -> list[tuple[Path, str]]:
+                                 allow_fallback: bool = True,
+                                 topup: bool = True) -> list[tuple[Path, str]]:
     """Resolve up to ``max_visuals`` distinct visuals for one scene.
 
     Verify check d needs a hard cut every ~8s; seek-offset jump cuts within
@@ -1197,8 +1697,11 @@ async def _resolve_scene_visuals(scene: dict, attached_assets: list[dict],
     until the quota is met or every variant runs out. Both video and image
     (stock_image/unsplash/jpg/png) visuals are kept — images are rendered
     with Ken Burns via apply_ken_burns_effect() so they are not static holds.
+
+    ``topup=False`` returns only the attached visuals (possibly none). The
+    render then fills the plan by reusing them (``footage_reuse``) and calls
+    ``_topup_scene_visuals`` only when reuse cannot fill the gap.
     """
-    from .visual_query import build_scene_query, extract_visual_keywords
     if used_ext_ids is None:
         used_ext_ids = set()
     visuals: list[tuple[Path, str]] = []
@@ -1218,8 +1721,12 @@ async def _resolve_scene_visuals(scene: dict, attached_assets: list[dict],
             logger.info("scene=%02d FOOTAGE_SKIP reason=ext_id_used_project_wide ext_id=%s",
                         idx + 1, ext)
             continue
-        path, kind, ext_id = await _resolve_scene_visual(
-            scene, [a], project, work_dir, idx, used_ext_ids=used_ext_ids, allow_fallback=allow_fallback)
+        try:
+            path, kind, ext_id = await _resolve_scene_visual(
+                scene, [a], project, work_dir, idx, used_ext_ids=used_ext_ids,
+                allow_fallback=allow_fallback, stock_retry=topup)
+        except AttachedFootageUnavailable:
+            continue  # reuse the scene's other clips rather than search stock
         # Allow both video and image (Ken Burns) — previously was video-only
         if kind not in ("video", "image") or str(path) in seen:
             continue  # rejected/fallback already handled — try the next candidate
@@ -1227,69 +1734,13 @@ async def _resolve_scene_visuals(scene: dict, attached_assets: list[dict],
         visuals.append((path, kind))
         used_ext_ids.add(str(ext_id or ext))
 
-    # 2) Top up from Pexels until we hold >= max_visuals DISTINCT visuals (video preferred).
-    #    Iterates query variants (narration/keyword-driven) so a 0-result keyword
-    #    falls through to the next one instead of giving up.
-    if allow_fallback and len(visuals) < max_visuals:
-        visual_tone = (project or {}).get("visual_tone") or ""
-        queries: list[str] = []
-        for q in (
-            build_scene_query(scene, visual_tone=visual_tone or None),
-            build_scene_query(scene),
-        ):
-            if q and q not in queries:
-                queries.append(q)
-        # B-roll keywords come from the LLM (caption NEVER used verbatim — it is
-        # only context for visual-keyword generation).
-        # Keep render-critical stock selection deterministic. Optional LLM
-        # providers must not add a timeout before a usable Pexels query.
-        kws = extract_visual_keywords(str(scene.get("narration_text") or ""), top_n=6)
-        for n in (3, 2, 1):
-            q = " ".join(kws[:n]).strip()
-            if q and q not in queries:
-                queries.append(q)
+    if not topup:
+        return visuals
 
-        for q in queries:
-            if len(visuals) >= max_visuals:
-                break
-            logger.info("scene=%02d FOOTAGE_TOPUP query=%r have=%d need=%d",
-                        idx + 1, q[:60], len(visuals), max_visuals)
-            try:
-                results = await stock_service.search_stock_videos(q, per_page=30)
-            except stock_service.RateLimitError as rle:
-                logger.warning("scene=%02d FOOTAGE_TOPUP_RATE_LIMITED query=%r — stopping Pexels for this scene (%s)",
-                               idx + 1, q[:60], rle)
-                break
-            except Exception as e:  # noqa: BLE001
-                logger.warning("scene=%02d FOOTAGE_TOPUP_ERROR query=%r err=%s",
-                               idx + 1, q[:60], e)
-                continue
-            if not results:
-                logger.info("scene=%02d FOOTAGE_TOPUP_EMPTY query=%r — trying next keyword",
-                            idx + 1, q[:60])
-                continue
-            for r in results:
-                if len(visuals) >= max_visuals:
-                    break
-                r_id = _asset_dedupe_id(r, r.get("download_url"))
-                if r_id and r_id in used_ext_ids:
-                    logger.info("scene=%02d FOOTAGE_SKIP reason=duplicate_ext_id ext_id=%s",
-                                idx + 1, r_id)
-                    continue
-                try:
-                    path, kind, ext_id = await _resolve_scene_visual(
-                        scene, [r], project, work_dir, idx, used_ext_ids=used_ext_ids)
-                except RuntimeError as ffe:
-                    # A single top-up candidate failing must not fail the render —
-                    # it only skips that clip and tries the next one.
-                    logger.warning("scene=%02d FOOTAGE_TOPUP_SKIP query=%r err=%s",
-                                   idx + 1, q[:60], ffe)
-                    continue
-                if kind not in ("video", "image") or str(path) in seen:
-                    continue  # rejected/fell back — try the next fresh result
-                seen.add(str(path))
-                visuals.append((path, kind))
-                used_ext_ids.add(str(ext_id or r_id))
+    # 2) Top up from Pexels until we hold >= max_visuals DISTINCT visuals (video preferred).
+    if allow_fallback and len(visuals) < max_visuals:
+        await _topup_scene_visuals(scene, project, work_dir, idx, visuals, seen,
+                                   used_ext_ids, max_visuals)
 
     if len(visuals) < max_visuals:
         logger.warning("scene=%02d FOOTAGE_TOPUP_SHORTFALL have=%d need=%d",
@@ -1304,36 +1755,163 @@ async def _resolve_scene_visuals(scene: dict, attached_assets: list[dict],
     return visuals
 
 
+def _pick_borrowed_sources(scene_index: int, own_sources: list[list], own: int,
+                           slots: int, exclude: list) -> list:
+    """Adjacent scenes' own clips to borrow (once each) until reuse fills ``slots``.
+
+    Only when the scene has at least one clip of its own: a scene made
+    entirely of a neighbour's footage would be off-topic.
+    """
+    borrowed: list = []
+    if own <= 0:
+        return borrowed
+    for k, src_i in borrow_order(scene_index, own_sources):
+        if reuse_capacity(own, len(borrowed)) >= slots:
+            break
+        item = own_sources[k][src_i]
+        if item not in exclude and item not in borrowed:
+            borrowed.append(item)
+    return borrowed
+
+
+def _require_downloaded_clip_floor(scene_visuals: list, own_counts: list) -> None:
+    """Fail the render when a scene downloaded fewer distinct clips than the floor.
+
+    Called after the scene's own files are on disk and before reuse padding.
+    Borrowed neighbours and Ken Burns repeats are not in ``own_counts``.
+
+    The floor is dynamic, not a fixed count: one distinct clip per subclip,
+    and a subclip is at most MAX_SUBCLIP_SECONDS long, so a scene needs
+    ``ceil(duration / MAX_SUBCLIP_SECONDS)`` distinct clips (at least 1).
+    Pass 1 resolves at most one distinct clip per subclip, so a floor above
+    that can never be met — the old fixed 1-per-4-seconds floor demanded 6
+    clips for a ~22s scene while Pass 1 could only ever resolve 5.
+    The attach/preflight floor in scene_terms (1 per 4s) is intentionally
+    stricter and unchanged: it governs how much raw footage must be attached,
+    this floor governs what the renderer must have resolved.
+    """
+    from .scene_terms import footage_shortfall_message
+    messages: list[str] = []
+    for index, (visuals, scene) in enumerate(scene_visuals):
+        if index < len(own_counts) and own_counts[index] is None:
+            have = len({str(path) for path, _kind in visuals})
+        elif index < len(own_counts):
+            have = int(own_counts[index] or 0)
+        else:
+            have = len(visuals)
+        scene_duration = float(scene.get("duration") or 0)
+        required = max(1, math.ceil(scene_duration / MAX_SUBCLIP_SECONDS))
+        if have >= required:
+            continue
+        number = scene.get("scene_number") or (index + 1)
+        messages.append(footage_shortfall_message(number, have, required))
+    if messages:
+        raise RuntimeError(" ".join(messages))
+
+
+async def _fill_scenes_by_reuse(scene_visuals: list, own_counts: list, plan_by_idx: dict,
+                                assets: list[dict], project: dict, work_dir: Path,
+                                used_ext_ids: set, commercial: bool) -> None:
+    """Pass 2 of scene visuals (option 1). Mutates ``scene_visuals`` lists
+    (own sources first, borrowed appended) and ``own_counts`` in place.
+    """
+    # Pass 2: fill each scene's plan by reuse (own clips up to 3 uses,
+    # then adjacent scenes' own clips once each). Stock is searched only
+    # when even that cannot fill the plan.
+    own_sources = [list(v) if own_counts[k] is not None else []
+                   for k, (v, _s) in enumerate(scene_visuals)]
+    for i, (visuals, scene) in enumerate(scene_visuals):
+        if own_counts[i] is None:
+            continue
+        n_clips = max(1, len(plan_by_idx.get(i, {"subclips": [4.0]})["subclips"]))
+        own = own_counts[i]
+        borrowed: list[tuple[Path, str]] = []
+        if not commercial and reuse_capacity(own) < n_clips:
+            borrowed = _pick_borrowed_sources(i, own_sources, own, n_clips, visuals)
+            if reuse_capacity(own, len(borrowed)) < n_clips:
+                # Even reuse cannot fill the gap: search stock (narration
+                # queries only) for more of this scene's own sources.
+                seen = {str(p) for p, _k in visuals}
+                await _topup_scene_visuals(
+                    scene, project, work_dir, i, visuals, seen, used_ext_ids,
+                    own_sources_needed(n_clips))
+                own = len(visuals)
+                own_sources[i] = list(visuals)
+                borrowed = _pick_borrowed_sources(i, own_sources, own, n_clips, visuals)
+        if not visuals:
+            if commercial:
+                raise RuntimeError(f"No usable client visual assigned to scene {i + 1}")
+            # Nothing usable: the legacy retry, which fails the render
+            # rather than ship a caption card.
+            path, kind, _ext = await _resolve_scene_visual(
+                scene, assets, project, work_dir, i, used_ext_ids=used_ext_ids)
+            visuals.append((path, kind))
+            own = 1
+            own_sources[i] = list(visuals)
+        own_counts[i] = own
+        visuals.extend(borrowed)
+        if own < n_clips:
+            logger.info(
+                "scene=%02d FOOTAGE_REUSE own=%d borrowed=%d slots=%d capacity=%d",
+                i + 1, own, len(borrowed), n_clips, reuse_capacity(own, len(borrowed)))
+
+
 async def _resolve_audio(project: dict, scenes: list[dict], assets: list[dict],
                          work_dir: Path) -> Optional[Path]:
     """Return local audio path or None.
 
     Skips mock (silent) voiceover assets — callers fall through to the
     music-bed-only mux branch so the final MP4 actually has audible audio.
+    A selected real voiceover that cannot be loaded or concatenated raises.
+    Writing a silent master in that case used to look like a successful export.
     """
-    def _is_real(a: dict) -> bool:
-        return bool(a) and not a.get("mock") and a.get("source") != "mock_tts"
-
-    full = next((a for a in assets if a.get("asset_type") == "voiceover_audio"
+    full = next((a for a in assets if is_renderable_voice(a)
                  and not a.get("scene_id")
                  and a.get("id") == project.get("selected_voiceover_asset_id")), None)
-    if _is_real(full):
+    if full:
         local = await _ensure_audio_local(full, work_dir, "voiceover_full")
-        if local:
-            return local
+        if not local:
+            # Do not substitute per-scene files. They are a different narration.
+            raise RuntimeError(
+                "Selected full-script voiceover could not be loaded; "
+                "render stopped instead of using scene audio or a silent video."
+            )
+        return local
 
     scene_voices_by_id: dict[str, dict] = {}
     for s in scenes:
-        ss = [a for a in assets if a.get("asset_type") == "voiceover_audio"
-              and a.get("scene_id") == s.get("id") and a.get("status") != "rejected"
-              and _is_real(a)]
+        ss = [a for a in assets if is_renderable_voice(a) and a.get("scene_id") == s.get("id")]
         if not ss:
             continue
         sel = next((x for x in ss if x.get("status") == "selected"), None) or max(
             ss, key=lambda x: str(x.get("created_at") or ""))
         scene_voices_by_id[s["id"]] = sel
     if scene_voices_by_id:
+        misaligned: list[str] = []
+        for scene in sorted(scenes, key=lambda item: item.get("scene_number", 0)):
+            voice = scene_voices_by_id.get(scene.get("id"))
+            if not voice:
+                continue
+            try:
+                measured = float(voice.get("duration") or 0)
+                budget = float(scene.get("duration") or 0)
+            except (TypeError, ValueError):
+                continue
+            if measured <= 0 or budget <= 0:
+                continue
+            if not narration_fits_budget(measured, budget):
+                misaligned.append(
+                    f"scene {scene.get('scene_number') or scene.get('id')} "
+                    f"voiceover {measured:.1f}s vs slot {budget:.1f}s"
+                )
+        if misaligned:
+            raise RuntimeError(
+                "Scene voiceover does not fit its visual slot within 5%: "
+                + "; ".join(misaligned)
+                + ". Regenerate the voiceover or repair the timeline before rendering."
+            )
         ordered: list[Path] = []
+        missing: list[str] = []
         for idx, s in enumerate(sorted(scenes, key=lambda x: x.get("scene_number", 0))):
             v = scene_voices_by_id.get(s["id"])
             if not v:
@@ -1341,38 +1919,111 @@ async def _resolve_audio(project: dict, scenes: list[dict], assets: list[dict],
             local = await _ensure_audio_local(v, work_dir, f"voiceover_scene_{idx:03d}")
             if local:
                 ordered.append(local)
+            else:
+                missing.append(str(s.get("scene_number") or s.get("id") or idx + 1))
+        if missing:
+            raise RuntimeError(
+                "Selected voiceover files are missing for scenes "
+                + ", ".join(missing)
+                + "; render stopped instead of writing a silent video."
+            )
         if ordered:
             if len(ordered) == 1:
                 return ordered[0]
             list_file = work_dir / "audio_concat.txt"
             list_file.write_text("\n".join(f"file '{p.as_posix()}'" for p in ordered) + "\n")
             out = work_dir / "audio_full.wav"
+            # Re-encode. `-c copy` of MPEG audio into a WAV container fails and
+            # previously dropped the narration on the floor.
             cmd = [FFMPEG_BIN, "-y", "-f", "concat", "-safe", "0",
-                   "-i", str(list_file), "-c", "copy", str(out)]
-            ok, _ = await _run_ffmpeg(cmd)
+                   "-i", str(list_file),
+                   "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2",
+                   str(out)]
+            ok, err = await _run_ffmpeg(cmd)
             if ok and out.exists():
                 return out
-    return None
+            raise RuntimeError(
+                "Selected voiceover could not be concatenated; "
+                "render stopped instead of writing a silent video. "
+                + (err or "")[-300:]
+            )
+    raise RuntimeError(
+        "Required narration is missing or only mock audio; "
+        "render stopped instead of writing a silent video."
+    )
 
 
 # ============================ ffmpeg ============================
 
-async def _run_ffmpeg(cmd: list[str], *, timeout: int = HARD_TIMEOUT_SECONDS) -> tuple[bool, str]:
-    """Run ffmpeg with the supplied (server-built) args. Returns (ok, stderr_tail)."""
+async def _read_ffmpeg_progress(
+    stream: asyncio.StreamReader, report: Callable[[float], Awaitable[None]],
+) -> None:
+    async for line in stream:
+        key, _, value = line.strip().partition(b"=")
+        if key == b"out_time_us" and value != b"N/A":
+            await report(int(value) / 1_000_000)
+
+
+async def _run_ffmpeg(
+    cmd: list[str], *, timeout: int = HARD_TIMEOUT_SECONDS,
+    progress: Callable[[float], Awaitable[None]] | None = None,
+) -> tuple[bool, str]:
+    """Run ffmpeg and optionally report encoded media time in seconds."""
     logger.info("ffmpeg: %s", " ".join(cmd[:6]) + " …")
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    if progress is not None:
+        cmd = [cmd[0], "-progress", "pipe:1", "-nostats", *cmd[1:]]
     proc = await asyncio.create_subprocess_exec(
         *cmd,
-        stdout=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE if progress is not None else asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
+        if progress is None:
+            _, stderr = await _communicate_with_deadline(proc, timeout)
+        else:
+            try:
+                async with asyncio.timeout(timeout):
+                    async with asyncio.TaskGroup() as tasks:
+                        tasks.create_task(_read_ffmpeg_progress(proc.stdout, progress))
+                        stderr_task = tasks.create_task(proc.stderr.read())
+                        tasks.create_task(proc.wait())
+                stderr = stderr_task.result()
+            except (Exception, asyncio.CancelledError):
+                await _stop_media_process(proc)
+                raise
+    except TimeoutError:
         return False, "ffmpeg timed out"
+    finally:
+        logger.info("ffmpeg finished output=%s elapsed=%.2fs exit=%s",
+                    Path(cmd[-1]).name, loop.time() - started, proc.returncode)
     tail = (stderr or b"").decode("utf-8", errors="ignore")[-1500:]
     return (proc.returncode == 0), tail
+
+
+def _encode_progress(
+    job_id: str, duration: float, start: float, end: float,
+) -> Callable[[float], Awaitable[None]]:
+    loop = asyncio.get_running_loop()
+    last_percent = int(start)
+    next_update = 0.0
+
+    async def report(encoded_seconds: float) -> None:
+        nonlocal last_percent, next_update
+        fraction = min(1.0, max(0.0, encoded_seconds / duration))
+        percent = int(start + (end - start) * fraction)
+        now = loop.time()
+        if percent <= last_percent or now < next_update:
+            return
+        next_update = now + 0.75
+        try:
+            await _set_job(job_id, progress=percent)
+            last_percent = percent
+        except PyMongoError:
+            logger.warning("Could not write ffmpeg progress for job %s", job_id)
+
+    return report
 
 
 async def _normalize_vo_track(vo_path: Path, work_dir: Path) -> Optional[Path]:
@@ -1659,15 +2310,44 @@ def _ffmpeg_normalise_image(src: Path, duration: float, out: Path, w: int = None
     ]
 
 
+def _video_motion_vf(motion: str, duration: float, W: int, H: int) -> str:
+    """Slow zoom/pan over a crop-filled video frame (any output aspect).
+
+    Used when a scene reuses one of its clips, so the repeat does not look
+    like the same shot. 15% headroom, linear over the segment.
+    """
+    D = max(0.1, float(duration))
+    pre = (f"scale={W}:{H}:force_original_aspect_ratio=increase:flags=lanczos,"
+           f"crop={W}:{H},scale=trunc(iw*1.15/2)*2:trunc(ih*1.15/2)*2:flags=bicubic")
+    if motion == "pan_left":
+        xy = f"x='(iw-ow)*(1-min(t/{D:.3f},1))':y='(ih-oh)/2'"
+    elif motion == "pan_down":
+        xy = f"x='(iw-ow)/2':y='(ih-oh)*min(t/{D:.3f},1)'"
+    elif motion == "pan_up":
+        xy = f"x='(iw-ow)/2':y='(ih-oh)*(1-min(t/{D:.3f},1))'"
+    elif motion == "push_in":
+        # Push in from full frame to 1.15x, centred.
+        return (f"scale={W}:{H}:force_original_aspect_ratio=increase:flags=lanczos,"
+                f"crop={W}:{H},setsar=1,fps={FPS},"
+                f"zoompan=z='1+0.15*min(on/({D:.3f}*{FPS}),1)':d=1:"
+                f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={W}x{H}:fps={FPS}")
+    else:  # pan_right
+        xy = f"x='(iw-ow)*min(t/{D:.3f},1)':y='(ih-oh)/2'"
+    return f"{pre},crop={W}:{H}:{xy},setsar=1"
+
+
 def _ffmpeg_normalise_video(src: Path, duration: float, out: Path,
                             *, start_offset: float = 0.0,
-                            punch_in: bool = False, w: int = None, h: int = None) -> list[str]:
+                            punch_in: bool = False, w: int = None, h: int = None,
+                            motion: Optional[str] = None) -> list[str]:
     W = w or WIDTH
     H = h or HEIGHT
     cmd = [FFMPEG_BIN, "-y"]
     if start_offset > 0:
         cmd += ["-ss", f"{start_offset:.2f}"]
-    if punch_in and W >= H:
+    if motion:
+        vf = _video_motion_vf(motion, duration, W, H) + f",format=yuv420p,fps={FPS}"
+    elif punch_in and W >= H:
         # Punch-in: split first so the blurred background uses the full frame
         # while only the focused foreground is zoomed.
         vf = (
@@ -1682,6 +2362,8 @@ def _ffmpeg_normalise_video(src: Path, duration: float, out: Path,
         )
     else:
         vf = _blur_fill_vf(W, H) + f",format=yuv420p,fps={FPS}"
+    # A hold may be longer than the source. Loop the short file for the
+    # full hold instead of stopping when the original clip ends.
     cmd += [
         "-stream_loop", "-1",
         "-i", str(src),
@@ -1695,13 +2377,13 @@ def _ffmpeg_normalise_video(src: Path, duration: float, out: Path,
     return cmd
 
 
-# CONSTITUTION §5: Intro card (≤2.5s): title centered, wrapped, ≥80px side
-# margins, over hook footage with dark overlay 30%.
+# CONSTITUTION §5: Intro card (≤2.5s): title top-pinned above the subtitle
+# band, wrapped, ≥80px side margins, over hook footage with dark overlay 30%.
 def _ffmpeg_intro_from_video(src: Path, duration: float, out: Path, title: str, work_dir: Path, w: int = None, h: int = None) -> list[str]:
     """Create intro clip from video hook footage with dark overlay and title."""
     W = w or WIDTH
     H = h or HEIGHT
-    wrapped, font_size = _intro_title_layout(title, width=W, height=H)
+    wrapped, font_size, title_y = _intro_title_placement(title, width=W, height=H)
     text_file = work_dir / "intro_title.txt"
     text_file.write_text(wrapped, encoding="utf-8")
     font_path = _resolve_font_path()
@@ -1715,7 +2397,7 @@ def _ffmpeg_intro_from_video(src: Path, duration: float, out: Path, title: str, 
             f"drawbox=y=0:color=black@0.3:w=iw:h=ih:t=fill,"
             f"drawtext=fontfile='{font_path}':"
             f"textfile='{text_file.as_posix()}':fontcolor=white:fontsize={font_size}:"
-            f"x=(w-text_w)/2:y=(h-text_h)/2:line_spacing=8"
+            f"x=(w-text_w)/2:y={title_y}:line_spacing=8"
         ),
         "-r", str(FPS),
         "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
@@ -1729,7 +2411,7 @@ def _ffmpeg_intro_from_image(src: Path, duration: float, out: Path, title: str, 
     Used only when no video hook footage is available."""
     W = w or WIDTH
     H = h or HEIGHT
-    wrapped, font_size = _intro_title_layout(title, width=W, height=H)
+    wrapped, font_size, title_y = _intro_title_placement(title, width=W, height=H)
     text_file = work_dir / "intro_title.txt"
     text_file.write_text(wrapped, encoding="utf-8")
     font_path = _resolve_font_path()
@@ -1743,7 +2425,7 @@ def _ffmpeg_intro_from_image(src: Path, duration: float, out: Path, title: str, 
             f"drawbox=y=0:color=black@0.3:w=iw:h=ih:t=fill,"
             f"drawtext=fontfile='{font_path}':"
             f"textfile='{text_file.as_posix()}':fontcolor=white:fontsize={font_size}:"
-            f"x=(w-text_w)/2:y=(h-text_h)/2:line_spacing=8"
+            f"x=(w-text_w)/2:y={title_y}:line_spacing=8"
         ),
         "-r", str(FPS),
         "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
@@ -1775,8 +2457,19 @@ async def is_render_active(project_id: str) -> bool:
     return bool(job)
 
 
-# 1 render = 3 credits. Single source of truth for deduct and reversal.
-RENDER_CREDIT_COST = 3
+# Length-based render pricing — single source of truth for deduct and reversal.
+# <=90s = 6 credits, <=180s = 7 credits, then 23 credits per started 30 min
+# (181s-30min = 23, 31-60min = 46). App max target_duration is 3600s, so the
+# top charge is 46 credits. Unknown/missing duration charges the middle band
+# (7cr); real projects always carry a target_duration.
+def render_credit_cost(duration_seconds: float | None) -> int:
+    if duration_seconds is None or duration_seconds <= 0:
+        return 7
+    if duration_seconds <= 90:
+        return 6
+    if duration_seconds <= 180:
+        return 7
+    return 23 * math.ceil(duration_seconds / 1800)
 
 # Unique index on credit_transactions.refund_id backs the idempotency guarantee
 # for render-failure reversals (at most one refund:<job_id> row can ever exist).
@@ -1885,7 +2578,7 @@ async def queue_render(
     project_id: str,
     *,
     requested_by: str,
-    burn_subtitles: bool = False,
+    burn_subtitles: Optional[bool] = None,
     aspect_ratio: str | None = None,
     expected_inputs: dict | None = None,
 ) -> dict:
@@ -1922,11 +2615,17 @@ async def _queue_render_locked(
     project_id: str,
     *,
     requested_by: str,
-    burn_subtitles: bool,
+    burn_subtitles: Optional[bool],
     aspect_ratio: str | None,
     expected_inputs: dict | None,
 ) -> dict:
     project = await db.projects.find_one({"id": project_id}, {"_id": 0})
+    script_coll = getattr(db, "scripts", None)
+    script = await script_coll.find_one({"project_id": project_id}, {"_id": 0}) if script_coll is not None else None
+    try:
+        require_consistent_content(project, script)
+    except ContentRevisionError as exc:
+        raise RuntimeError(str(exc)) from exc
     if expected_inputs is not None and not project_lease.render_inputs_match(project, expected_inputs):
         raise RenderSubmissionBusy(
             "Project settings changed while the render was being prepared; re-check the project and retry."
@@ -1938,7 +2637,9 @@ async def _queue_render_locked(
     render_mode = (project or {}).get("production_mode") or "editorial"
     job_id = str(uuid.uuid4())
     charge = {"user_id": requested_by, "amount": 0, "store": "none", "ledger_id": None}
-    # Atomic deduct 3 credits (1 render = 3cr) before queue — prevents double-spend
+    # Length-based charge for this project's selected duration (6/7/23 bands).
+    credit_cost = render_credit_cost((project or {}).get("target_duration"))
+    # Atomic deduct (length-based credits) before queue — prevents double-spend
     try:
         from pymongo import ReturnDocument
         from fastapi import HTTPException
@@ -1977,30 +2678,30 @@ async def _queue_render_locked(
             result = dict(sub)  # truthy sentinel: bypass deduction
         else:
             result = await db.subscriptions.find_one_and_update(
-                {"user_id": requested_by, "credits_remaining": {"$gte": 3}},
-                {"$inc": {"credits_remaining": -RENDER_CREDIT_COST}, "$set": {"updated_at": _now()}},
+                {"user_id": requested_by, "credits_remaining": {"$gte": credit_cost}},
+                {"$inc": {"credits_remaining": -credit_cost}, "$set": {"updated_at": _now()}},
                 return_document=ReturnDocument.AFTER,
             )
         if not result:
             # Also try ff_credits if subscriptions failed
             ff_result = await db.ff_credits.find_one_and_update(
-                {"tenant_id": requested_by, "credits": {"$gte": RENDER_CREDIT_COST}},
-                {"$inc": {"credits": -RENDER_CREDIT_COST}, "$set": {"updated_at": _now()}},
+                {"tenant_id": requested_by, "credits": {"$gte": credit_cost}},
+                {"$inc": {"credits": -credit_cost}, "$set": {"updated_at": _now()}},
                 return_document=ReturnDocument.AFTER,
             )
             if not ff_result:
                 remaining = int((sub or {}).get("credits_remaining", 0))
-                raise HTTPException(status_code=402, detail={"code": "credits_exhausted", "required": RENDER_CREDIT_COST, "remaining": remaining, "message": f"Insufficient credits: {remaining} remaining, {RENDER_CREDIT_COST} required"})
+                raise HTTPException(status_code=402, detail={"code": "credits_exhausted", "required": credit_cost, "remaining": remaining, "message": f"Insufficient credits: {remaining} remaining, {credit_cost} required"})
             # Log ff_credits deduct (job_id links the charge to its eventual reversal)
             charge_ledger_id = str(uuid.uuid4())
-            await db.credit_transactions.insert_one({"id": charge_ledger_id, "job_id": job_id, "user_id": requested_by, "amount": -RENDER_CREDIT_COST, "reason": f"render {project_id}", "created_at": _now()})
-            charge = {"user_id": requested_by, "amount": RENDER_CREDIT_COST, "store": "ff_credits", "ledger_id": charge_ledger_id}
+            await db.credit_transactions.insert_one({"id": charge_ledger_id, "job_id": job_id, "user_id": requested_by, "amount": -credit_cost, "reason": f"render {project_id}", "created_at": _now()})
+            charge = {"user_id": requested_by, "amount": credit_cost, "store": "ff_credits", "ledger_id": charge_ledger_id}
         elif _full_access:
             pass  # bypass: do not log a deduction that never happened
         else:
             charge_ledger_id = str(uuid.uuid4())
-            await db.credit_transactions.insert_one({"id": charge_ledger_id, "job_id": job_id, "user_id": requested_by, "amount": -RENDER_CREDIT_COST, "reason": f"render {project_id}", "created_at": _now()})
-            charge = {"user_id": requested_by, "amount": RENDER_CREDIT_COST, "store": "subscriptions", "ledger_id": charge_ledger_id}
+            await db.credit_transactions.insert_one({"id": charge_ledger_id, "job_id": job_id, "user_id": requested_by, "amount": -credit_cost, "reason": f"render {project_id}", "created_at": _now()})
+            charge = {"user_id": requested_by, "amount": credit_cost, "store": "subscriptions", "ledger_id": charge_ledger_id}
     except HTTPException:
         raise
     except Exception as e:
@@ -2008,6 +2709,22 @@ async def _queue_render_locked(
         raise RuntimeError(
             "Unable to authorize render credits; render not queued."
         ) from e
+
+    # Log the balance on every render run: the number that decides whether
+    # the next render (or auto-attach) can run before the credit reset.
+    try:
+        if _full_access:
+            _remaining_after = "unmetered"
+        elif result:
+            _remaining_after = int((result or {}).get("credits_remaining", 0))
+        else:
+            _remaining_after = int((ff_result or {}).get("credits", 0))
+    except Exception:  # noqa: BLE001 - logging must never break a queued render
+        _remaining_after = "unknown"
+    logger.info(
+        "render credits user=%s remaining=%s cost=%s job=%s",
+        requested_by, _remaining_after, credit_cost, job_id,
+    )
 
     # Queue limit: max 3 concurrent, rest stay queued (semaphore will block)
     active = await db.render_jobs.count_documents({"status": {"$in": ACTIVE_RENDER_STATUS_VALUES}})
@@ -2031,7 +2748,7 @@ async def _queue_render_locked(
         "completed_at": None,
         "created_at": now,
         "updated_at": now,
-        "burn_subtitles": bool(burn_subtitles),
+        "burn_subtitles": recorded_burn_subtitles(burn_subtitles),
         "aspect_ratio": aspect_ratio or "9:16",
         "credit_charge": charge,
         "render_mode": render_mode,
@@ -2202,7 +2919,7 @@ async def _release_side_effects(
             meta_for_post = await db.metadata_packages.find_one({"project_id": project_id}, {"_id": 0}) or {}
             meta_for_post["duration"] = duration
             # build render_job dict for autopost
-            rj = {"output_url": saved.url, "output_path": str(saved.file_path) if saved.file_path else str(final), "duration": duration, "id": job_id}
+            rj = await db.render_jobs.find_one({"id": job_id, "project_id": project_id}, {"_id": 0})
             try:
                 from .workers.autopost import autopost_after_render
                 # fire-and-forget but await quickly with timeout 20s
@@ -2234,10 +2951,28 @@ async def _release_side_effects(
         logger.warning("[EMAIL] hook failed project=%s: %s", project_id, e)
 
 
+RENDER_MIN_BUDGET_SECONDS = 180
+RENDER_SECONDS_PER_VIDEO_SECOND = 4
+
+
+@asynccontextmanager
+async def _render_time_budget():
+    started = asyncio.get_running_loop().time()
+    deadline = asyncio.timeout_at(started + RENDER_MIN_BUDGET_SECONDS)
+    try:
+        async with deadline:
+            yield started, deadline
+    except TimeoutError as exc:
+        if not deadline.expired():
+            raise
+        seconds = deadline.when() - started
+        raise RuntimeError(f"Render exceeded its {seconds:.0f}-second total time budget") from exc
+
+
 async def _run_render(job_id: str, project_id: str):
     db = get_db()
     lock = _project_lock(project_id)
-    async with lock:
+    async with lock, _render_time_budget() as (budget_started, deadline):
         started_at = _now()
         queued = await db.render_jobs.find_one(
             {"id": job_id}, {"_id": 0, "created_at": 1}) or {}
@@ -2252,7 +2987,7 @@ async def _run_render(job_id: str, project_id: str):
                        progress=5, started_at=started_at,
                        queue_duration_ms=queue_ms)
 
-        # Fetch job for per-render overrides (burn_subtitles, aspect_ratio) — default off for captions, 9:16 default
+        # Fetch job for per-render overrides (burn_subtitles, aspect_ratio) — default on for captions, 9:16 default
         job_doc = await db.render_jobs.find_one({"id": job_id}, {"_id": 0}) or {}
         project = await db.projects.find_one({"id": project_id}, {"_id": 0})
         # The render is validated and released under the mode it was submitted with.
@@ -2269,35 +3004,53 @@ async def _run_render(job_id: str, project_id: str):
         # Compute dimensions for this render (not global)
         W, H = get_dims(aspect)
         subtitle_style = subtitle_style_for(W, H)
-        # Burn subtitles only if explicitly requested (not during production by default)
-        # Still write SRT for download/CapCut even when not burned
-        burn_enabled = bool(job_doc.get("burn_subtitles") or project.get("burn_subtitles"))
-        # Also allow env override for backward compat, but default is False
-        if os.getenv("RENDER_BURN_SUBTITLES", "false").lower() in ("1", "true", "yes"):
-            burn_enabled = True
+        # The render request wins. The env default applies only when neither
+        # the job nor the project recorded a choice.
+        burn_enabled = burn_subtitles_enabled(job_doc, project)
         logger.info("RENDER dims %sx%s aspect=%s burn=%s job=%s", W, H, aspect, burn_enabled, job_id)
         script = await db.scripts.find_one({"project_id": project_id}, {"_id": 0})
+        try:
+            require_consistent_content(project, script)
+        except ContentRevisionError as exc:
+            raise RuntimeError(str(exc)) from exc
         scenes = await db.scenes.find({"project_id": project_id}, {"_id": 0}).sort("scene_number", 1).to_list(500)
+        if not scenes_match_revision(project, scenes):
+            raise RuntimeError("Scenes were planned for a different script. Generate scenes again.")
         metadata = await db.metadata_packages.find_one({"project_id": project_id}, {"_id": 0})
-        assets = await db.assets.find({"project_id": project_id}, {"_id": 0}).to_list(500)
+        assets = await db.assets.find({"project_id": project_id}, {"_id": 0}).to_list(1000)
+
+        # Relevance is an invariant of the exact asset, scene meaning and crop.
+        # Check it before downloads, audio work or encoding; a later weighted
+        # technical score cannot compensate for missing visual evidence.
+        from .asset_relevance import inspect_render_range, validate_selected_assets
+        relevance_issues = validate_selected_assets(
+            {**project, "aspect_ratio": aspect}, scenes, assets,
+        )
+        if relevance_issues:
+            await _set_job(
+                job_id,
+                status="verifying",
+                current_step="visual_relevance_blocked",
+                progress=5,
+                visual_relevance={"status": "BLOCKED", "issues": relevance_issues[:100]},
+                release_eligible=False,
+            )
+            raise RuntimeError(
+                "Visual relevance evidence missing or stale for selected footage: "
+                + ", ".join(str(item.get("asset_id")) for item in relevance_issues[:5])
+            )
 
         timing = TimingContract.from_project(project)
+        budget_seconds = max(RENDER_MIN_BUDGET_SECONDS, timing.target_seconds * RENDER_SECONDS_PER_VIDEO_SECOND)
+        deadline.reschedule(budget_started + budget_seconds)
         scenes = normalize_scene_timeline(
             scenes,
             narration_frames=timing.narration_frames,
             fps=timing.fps,
         )
-        for scene in scenes:
-            if scene.get("id"):
-                await db.scenes.update_one(
-                    {"id": scene["id"], "project_id": project_id},
-                    {"$set": {
-                        key: scene[key] for key in (
-                            "scene_number", "start_frame", "end_frame", "duration_frames",
-                            "start_time", "end_time", "duration",
-                        )
-                    }},
-                )
+        # Director beat counts were built from these placeholder durations.
+        # Word alignment replaces the clock after the fitted words exist.
+        placeholder_scenes = list(scenes)
 
         check = validate_prerequisites(project, script, scenes, metadata, assets)
         if not check["ok"]:
@@ -2329,27 +3082,139 @@ async def _run_render(job_id: str, project_id: str):
         if audio_path and audio_path.exists():
             audio_duration = await _probe_duration_seconds(audio_path)
 
-        # Build the visual plan from the selected narration budget. Long videos
-        # remain valid; ffmpeg and storage capacity, not a hidden 600s cap, are
-        # the operational limits.
-        ordered_scenes = sorted(scenes, key=lambda x: x.get("scene_number", 0))
-        plan = _build_subclip_plan(ordered_scenes, timing.narration_seconds)
+        # Fit and time the narration before any picture is encoded. Word-count
+        # slots are only a placeholder until these fitted-file words exist.
+        spoken_words: list[dict] = []
+        word_aligned = False
+        if audio_path and audio_path.exists():
+            await _set_job(job_id, current_step="normalizing_vo", progress=31)
+            normed_vo = await _normalize_vo_track(audio_path, work_dir)
+            if normed_vo:
+                audio_path = normed_vo
+                audio_duration = await _probe_duration_seconds(audio_path) or audio_duration
+            await _set_job(job_id, current_step="fitting_narration", progress=33)
+            try:
+                fitted_vo = await audio_mix.fit_narration_to_budget(
+                    audio_path, budget_seconds=timing.narration_seconds,
+                    sample_rate=timing.sample_rate, work_dir=work_dir)
+            except RuntimeError as e:
+                raise RuntimeError(f"narration fit failed: {e}")
+            # Words are timed on this fitted file. fit_scale stays 1.
+            audio_path = fitted_vo
+            audio_duration = timing.narration_seconds
+            await _set_job(job_id, current_step="aligning_scenes", progress=34)
+            spoken_words = await transcribe_words(audio_path, language="en")
+            try:
+                scenes = align_scene_timeline(
+                    placeholder_scenes,
+                    spoken_words,
+                    narration_frames=timing.narration_frames,
+                    fps=timing.fps,
+                )
+                word_aligned = True
+                logger.info(
+                    "SCENE_WORDS_ALIGNED scenes=%s narration_frames=%s",
+                    len(scenes), timing.narration_frames,
+                )
+            except SceneAlignmentError as exc:
+                # Word timestamps are lossy on long narrations (Whisper drops
+                # words; strict + tolerant matching both refuse). Refusing
+                # kills the render; the word-count placeholder slots from
+                # normalize_scene_timeline are a valid timeline, and the
+                # sub-clip plan already has a non-word-aligned path, so keep
+                # them and continue unaligned instead of failing the job.
+                logger.warning(
+                    "SCENE_ALIGNMENT_FALLBACK job=%s: %s; continuing with "
+                    "word-count placeholder slots (not word-aligned)",
+                    job_id, exc,
+                )
+                scenes = placeholder_scenes
+                word_aligned = False
+
+        for scene in scenes:
+            if scene.get("id"):
+                await db.scenes.update_one(
+                    {"id": scene["id"], "project_id": project_id},
+                    {"$set": {
+                        key: scene[key] for key in (
+                            "scene_number", "start_frame", "end_frame", "duration_frames",
+                            "start_time", "end_time", "duration",
+                        )
+                    }},
+                )
+
+        # The total time budget scales with the requested video length.
+        ordered_scenes = sorted(scenes, key=lambda item: item.get("scene_number", 0))
+        scenes = ordered_scenes
+        plan = _build_subclip_plan(
+            ordered_scenes,
+            timing.narration_seconds,
+            word_aligned=word_aligned,
+            fps=timing.fps,
+        )
         plan_by_idx = {p["scene_index"]: p for p in plan}
+        directed_by_scene = {}
+        director_plan = project.get("visual_director") or {}
+        if director_plan.get("enabled"):
+            from .visual_director import DirectorError, checked_shots, resolve_directed_scene
+            try:
+                # Placeholder durations keep the saved beat count. Aligned
+                # clocks must not mark that plan stale.
+                directed_by_scene = checked_shots(
+                    director_plan, placeholder_scenes, (script or {}).get("full_script") or "")
+            except DirectorError as exc:
+                logger.warning("VISUAL_DIRECTOR_STALE %s", exc)
+                directed_by_scene = {}
+            else:
+                if directed_by_scene:
+                    for i, scene in enumerate(scenes):
+                        shots = directed_by_scene.get(scene.get("id")) or []
+                        if shots and i in plan_by_idx:
+                            plan_by_idx[i]["subclips"] = [shot["frames"] / 30 for shot in shots]
 
         await _set_job(job_id, current_step="preparing_scenes", progress=35)
         scene_visuals: list[tuple[list[tuple[Path, str]], dict]] = []
+        # Own (non-borrowed) source count per scene for the reuse schedule;
+        # None for Visual Director scenes, which keep their shot mapping.
+        own_counts: list[Optional[int]] = []
         used_ext_ids: set[str] = set()  # project-wide external_id uniqueness
         for i, scene in enumerate(scenes):
             n_clips = len(plan_by_idx.get(i, {"subclips": [4.0]})["subclips"])
-            # One distinct source per emitted sub-clip is sufficient. Requiring
-            # twenty sources for a short scene turns transient stock-download
-            # failures into a long, unnecessary retry loop before fallback.
+            # Ideally one distinct source per emitted sub-clip (real cuts).
+            # When a scene has fewer accepted clips, they are reused at new
+            # trims with a slow zoom/pan (footage_reuse) instead of searching
+            # stock for unjudged, often off-topic filler.
             required_visuals = max(n_clips, 1)
-            visuals = await _resolve_scene_visuals(scene, assets, project, work_dir, i,
-                                                   max_visuals=required_visuals,
-                                                   used_ext_ids=used_ext_ids,
-                                                   allow_fallback=not commercial)
+            if directed_by_scene.get(scene.get("id")):
+                try:
+                    visuals = await resolve_directed_scene(
+                        scene, directed_by_scene[scene["id"]], project, work_dir, i,
+                        W, H, used_ext_ids, _resolve_scene_visual, attached_assets=assets,
+                        aligned_frames=(
+                            int(scene["duration_frames"]) if word_aligned else None
+                        ),
+                    )
+                except DirectorError as exc:
+                    raise RuntimeError(str(exc)) from None
+                own_counts.append(None)
+            else:
+                # Pass 1: attached (judged, on-topic) clips only. No stock.
+                visuals = await _resolve_scene_visuals(scene, assets, project, work_dir, i,
+                                                       max_visuals=required_visuals,
+                                                       used_ext_ids=used_ext_ids,
+                                                       allow_fallback=not commercial,
+                                                       topup=False)
+                own_counts.append(len(visuals))
             scene_visuals.append((visuals, scene))
+
+        # Reuse and Ken Burns fill time only after every scene has its own
+        # distinct clips. A short download must fail in the open, not borrow.
+        if not commercial:
+            _require_downloaded_clip_floor(scene_visuals, own_counts)
+
+        # Pass 2: reuse fills each plan; stock only when reuse cannot.
+        await _fill_scenes_by_reuse(scene_visuals, own_counts, plan_by_idx, assets,
+                                    project, work_dir, used_ext_ids, commercial)
 
         # CONSTITUTION §5: Select hook footage — first video clip for intro background.
         hook_path: Optional[Path] = None
@@ -2365,39 +3230,44 @@ async def _run_render(job_id: str, project_id: str):
         else:
             logger.warning("HOOK_FOOTAGE_FALLBACK: No video footage found; using static image for intro.")
 
-        # ---- rendering ----
-        await _set_job(job_id, status="rendering", current_step="encoding_intro", progress=45)
+        # Plan and inspect the actual cuts before starting any final encoding.
         clips: list[Path] = []
+        planned_encodes = []
+        range_reviews = []
+        encoded_seconds = 0.0
+        progress_per_second = 40 / timing.target_seconds
+
+        async def verify_range(command, seconds, scene, cut):
+            verdict = await inspect_render_range(command, seconds, scene, project, work_dir)
+            range_reviews.append({
+                **verdict, "scene_number": scene.get("scene_number"), "cut": cut,
+                "output_start": round(encoded_seconds, 3),
+                "source": Path(command[command.index("-i") + 1]).name,
+                "source_start": float(command[command.index("-ss") + 1]) if "-ss" in command else 0.0,
+                "duration": seconds,
+            })
+            if verdict.get("accepted") is not True:
+                await _set_job(job_id, current_step="visual_relevance_blocked", release_eligible=False,
+                               visual_relevance={"status": "BLOCKED", "ranges": range_reviews})
+                raise RuntimeError(f"Scene {scene.get('scene_number')} cut {cut}: {verdict.get('reason')}")
 
         # Intro clip — CONSTITUTION §5: uses hook footage + dark overlay + title
         intro_out = work_dir / "clip_000_intro.mp4"
         # Audience-facing title from metadata — never the internal project
         # name (e.g. "TEST VIRAL INGREDIENTS - e2e 04:30 UTC" must not burn in)
-        # FIX Hook+Beats template weekly_special_15s + roman_longform: 0s full screen 2s hook
-        HOOK_TEXT = "THE ROMAN MORNING RITUAL THAT BEATS ANY MODERN PRODUCTIVITY SUITE"
-        raw_title = ((metadata or {}).get("selected_title")
-                     or project.get("topic") or project.get("name") or "FacelessForge")
-        # If project matches roman template or beats present, force hook at 0s
-        topic_low = (project.get("topic") or project.get("name") or "").lower()
-        script_low = ((script or {}).get("full_script") or "").lower()
-        use_roman_hook = any(k in topic_low for k in ["roman","morning ritual","productivity"]) or "roman" in script_low or "salutatio" in script_low
-        intro_title = HOOK_TEXT if use_roman_hook else _intro_title_text(str(raw_title))
-        # For roman template, also ensure retention beats include roman hook beats
-        if use_roman_hook:
-            logger.info("HOOK_TEMPLATE roman_longform active -> intro_title=%r", intro_title)
+        intro_title = intro_overlay_title(project, script, metadata)
         if intro_duration:
             if hook_path:
-                ok, err = await _run_ffmpeg(_ffmpeg_intro_from_video(hook_path, intro_duration, intro_out, intro_title, work_dir, w=W, h=H))
+                cmd = _ffmpeg_intro_from_video(hook_path, intro_duration, intro_out, intro_title, work_dir, w=W, h=H)
             else:
-                ok, err = await _run_ffmpeg(_ffmpeg_intro_from_image(intro_fallback_img, intro_duration, intro_out, intro_title, work_dir, w=W, h=H))
-            if not ok:
-                raise RuntimeError(f"intro encode failed: {err[-300:]}")
+                cmd = _ffmpeg_intro_from_image(intro_fallback_img, intro_duration, intro_out, intro_title, work_dir, w=W, h=H)
+            await verify_range(cmd, intro_duration, scenes[0], "intro")
+            planned_encodes.append((cmd, intro_duration, 45, 45 + intro_duration * progress_per_second, "intro"))
             clips.append(intro_out)
+            encoded_seconds += intro_duration
 
         # Scene clips — multiple sub-clips per scene, cycling through the
         # scene's distinct sources so sub-clip boundaries are real cuts.
-        total_subclips = sum(len(p["subclips"]) for p in plan)
-        emitted = 0
         for i, (visuals, scene) in enumerate(scene_visuals):
             sub_plan = plan_by_idx.get(i, {"subclips": [4.0], "target": 4.0})
             subclips = sub_plan["subclips"]
@@ -2405,13 +3275,15 @@ async def _run_render(job_id: str, project_id: str):
             use_count: dict[int, int] = {}
             last_used: dict[int, float] = {}
             t_cursor = 0.0
+            # Reuse schedule: (source, pass) per sub-clip. Own clips first,
+            # borrowed neighbours once, never back to back when avoidable.
+            reuse_plan = None
+            if not directed_by_scene and i < len(own_counts) and own_counts[i] is not None:
+                own_n = min(own_counts[i], len(visuals))
+                reuse_plan = schedule_reuse(own_n, len(visuals) - own_n, len(subclips))
             for j, dur in enumerate(subclips):
-                emitted += 1
-                await _set_job(
-                    job_id,
-                    current_step=f"encoding_scene_{i+1:02d}_clip_{j+1:02d}",
-                    progress=min(85, 45 + int(35 * emitted / max(1, total_subclips))),
-                )
+                progress_start = min(85, 45 + encoded_seconds * progress_per_second)
+                progress_end = min(85, 45 + (encoded_seconds + dur) * progress_per_second)
                 out = work_dir / f"clip_{i+1:03d}_{j:02d}.mp4"
                 # FIX 4: No source repeats within 60s — raises dedup window from 20s to 60s
                 chosen = next(
@@ -2421,6 +3293,10 @@ async def _run_render(job_id: str, project_id: str):
                 )
                 if chosen is None:
                     chosen = min(range(len(visuals)), key=lambda vi: last_used.get(vi, -1e9))
+                if directed_by_scene:
+                    chosen = min(j, len(visuals) - 1)
+                if reuse_plan:
+                    chosen = reuse_plan[j][0]
                 path, kind = visuals[chosen]
                 # Seek pass advances each time the same source repeats
                 pass_num = use_count.get(chosen, 0)
@@ -2441,18 +3317,31 @@ async def _run_render(job_id: str, project_id: str):
                     if str(path) not in dur_cache:
                         dur_cache[str(path)] = await _probe_duration_seconds(path)
                     src_dur = dur_cache[str(path)]
-                    if src_dur and src_dur > dur:
+                    motion = None
+                    if reuse_plan:
+                        # A repeat gets a new in-point and a slow zoom/pan,
+                        # so the boundary is still a visible cut.
+                        offset = reuse_offset(pass_num, dur, src_dur)
+                        motion = video_reuse_motion(pass_num, chosen)
+                    elif src_dur and src_dur > dur:
                         offset = (pass_num * dur) % max(0.1, src_dur - dur)
                     else:
                         offset = 0.0
                     cmd = _ffmpeg_normalise_video(path, dur, out, start_offset=offset,
-                                                   punch_in=(j % 2 == 1), w=W, h=H)
+                                                   punch_in=(j % 2 == 1), w=W, h=H,
+                                                   motion=motion)
+                    if motion:
+                        logger.info("FOOTAGE_REUSE_CLIP scene=%02d clip=%02d source=%d pass=%d offset=%.2f motion=%s",
+                                    i + 1, j + 1, chosen, pass_num, offset, motion)
                 elif is_image:
                     # Ken Burns: duration = scene duration chunk, direction random per clip
                     # Example ffmpeg: -vf "scale=iw*2:ih*2,zoompan=d=1:s=1280x720:z='min(pzoom+0.0015,1.5)'..."
                     # We use WIDTHxHEIGHT for 1920x1080 output, 30fps, keep aspect.
                     # Randomize direction: zoom_in, zoom_out, pan_left, pan_right
-                    direction = random.choice(list(KEN_BURNS_DIRECTIONS)) if True else "zoom_in"
+                    direction = KEN_BURNS_DIRECTIONS[(i + j) % len(KEN_BURNS_DIRECTIONS)]
+                    if reuse_plan:
+                        # Each use of the same still moves a different way.
+                        direction = ken_burns_direction(KEN_BURNS_DIRECTIONS, i, chosen, pass_num)
                     # Also support explicit check as per task wiring pseudocode:
                     # if is_image: clip = apply_ken_burns_effect(downloaded_path, scene_duration)
                     # Here we call the builder:
@@ -2463,10 +3352,21 @@ async def _run_render(job_id: str, project_id: str):
                 else:
                     # Fallback static image (should not happen — but keep old path)
                     cmd = _ffmpeg_normalise_image(path, dur, out, w=W, h=H)
-                ok, err = await _run_ffmpeg(cmd)
-                if not ok:
-                    raise RuntimeError(f"scene {i+1} clip {j+1} encode failed: {err[-300:]}")
+                await verify_range(cmd, dur, scene, j + 1)
+                planned_encodes.append((cmd, dur, progress_start, progress_end,
+                                        f"scene_{i+1:02d}_clip_{j+1:02d}"))
                 clips.append(out)
+                encoded_seconds += dur
+
+        await _set_job(job_id, status="rendering", current_step="encoding", progress=45,
+                       visual_relevance={"status": "PASS", "ranges": range_reviews})
+        for cmd, seconds, progress_start, progress_end, label in planned_encodes:
+            await _set_job(job_id, current_step=f"encoding_{label}", progress=int(progress_start))
+            ok, err = await _run_ffmpeg(
+                cmd, progress=_encode_progress(job_id, seconds, progress_start, progress_end),
+            )
+            if not ok:
+                raise RuntimeError(f"{label} encode failed: {err[-300:]}")
 
         # Concat
         await _set_job(job_id, current_step="concatenating", progress=88)
@@ -2480,41 +3380,18 @@ async def _run_render(job_id: str, project_id: str):
         if not ok:
             raise RuntimeError(f"concat failed: {err[-300:]}")
 
-        # FIX 2: Normalize VO FIRST — lock final audio duration before any SRT is built.
-        # Previously Whisper SRT was generated before this step, so timestamps drifted after trim/pad.
-        if audio_path and audio_path.exists():
-            await _set_job(job_id, current_step="normalizing_vo", progress=89)
-            normed_vo = await _normalize_vo_track(audio_path, work_dir)
-            if normed_vo:
-                audio_path = normed_vo
-                audio_duration = await _probe_duration_seconds(audio_path) or audio_duration
-
-        # Caption-sync artifact: fit narration to the EXACT budget BEFORE any
-        # transcription. The mux must not time-stretch afterwards, so caption
-        # timestamps describe the final audio bit-for-bit.
-        fitted_vo: Optional[Path] = None
-        if audio_path and audio_path.exists():
-            await _set_job(job_id, current_step="fitting_narration", progress=90)
-            try:
-                fitted_vo = await audio_mix.fit_narration_to_budget(
-                    audio_path, budget_seconds=timing.narration_seconds,
-                    sample_rate=timing.sample_rate, work_dir=work_dir)
-            except RuntimeError as e:
-                raise RuntimeError(f"narration fit failed: {e}")
-            audio_path = fitted_vo
-            audio_duration = timing.narration_seconds
-
+        # Narration was fitted before the picture plan. These words are from
+        # that fitted file (fit_scale is 1). Do not fit or transcribe again.
         # ---- subtitle burn-in: word-synchronised from Whisper STT + ASS karaoke ----
-        # FIX 2: SRT is generated ONLY after final audio duration is locked (after concat + VO normalize).
-        # No trim/pad/concat or audio filter may run after this point — burn is the last video filter before mux.
-        # Captions are optional at render time (not during production) — default off, auto-captions on platforms
+        # No trim, pad, or second atempo may run after this point — burn is the last video filter before mux.
+        # Captions are on by default at render time (not during production) — untick to render without captions
         burned_out = silent_out
         # BEAT overlay removed — FIX 1: BEAT markers must never be burned into the video.
-        # burn_enabled already computed from job/project at top (default False)
+        # burn_enabled already computed from job/project at top (default True)
         # Still write SRT for download/CapCut even when not burned
         if audio_path and audio_path.exists():
             await _set_job(job_id, current_step="transcribing_audio", progress=91)
-            words = await transcribe_words(audio_path, language="en")
+            words = spoken_words
             if burn_enabled and not words:
                 raise RuntimeError(
                     "caption alignment failed: transcription produced no word "
@@ -2525,10 +3402,14 @@ async def _run_render(job_id: str, project_id: str):
             try:
                 from .subtitles import write_ass_karaoke, write_ass_from_cues
                 if words:
+                    # Whisper ran on the fitted file. fit_scale is budget/measured
+                    # only when the words were timed before atempo.
                     write_srt_from_words(
                         words, srt_path,
                         intro_offset_seconds=intro_duration,
                         words_per_cue=7,
+                        fit_scale=1.0,
+                        video_end=timing.target_seconds,
                     )
                     write_ass_karaoke(
                         words, ass_path,
@@ -2536,6 +3417,8 @@ async def _run_render(job_id: str, project_id: str):
                         words_per_cue=7,
                         play_res_x=W,
                         play_res_y=H,
+                        fit_scale=1.0,
+                        video_end=timing.target_seconds,
                     )
                 else:
                     cues: list[dict] = []
@@ -2588,7 +3471,7 @@ async def _run_render(job_id: str, project_id: str):
                 burn_is_ass = True
             elif srt_path and srt_path.exists() and srt_path.stat().st_size > 0:
                 burn_src = srt_path
-            # Only burn if explicitly requested at render time (default off)
+            # Only burn when enabled at render time (on by default)
             if burn_enabled and burn_src:
                 await _set_job(job_id, current_step="burning_subtitles", progress=92)
                 burned_out = work_dir / "video_subbed.mp4"
@@ -2609,10 +3492,14 @@ async def _run_render(job_id: str, project_id: str):
                     "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
                     "-an", str(burned_out),
                 ]
-                ok, err = await _run_ffmpeg(cmd)
+                ok, err = await _run_ffmpeg(
+                    cmd, progress=_encode_progress(job_id, timing.target_seconds, 92, 94),
+                )
                 if not ok:
-                    logger.warning("subtitle burn-in failed (%s) — using clean video", err[-300:])
-                    burned_out = silent_out
+                    raise RuntimeError(
+                        f"subtitle burn-in failed: {err[-300:]}. "
+                        "The render stopped instead of delivering a clean video."
+                    )
             # LOCKED: no trim/pad/concat or timeline edits after SRT creation — burn is final video filter.
 
         # Mux audio (voiceover + optional music bed + loudnorm)
@@ -2641,7 +3528,7 @@ async def _run_render(job_id: str, project_id: str):
         # Build the final timeline audio FIRST (exact duration, no tempo ops):
         # fitted narration placed at the intro offset, genuinely ducked music
         # underneath — or music-only / silence when narration is absent.
-        await _set_job(job_id, current_step="mixing_audio", progress=93)
+        await _set_job(job_id, current_step="mixing_audio", progress=94)
         final_mix: Optional[Path] = None
         if has_voiceover and use_music:
             if selected_music["ducking"]:
@@ -2699,18 +3586,7 @@ async def _run_render(job_id: str, project_id: str):
             await _loudnorm_two_pass(final, work_dir)
 
         # Probe duration via ffprobe
-        duration = None
-        if FFPROBE_BIN:
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    FFPROBE_BIN, "-v", "error", "-show_entries", "format=duration",
-                    "-of", "default=noprint_wrappers=1:nokey=1", str(final),
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-                )
-                out, _ = await proc.communicate()
-                duration = float(out.decode().strip())
-            except Exception:
-                pass
+        duration = await _probe_duration_seconds(final)
         if duration is None:
             est = intro_duration
             for s in scenes:
@@ -2741,7 +3617,10 @@ async def _run_render(job_id: str, project_id: str):
                 metadata_hash = f"sha256:{_hl.sha256(json.dumps(metadata, sort_keys=True, default=str).encode()).hexdigest()}"
             manifest = build_manifest(project, {"id": job_id, "duration": duration}, final, thumb_path, metadata, project.get("disclosure_decision"))
             # Deterministic checks
-            qa = run_checks(final, manifest, duration)
+            # run_checks runs several blocking ffmpeg/ffprobe subprocesses
+            # (up to 20s each, sequential) — keep them off the event loop
+            # via to_thread, or health/diagnostics stall for the whole QA phase.
+            qa = await asyncio.to_thread(run_checks, final, manifest, duration)
             deterministic_qa_blocked = list(qa.get("blocked") or [])
             # Store in db
             await db.release_manifests.insert_one({**manifest, "created_at": _now()})
@@ -2759,12 +3638,19 @@ async def _run_render(job_id: str, project_id: str):
         # artifact before upload, posting, or a completed job status.  The
         # evaluator is fail-closed when it has not been configured; it can
         # report findings but has no authority to mutate this repository.
+        from .api_limits import paid_calls_enabled
+        from .publishing_access import evaluate_release_eligibility
         from .video_qa import QAPolicy, configured_vision_evaluator, run_video_qa
-        if os.getenv("FFORGE_SKIP_QA") == "1" or os.getenv("VIDEO_QA_ENABLED") == "false":
-            qa_result = {"release_eligible": True, "status": "PASS", "qa_passes": 0, "escalation_reason": None}
+        qa_block_error = None
+        if visual_qa_disabled():
+            qa_result = evaluate_release_eligibility(None, qa_enabled=False)
+            await _set_job(job_id, video_qa=qa_result)
+        elif not paid_calls_enabled():
+            qa_result = evaluate_release_eligibility(local_range_qa(range_reviews), qa_enabled=True)
+            await _set_job(job_id, video_qa=qa_result)
         else:
             await _set_job(job_id, status="verifying", current_step="video_qa", progress=96)
-            qa_result = await asyncio.to_thread(
+            raw_qa = await asyncio.to_thread(
                 run_video_qa,
                 final,
                 job_id,
@@ -2772,11 +3658,13 @@ async def _run_render(job_id: str, project_id: str):
                 visual_evaluator=configured_vision_evaluator(),
                 policy=QAPolicy(require_audio=True),
             )
-            if not qa_result.get("release_eligible"):
-                raise RuntimeError(
-                    "Video QA release gate blocked artifact: "
-                    f"{qa_result.get('escalation_reason') or qa_result.get('status')}"
-                )
+            qa_result = evaluate_release_eligibility(raw_qa, qa_enabled=True)
+            await _set_job(job_id, video_qa=qa_result)
+        if not qa_result.get("release_eligible"):
+            qa_block_error = RuntimeError(
+                "Video QA release gate blocked artifact: "
+                f"{qa_result.get('escalation_reason') or qa_result.get('status')}"
+            )
 
         grounding = validate_commercial_grounding(project, script, scenes, assets) if commercial else None
         # This report is emitted before storage/release and names each asset
@@ -2788,7 +3676,9 @@ async def _run_render(job_id: str, project_id: str):
                 "timestamp_start": scene.get("start_time"),
                 "timestamp_end": scene.get("end_time"),
                 "assigned_asset_ids": [a.get("id") for a in assets if a.get("scene_id") == scene.get("id")],
-                "status": "awaiting_human_visual_review" if commercial else "not_required",
+                "status": (
+                    "awaiting_human_visual_review" if commercial else "inspected_render_ranges"
+                ),
             }
             for scene in scenes
         ]
@@ -2826,8 +3716,9 @@ async def _run_render(job_id: str, project_id: str):
             verify_local = final if final.exists() else None
         store = get_storage()
         key = f"renders/{project_id}/{final.name}"
+        await _set_job(job_id, current_step="uploading_video", progress=96)
         try:
-            saved = store.save_file(final, key, content_type="video/mp4")
+            saved = await asyncio.to_thread(store.save_file, final, key, content_type="video/mp4")
         except Exception as e:
             raise RuntimeError(f"storage upload failed: {e}")
 
@@ -2857,6 +3748,7 @@ async def _run_render(job_id: str, project_id: str):
                     # job. It must NOT be marked completed — a failed render is retried, never shipped.
                     summary = verification_result.get("report", {}).get("summary") if verification_result.get("report") else str(verification_result)
                     logger.warning(f"[VERIFY] FAILED → marking render failed: {summary}")
+                    await _set_job(job_id, verification=verification_result, video_qa=qa_result)
                     raise RuntimeError(f"Constitution verification failed: {summary}")
                 else:
                     logger.info(f"[VERIFY] PASSED all checks a-h")
@@ -2867,6 +3759,11 @@ async def _run_render(job_id: str, project_id: str):
                 raise RuntimeError(f"Verification crashed: {ve}") from ve
         else:
             logger.warning("[VERIFY] verify.py not available — skipping constitution check (DEV ONLY)")
+
+        if verification_result is not None:
+            await _set_job(job_id, verification=verification_result)
+        if qa_block_error is not None:
+            raise qa_block_error
 
         try:
             shutil.rmtree(work_dir, ignore_errors=True)
@@ -2911,8 +3808,12 @@ async def _run_render(job_id: str, project_id: str):
                 deterministic_blocked=deterministic_qa_blocked,
                 video_qa=qa_result,
                 verification_passed=verification_passed,
+                template_fallback=bool((script or {}).get("template_fallback")),
             ) and mode_consistent
             final_step = "completed" if release_eligible else "qa_blocked"
+            # The artifact and QA are complete. Finish the bounded DB writes
+            # without a render timeout interrupting the terminal transition.
+            deadline.reschedule(None)
             await _set_job(job_id, status="completed", current_step=final_step, progress=100,
                 output_path=str(saved.file_path) if saved.file_path else None, output_url=saved.url,
                 output_relative_url=saved.preview_path, output_storage_mode=store.mode, output_storage_key=saved.key,

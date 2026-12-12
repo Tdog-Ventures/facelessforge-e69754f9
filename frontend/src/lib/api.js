@@ -19,5 +19,12 @@ export function formatApiError(detail) {
       .join(" ");
   }
   if (detail && typeof detail.msg === "string") return detail.msg;
+  // Object details (e.g. { message, issues }) used to render as "[object Object]".
+  if (detail && typeof detail.message === "string") {
+    return detail.issues ? detail.message + ": " + detail.issues.join(" · ") : detail.message;
+  }
+  if (Array.isArray(detail?.issues)) {
+    return detail.issues.join(" · ");
+  }
   return String(detail);
 }

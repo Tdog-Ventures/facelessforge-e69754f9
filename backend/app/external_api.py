@@ -56,7 +56,7 @@ class ExternalRenderRequest(BaseModel):
     source: str = Field(default="external", max_length=80)
     external_asset_id: Optional[str] = Field(default=None, max_length=200)
     title: str = Field(min_length=1, max_length=200)
-    script: str = Field(min_length=10, max_length=20000)
+    script: str = Field(min_length=10, max_length=60000)
     scene_breakdown: list[ExternalSceneInput] = Field(default_factory=list)
     stock_footage_terms: Optional[list[str]] = None
     captions: Optional[dict[str, Any]] = None
@@ -421,10 +421,10 @@ async def _prepare_external_render(
 
     if brief_assets:
         try:
-            imgs = await thumb_images.generate_thumbnail_images(
+            batch = await thumb_images.generate_thumbnail_images(
                 project_doc, brief_assets[0], variants=1, project_id=project_id,
             )
-            for img in imgs:
+            for img in getattr(batch, "images", batch):
                 img["created_at"] = _now()
                 img["updated_at"] = _now()
                 img["brief_asset_id"] = brief_assets[0]["id"]
@@ -503,9 +503,12 @@ async def _prepare_external_render(
                     return
                 st = j.get("status")
                 if st == "completed":
+                    if not render_service.has_visual_release_evidence(j):
+                        return
                     try:
                         # call youtube upload helper directly (bypasses auth, uses project owner)
-                        from .routes.youtube import _get_youtube_credentials, _resolve_video_path
+                        from .routes.youtube import _get_youtube_credentials
+                        from .publishing_access import verified_local_render_path
 
                         # ensure refresh token present else mock upload still records
                         logger.info("auto_upload: render %s completed, triggering YouTube upload for project %s", jid, pid)
@@ -520,7 +523,7 @@ async def _prepare_external_render(
                         if "Faceless Forge" not in _title:
                             _title = f"{_title} | Faceless Forge"
                         # direct mock-aware upload path
-                        _video_path = _resolve_video_path(pid)
+                        _video_path = await verified_local_render_path(_db, j)
                         _creds = _get_youtube_credentials()
                         if not _creds:
                             try:
@@ -535,7 +538,7 @@ async def _prepare_external_render(
                                         token_uri="https://oauth2.googleapis.com/token",
                                         client_id=_os.getenv("YOUTUBE_CLIENT_ID"),
                                         client_secret=_os.getenv("YOUTUBE_CLIENT_SECRET"),
-                                        scopes=["https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/youtube"],
+                                        scopes=["https://www.googleapis.com/auth/youtube"],
                                     )
                             except Exception:
                                 pass
@@ -660,6 +663,8 @@ async def external_render_status(
         raise HTTPException(status_code=404, detail="Job not found")
     await _ensure_external_job_access(db, job)
     status = _PUBLIC_STATUS_MAP.get(job.get("status", ""), job.get("status", "unknown"))
+    if status == "completed" and not render_service.has_visual_release_evidence(job):
+        status = "qa_pending"
     completed = status == "completed"
     return ExternalStatusResponse(
         job_id=job["id"],

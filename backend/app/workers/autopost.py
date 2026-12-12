@@ -6,6 +6,8 @@ from __future__ import annotations
 import os, logging, asyncio, uuid
 from datetime import datetime, timezone
 from typing import List, Dict, Any
+from fastapi import HTTPException
+from ..publishing_access import require_publishable_render
 logger = logging.getLogger("autopost.engine")
 
 # Import adapters
@@ -42,6 +44,9 @@ async def autopost_after_render(project: dict, render_job: dict, metadata: dict)
     if not project.get("auto_post"):
         logger.info(f"autopost skipped project={project.get('id')} auto_post=false")
         return {"skipped":"auto_post false"}
+    require_publishable_render(render_job)
+    if render_job.get("project_id") != project.get("id"):
+        raise HTTPException(status_code=409, detail="Render is not release_eligible")
     platforms = project.get("platforms") or ["youtube"]
     # Normalize platforms list
     norm = []
@@ -65,7 +70,10 @@ async def autopost_after_render(project: dict, render_job: dict, metadata: dict)
             continue
         adapter = ADAPTERS[plat]
         try:
-            res = await adapter.post(project, video_url, metadata, tenant_id)
+            if plat == "youtube":
+                res = await adapter.post(project, video_url, metadata, tenant_id, render_job=render_job)
+            else:
+                res = await adapter.post(project, video_url, metadata, tenant_id)
             results.append(res)
             logger.info(f"autopost {plat} project={project.get('id')} status={res.get('status')}")
         except Exception as e:
@@ -92,8 +100,7 @@ async def trigger_autopost_for_project(project_id: str) -> dict:
     if not project:
         raise RuntimeError(f"project {project_id} not found")
     job = await db.render_jobs.find_one({"project_id": project_id}, {"_id":0}, sort=[("created_at",-1)])
-    if not job or job.get("status")!="completed":
-        raise RuntimeError(f"no completed render for {project_id}")
+    require_publishable_render(job)
     meta = await db.metadata_packages.find_one({"project_id": project_id}, {"_id":0}) or {}
     # merge duration
     meta["duration"] = job.get("duration")
@@ -119,6 +126,8 @@ async def autopost_trigger(project_id: str, user=Depends(get_current_user)):
     try:
         res = await trigger_autopost_for_project(project_id)
         return res
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(500, str(e)[:800])
 @autopost_router.get("/{project_id}/autopost/status")

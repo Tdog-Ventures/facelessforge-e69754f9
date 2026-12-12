@@ -145,10 +145,10 @@ export default function VoiceoverPanel({
       {/* Header */}
       <div className="flex items-center justify-between flex-wrap gap-3">
         <div>
-          <div className="font-mono text-[11px] uppercase tracking-widest text-zinc-500">
+          <div className="font-mono text-[11px] uppercase tracking-widest text-[var(--ff-text-dim)]">
             {meta.provider} · {meta.model}
           </div>
-          <h2 className="text-lg font-semibold text-white mt-1 flex items-center gap-2">
+          <h2 className="text-lg font-semibold text-[var(--ff-text)] mt-1 flex items-center gap-2">
             <Mic2 size={16} className="text-[#7B61FF]" /> Voiceover
           </h2>
         </div>
@@ -156,14 +156,14 @@ export default function VoiceoverPanel({
           {meta.mock ? (
             <span
               data-testid="vo-mock-badge"
-              className="font-mono text-[10px] uppercase tracking-widest text-[#FFB020] border border-[#FFB020]/30 bg-[#FFB020]/10 px-2 py-0.5 rounded-sm"
+              className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-warning)] border border-[#FFB020]/30 bg-[#FFB020]/10 px-2 py-0.5 rounded-sm"
             >
               Mock TTS
             </span>
           ) : (
             <span
               data-testid="vo-live-badge"
-              className="font-mono text-[10px] uppercase tracking-widest text-[#00FF66] border border-[#00FF66]/30 bg-[#00FF66]/10 px-2 py-0.5 rounded-sm"
+              className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-success)] border border-[#00FF66]/30 bg-[#00FF66]/10 px-2 py-0.5 rounded-sm"
             >
               {meta.configured === false
                 ? `${meta.provider || "Voice provider"} · Setup required`
@@ -179,10 +179,10 @@ export default function VoiceoverPanel({
       <section className="space-y-3">
         <div className="flex items-center justify-between flex-wrap gap-3">
           <div>
-            <div className="font-mono text-[10px] uppercase tracking-widest text-zinc-500">
+            <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)]">
               Full script voiceover
             </div>
-            <div className="text-sm text-zinc-300 mt-1">
+            <div className="text-sm text-[var(--ff-text)] mt-1">
               One audio for the entire video. Used as the master narration.
             </div>
           </div>
@@ -199,12 +199,12 @@ export default function VoiceoverPanel({
           )}
         </div>
         {!hasScript && (
-          <div className="border border-zinc-800 border-dashed p-6 text-center rounded-sm text-sm text-zinc-500">
+          <div className="border border-[var(--ff-border)] border-dashed p-6 text-center rounded-sm text-sm text-[var(--ff-text-dim)]">
             Generate the script first.
           </div>
         )}
         {hasScript && fullScriptVOs.length === 0 && (
-          <div className="border border-zinc-800 border-dashed p-6 text-center rounded-sm text-sm text-zinc-500">
+          <div className="border border-[var(--ff-border)] border-dashed p-6 text-center rounded-sm text-sm text-[var(--ff-text-dim)]">
             No full-script voiceover yet.
           </div>
         )}
@@ -232,19 +232,19 @@ export default function VoiceoverPanel({
       <section className="space-y-3">
         <div className="flex items-center justify-between flex-wrap gap-3">
           <div>
-            <div className="font-mono text-[10px] uppercase tracking-widest text-zinc-500">
+            <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)]">
               Scene voiceovers
             </div>
-            <div className="text-sm text-zinc-300 mt-1">
+            <div className="text-sm text-[var(--ff-text)] mt-1">
               Per-scene narration — required for the future ffmpeg render queue.
             </div>
           </div>
-          <div className="font-mono text-[10px] uppercase tracking-widest text-zinc-500">
+          <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)]">
             {sceneVOs.length}/{scenes.length} scenes have audio
           </div>
         </div>
         {scenes.length === 0 ? (
-          <div className="border border-zinc-800 border-dashed p-6 text-center rounded-sm text-sm text-zinc-500">
+          <div className="border border-[var(--ff-border)] border-dashed p-6 text-center rounded-sm text-sm text-[var(--ff-text-dim)]">
             Generate scenes first.
           </div>
         ) : (

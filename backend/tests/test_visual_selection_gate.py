@@ -1,6 +1,6 @@
 """Production video selection guards — no placeholders, off-topic assets or blurred strips."""
-from backend.app.asset_relevance import candidate_is_relevant, relevant_candidates
-from backend.app import render, stock
+from app.asset_relevance import candidate_is_relevant, relevant_candidates
+from app import render, stock
 
 
 def test_cricket_video_does_not_pick_lava_lamp_or_office():
@@ -11,6 +11,10 @@ def test_cricket_video_does_not_pick_lava_lamp_or_office():
         {"source": "pixabay", "external_id": "2", "download_url": "https://cdn.example/2.mp4",
          "title": "Cricket stadium spectators cheering", "source_url": "https://pixabay.com/videos/cricket-stadium-2"},
     ]
+    allowed, dropped = relevant_candidates(found, scene, "cricket stadium crowd")
+    assert allowed == []
+    assert [c["external_id"] for c in dropped] == ["1", "2"]
+    found[1]["visual_relevance"] = {"accepted": True, "score": 90, "reason": "cricket stadium spectators"}
     allowed, dropped = relevant_candidates(found, scene, "cricket stadium crowd")
     assert [c["external_id"] for c in allowed] == ["2"]
     assert [c["external_id"] for c in dropped] == ["1"]

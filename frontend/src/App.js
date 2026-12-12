@@ -23,8 +23,8 @@ class ErrorBoundary extends React.Component {
     if (this.state.hasError) {
       return (
         <div className="min-h-screen bg-[var(--ff-bg)] text-[var(--ff-text-muted)] flex flex-col items-center justify-center p-8 font-mono text-sm">
-          <h2 className="text-red-400 text-lg mb-2">Something went wrong</h2>
-          <p className="text-zinc-500 text-xs max-w-md text-center mb-4">{String(this.state.error?.message || this.state.error || "Unknown error")}</p>
+          <h2 className="text-[var(--ff-error)] text-lg mb-2">Something went wrong</h2>
+          <p className="text-[var(--ff-text-dim)] text-xs max-w-md text-center mb-4">{String(this.state.error?.message || this.state.error || "Unknown error")}</p>
           <button onClick={() => this.setState({ hasError: false, error: null })} className="border border-[var(--ff-border)] text-[var(--ff-text)] px-4 py-1 text-xs hover:border-[var(--ff-primary)] hover:text-[var(--ff-primary)]">Try again</button>
         </div>
       );
@@ -50,6 +50,7 @@ import PublicSharePage from "@/pages/PublicSharePage";
 import ForgotPasswordPage from "@/pages/ForgotPasswordPage";
 import ResetPasswordPage from "@/pages/ResetPasswordPage";
 import PricingPage from "@/pages/PricingPage";
+import BillingSuccessPage from "@/pages/BillingSuccessPage";
 import AutomationPage from "@/pages/AutomationPage";
 import PHPage from "@/pages/PHPage";
 import PrivacyPage from "@/pages/PrivacyPage";
@@ -157,6 +158,7 @@ export default function App() {
             <Route path="/app/admin/users" element={<Protected adminOnly><AdminUsersPage /></Protected>} />
             <Route path="/app/admin/diagnostics" element={<Protected adminOnly><AdminDiagnosticsPage /></Protected>} />
             <Route path="/pricing" element={<PricingPage />} />
+            <Route path="/billing/success" element={<BillingSuccessPage />} />
             <Route path="/app/pricing" element={<Protected><PricingPage /></Protected>} />
             <Route path="/app/automation" element={<Protected><AutomationPage /></Protected>} />
             <Route path="/billing" element={<Navigate to="/app/billing" replace />} />

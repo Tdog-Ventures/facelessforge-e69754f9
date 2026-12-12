@@ -1,7 +1,7 @@
 import { formatApiError } from "./api";
 
 export const MIN_MANUAL_WORDS = 20;
-export const MAX_SCRIPT_CHARS = 20000;
+export const MAX_SCRIPT_CHARS = 60000;
 export const WORDS_PER_SECOND = 2.5;
 
 export function countWords(text) {

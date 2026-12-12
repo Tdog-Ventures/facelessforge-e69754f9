@@ -42,7 +42,7 @@ export default function AnalyticsPage() {
           <Stat label="Projects" value={a.total_projects} />
           <Stat label="Completed" value={a.completed} color="var(--ff-success)" />
           <Stat label="Avg quality" value={Math.round(a.average_quality_score)} unit="/100" color="var(--ff-accent-2)" />
-          <Stat label="Total cost" value={`$${a.total_estimated_cost.toFixed(2)}`} color="var(--ff-warning)" />
+          <Stat label="Total cost" value={`${a.total_estimated_cost.toFixed(1)} credits`} color="var(--ff-warning)" />
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">

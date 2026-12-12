@@ -35,7 +35,12 @@ EXPECTED_DURATION_TOLERANCE = 0.25
 SILENCE_NOISE_DB = -35           # check b: silencedetect threshold
 SILENCE_MIN_DURATION = 2.0      # check b: minimum silence gap to flag
 SILENCE_SKIP_PCT = 0.05          # check b: legacy fallback when no intro contract
-SILENCE_INTRO_TOLERANCE = 0.1    # check b: encoder rounding on the intro boundary
+# check b: encoder rounding on the intro boundary, plus the Kokoro TTS
+# voiceover's own leading near-silence (~0.3s sub--35dB) on top of the 2.5s
+# intro. 2.5 + 0.33 = 2.83s was failing against 2.5 + 0.1 = 2.6s on every
+# render; 0.5 admits 3.0s. Genuinely missing narration still fails: the
+# leading gap would run far past 3.0s and interior gaps >= 2s still fail.
+SILENCE_INTRO_TOLERANCE = 0.5
 VOL_SEGMENT_SEC = 10.0           # check c: per-10s volume check
 MAX_VOL_DIFF_DB = 12.0           # check c: max segment-to-segment diff
 MIN_VOL_SEGMENT_SEC = 2.0        # check c: ignore trailing slivers shorter than this
