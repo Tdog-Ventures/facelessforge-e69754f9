@@ -35,23 +35,23 @@ class ErrorBoundary extends React.Component {
 import LandingPage from "@/pages/LandingPage";
 import LoginPage from "@/pages/LoginPage";
 import RegisterPage from "@/pages/RegisterPage";
-import DashboardPage from "@/pages/DashboardPage";
+const DashboardPage = React.lazy(() => import("@/pages/DashboardPage"));
 import AppShell from "@/components/AppShell";
-import ClientDashboard from "@/components/ClientDashboard";
-import ProjectsPage from "@/pages/ProjectsPage";
-import CreateProjectPage from "@/pages/CreateProjectPage";
-import ProjectDetailPage from "@/pages/ProjectDetailPage";
-import AnalyticsPage from "@/pages/AnalyticsPage";
-import SettingsPage from "@/pages/SettingsPage";
-import AssetLibraryPage from "@/pages/AssetLibraryPage";
-import AdminUsersPage from "@/pages/AdminUsersPage";
-import AdminDiagnosticsPage from "@/pages/AdminDiagnosticsPage";
+const ClientDashboard = React.lazy(() => import("@/components/ClientDashboard"));
+const ProjectsPage = React.lazy(() => import("@/pages/ProjectsPage"));
+const CreateProjectPage = React.lazy(() => import("@/pages/CreateProjectPage"));
+const ProjectDetailPage = React.lazy(() => import("@/pages/ProjectDetailPage"));
+const AnalyticsPage = React.lazy(() => import("@/pages/AnalyticsPage"));
+const SettingsPage = React.lazy(() => import("@/pages/SettingsPage"));
+const AssetLibraryPage = React.lazy(() => import("@/pages/AssetLibraryPage"));
+const AdminUsersPage = React.lazy(() => import("@/pages/AdminUsersPage"));
+const AdminDiagnosticsPage = React.lazy(() => import("@/pages/AdminDiagnosticsPage"));
 import PublicSharePage from "@/pages/PublicSharePage";
 import ForgotPasswordPage from "@/pages/ForgotPasswordPage";
 import ResetPasswordPage from "@/pages/ResetPasswordPage";
 import PricingPage from "@/pages/PricingPage";
-import BillingSuccessPage from "@/pages/BillingSuccessPage";
-import AutomationPage from "@/pages/AutomationPage";
+const BillingSuccessPage = React.lazy(() => import("@/pages/BillingSuccessPage"));
+const AutomationPage = React.lazy(() => import("@/pages/AutomationPage"));
 import PHPage from "@/pages/PHPage";
 import PrivacyPage from "@/pages/PrivacyPage";
 import TermsPage from "@/pages/TermsPage";
@@ -135,6 +135,7 @@ export default function App() {
             <BrowserRouter>
             <ProductHuntRedirect />
             <ErrorBoundary>
+            <React.Suspense fallback={<div className="min-h-screen bg-[var(--ff-bg)]" />}>
             <Routes>
             <Route path="/" element={<LandingPage />} />
             <Route path="/ph" element={<PHPage />} />
@@ -166,6 +167,7 @@ export default function App() {
 
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
+            </React.Suspense>
           </ErrorBoundary>
           <Toaster
             position="top-right"

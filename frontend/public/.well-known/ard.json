@@ -1,0 +1,7 @@
+{
+  "name": "FacelessForge",
+  "description": "Turn an idea into a YouTube-ready faceless video: script, scenes, voiceover, footage, captions, thumbnail and rendered video.",
+  "url": "https://facelessforge.ethinx.solutions/",
+  "llms_txt": "https://facelessforge.ethinx.solutions/llms.txt",
+  "robots_txt": "https://facelessforge.ethinx.solutions/robots.txt"
+}

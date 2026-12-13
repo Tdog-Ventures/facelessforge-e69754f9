@@ -1,0 +1,15 @@
+# FacelessForge
+
+> FacelessForge turns an idea into a YouTube-ready faceless video: script, scenes, AI voiceover, licensed stock and archival footage, captions, thumbnail, title and description, and a rendered video ready to upload. No filming required.
+
+## Product
+
+- [FacelessForge home](https://facelessforge.ethinx.solutions/): product overview and start a free trial
+- [Pricing](https://facelessforge.ethinx.solutions/pricing): Basic A$29/mo, Pro A$85/mo, Advanced A$299/mo; 7-day trial, card required; single explainer A$9
+- [Privacy](https://facelessforge.ethinx.solutions/privacy): privacy policy
+- [Terms](https://facelessforge.ethinx.solutions/terms): terms of service
+
+## Notes for agents
+
+- The app at /app requires an account; do not crawl authenticated routes.
+- Pricing on the pricing page is authoritative.

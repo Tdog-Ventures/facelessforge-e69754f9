@@ -22,7 +22,7 @@ export default function LoginPage() {
   };
 
   return (
-    <div className="min-h-screen ff-grid bg-[var(--ff-surface)] text-[var(--ff-text)] flex items-center justify-center px-6">
+    <main className="min-h-screen ff-grid bg-[var(--ff-surface)] text-[var(--ff-text)] flex items-center justify-center px-6">
       <div className="w-full max-w-md">
         <div className="mb-10 text-center">
           <div className="inline-flex items-center gap-3 mb-6">
@@ -44,9 +44,9 @@ export default function LoginPage() {
 
         <form onSubmit={submit} data-testid="login-form" className={`border border-[var(--ff-border)] bg-[var(--ff-surface)] p-7 rounded-sm space-y-5 ${error ? "ff-shake" : ""}`}>
           <div className="space-y-2">
-            <label className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)]">Email</label>
+            <label htmlFor="login-email" className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)]">Email</label>
             <input
-              data-testid="login-email"
+              id="login-email" data-testid="login-email"
               type="email"
               required
               value={email}
@@ -56,14 +56,14 @@ export default function LoginPage() {
             />
           </div>
           <div className="space-y-2">
-            <label className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)] flex items-center justify-between">
+            <label htmlFor="login-password" className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)] flex items-center justify-between">
               <span>Password</span>
               <Link to="/forgot-password" data-testid="login-forgot-link" className="normal-case tracking-normal text-[var(--ff-text-muted)] hover:text-[var(--ff-accent)] transition-colors">
                 Forgot?
               </Link>
             </label>
             <input
-              data-testid="login-password"
+              id="login-password" data-testid="login-password"
               type="password"
               required
               value={password}
@@ -98,6 +98,6 @@ export default function LoginPage() {
 
         </form>
       </div>
-    </div>
+    </main>
   );
 }

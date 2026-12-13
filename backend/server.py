@@ -103,7 +103,9 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         response.headers.setdefault(
             "Content-Security-Policy",
             "default-src 'self'; img-src 'self' data: https:; media-src 'self' https: blob:; "
-            "style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self' data:; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "script-src 'self' https://static.cloudflareinsights.com; "
+            "font-src 'self' data: https://fonts.gstatic.com; "
             "connect-src 'self' https:; frame-ancestors 'none'; base-uri 'self'",
         )
         proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").lower()
@@ -111,6 +113,15 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
             response.headers.setdefault(
                 "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
             )
+        # Cache: content-hashed build assets and hero media are immutable;
+        # the SPA shell must revalidate so deploys land immediately.
+        path = request.url.path
+        if path.startswith("/static/") or path in ("/hero-render.mp4", "/hero-glitch.mp4", "/hero-poster.jpg", "/fallback-thumb.png"):
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        elif path in ("/", "/index.html") or path.startswith("/app"):
+            response.headers["Cache-Control"] = "no-cache"
+        elif path in ("/robots.txt", "/llms.txt", "/.well-known/ard.json", "/theme-init.js", "/error-guard.js"):
+            response.headers["Cache-Control"] = "public, max-age=3600"
         return response
 
 
