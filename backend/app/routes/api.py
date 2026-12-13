@@ -815,8 +815,12 @@ async def update_project(project_id: str, body: ProjectUpdate, user=Depends(get_
     project = await db.projects.find_one({"id": project_id}, {"_id": 0})
     _ensure_project_access(project, user, write=True)
     patch = {k: v for k, v in body.model_dump(exclude_unset=True).items() if v is not None}
-    if "target_duration" in patch and not (5 <= int(patch["target_duration"]) <= 3600):
-        raise HTTPException(status_code=422, detail="Target duration must be 5..3600s")
+    if "target_duration" in patch:
+        _td = int(patch["target_duration"])
+        if _td > 1800:
+            raise HTTPException(status_code=422, detail="Videos are capped at 30 minutes for now")
+        if _td < 30:
+            raise HTTPException(status_code=422, detail="Videos need to be at least 30 seconds")
     commercial_fields = {"production_mode", "client_name", "structured_brief", "verified_cta"}
 
     def _mode_lock_conflict() -> HTTPException:
@@ -5611,7 +5615,9 @@ async def _enforce_cost_limit(db, user):
     """Pause generation at the monthly AI cost limit with a clear error."""
     from ..cost_telemetry import month_spend_usd, month_window, set_context
     s = await _settings_for(db, user["id"])
-    set_context(user_id=user["id"], preferred_provider=s.get("preferred_provider"))
+    from ..byok import decrypted_keys as _byok_keys
+    set_context(user_id=user["id"], preferred_provider=s.get("preferred_provider"),
+                provider_keys=_byok_keys(s.get("provider_keys")))
     limit = float(s.get("cost_limit_monthly") or 0)
     if limit > 0:
         spend = await month_spend_usd(db, user["id"])
@@ -5635,6 +5641,9 @@ async def get_settings(user=Depends(get_current_user)):
     from ..generation import provider_status
     _start, reset = month_window()
     out = _ser(s)
+    out.pop("provider_keys", None)  # ciphertext never leaves the server
+    from ..byok import masked_view as _byok_view
+    out["provider_keys"] = _byok_view(s.get("provider_keys"))
     out["month_spend_usd"] = await month_spend_usd(db, user["id"])
     out["cost_reset_date"] = reset.date().isoformat()
     providers = provider_status()
@@ -5659,7 +5668,62 @@ async def update_settings(body: ProviderSettingsUpdate, user=Depends(get_current
         upsert=True,
     )
     s = await db.provider_settings.find_one({"user_id": user["id"]}, {"_id": 0})
-    return _ser(s)
+    out = _ser(s)
+    out.pop("provider_keys", None)
+    from ..byok import masked_view as _byok_view
+    out["provider_keys"] = _byok_view(s.get("provider_keys"))
+    return out
+
+
+class ProviderKeyBody(BaseModel):
+    api_key: str = Field(min_length=8, max_length=512)
+
+
+@router.put("/settings/provider-keys/{provider}")
+async def save_provider_key(provider: str, body: ProviderKeyBody, user=Depends(get_current_user)):
+    from ..byok import KEY_PROVIDERS, encrypt_key, suffix_of
+    provider = (provider or "").strip().lower()
+    if provider not in KEY_PROVIDERS:
+        raise HTTPException(status_code=422, detail="That provider does not take an API key.")
+    ct = encrypt_key(body.api_key)
+    if ct is None:
+        raise HTTPException(status_code=503, detail="Key storage is not available right now.")
+    db = get_db()
+    await _settings_for(db, user["id"])
+    await db.provider_settings.update_one(
+        {"user_id": user["id"]},
+        {"$set": {f"provider_keys.{provider}": {"ciphertext": ct, "suffix": suffix_of(body.api_key), "updated_at": _now()},
+                  "updated_at": _now()}},
+    )
+    return {"provider": provider, "saved": True, "suffix": suffix_of(body.api_key)}
+
+
+@router.delete("/settings/provider-keys/{provider}")
+async def remove_provider_key(provider: str, user=Depends(get_current_user)):
+    from ..byok import KEY_PROVIDERS
+    provider = (provider or "").strip().lower()
+    if provider not in KEY_PROVIDERS:
+        raise HTTPException(status_code=422, detail="That provider does not take an API key.")
+    db = get_db()
+    await db.provider_settings.update_one(
+        {"user_id": user["id"]},
+        {"$unset": {f"provider_keys.{provider}": ""}, "$set": {"updated_at": _now()}},
+    )
+    return {"provider": provider, "saved": False}
+
+
+@router.post("/settings/provider-keys/{provider}/test")
+async def test_provider_key_endpoint(provider: str, user=Depends(get_current_user)):
+    from ..byok import PROVIDERS, decrypted_keys
+    from ..generation import test_provider_key
+    provider = (provider or "").strip().lower()
+    if provider not in PROVIDERS:
+        raise HTTPException(status_code=422, detail="Unknown provider.")
+    db = get_db()
+    s = await _settings_for(db, user["id"])
+    keys = decrypted_keys(s.get("provider_keys"))
+    result = await test_provider_key(provider, key_override=keys.get(provider))
+    return {"provider": provider, **result}
 
 
 # ============================ ADMIN USERS ============================

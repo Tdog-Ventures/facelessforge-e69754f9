@@ -1,7 +1,7 @@
 """Pydantic models for request/response schemas."""
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Literal
-from pydantic import BaseModel, EmailStr, Field, ConfigDict, model_validator
+from pydantic import field_validator, BaseModel, EmailStr, Field, ConfigDict, model_validator
 # ---------- Auth ----------
 class RegisterRequest(BaseModel):
     name: str = Field(min_length=1, max_length=80)
@@ -64,6 +64,15 @@ class ProjectCreate(BaseModel):
     script_text: Optional[str] = Field(default=None, max_length=60000)
     tone: str = Field(min_length=1, max_length=80)
     target_duration: int = Field(ge=5, le=3600)
+
+    @field_validator("target_duration")
+    @classmethod
+    def _cap_duration(cls, v):
+        if v > 1800:
+            raise ValueError("Videos are capped at 30 minutes for now")
+        if v < 30:
+            raise ValueError("Videos need to be at least 30 seconds")
+        return v
     voice_style: Optional[str] = "neutral male narrator"
     voice_id: Optional[str] = None
     visual_style: Optional[str] = "cinematic b-roll"
@@ -240,6 +249,15 @@ class ProviderSettingsUpdate(BaseModel):
     default_visual_style: Optional[str] = None
     default_voice: Optional[str] = None
     default_duration: Optional[int] = Field(default=None, ge=5, le=3600)
+
+    @field_validator("default_duration")
+    @classmethod
+    def _cap_default_duration(cls, v):
+        if v is not None and v > 1800:
+            raise ValueError("Videos are capped at 30 minutes for now")
+        if v is not None and v < 30:
+            raise ValueError("Videos need to be at least 30 seconds")
+        return v
     default_aspect_ratio: Optional[Literal["9:16", "1:1", "16:9"]] = None
     cost_limit_monthly: Optional[float] = Field(default=None, ge=0)
     preferred_provider: Optional[str] = None

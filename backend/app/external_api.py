@@ -65,7 +65,7 @@ class ExternalRenderRequest(BaseModel):
     niche: Optional[str] = Field(default=None, max_length=120)
     audience: Optional[str] = Field(default=None, max_length=200)
     tone: Optional[str] = Field(default=None, max_length=80)
-    target_duration: Optional[int] = Field(default=None, ge=5, le=3600)
+    target_duration: Optional[int] = Field(default=None, ge=5, le=1800)
     auto_upload: bool = False
     resume_project_id: Optional[str] = Field(default=None, min_length=8, max_length=64)
 
@@ -321,13 +321,13 @@ async def _prepare_external_render(
             (float(s.end_time or ((s.start_time or 0) + (s.duration or 6))) for s in body.scene_breakdown),
             default=180.0,
         )
-        target_duration = int(max(5, min(3600, round(last_end))))
+        target_duration = int(max(5, min(1800, round(last_end))))
     else:
         # Duration from actual script length; no 50-word floor or a short
         # script would be padded to an over-long 20s target and then
         # auto-corrected only by the render-side duration autofit.
         words = len(body.script.split())
-        target_duration = int(max(5, min(3600, round(words / 2.5))))
+        target_duration = int(max(5, min(1800, round(words / 2.5))))
 
     project_id = body.resume_project_id or str(uuid.uuid4())
     existing = await _find_resumable_external_draft(db, body, user) if body.resume_project_id else None

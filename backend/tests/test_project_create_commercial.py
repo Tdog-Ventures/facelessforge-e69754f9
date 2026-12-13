@@ -160,9 +160,16 @@ def test_project_update_allows_short_duration_and_validates_mode_change(monkeypa
     user = {"id": "u1", "role": "user"}
 
     updated = asyncio.run(api_routes.update_project(
-        "p1", ProjectUpdate(target_duration=5), user,
+        "p1", ProjectUpdate(target_duration=45), user,
     ))
-    assert updated["target_duration"] == 5
+    assert updated["target_duration"] == 45
+
+    with pytest.raises(HTTPException) as cap_exc:
+        asyncio.run(api_routes.update_project(
+            "p1", ProjectUpdate(target_duration=1801), user,
+        ))
+    assert cap_exc.value.status_code == 422
+    assert "30 minutes" in str(cap_exc.value.detail)
     raw = db.projects.docs[0]
     assert raw["render_lease_holder"] is None, "lease must be released"
     assert "render_lease_fence" in raw

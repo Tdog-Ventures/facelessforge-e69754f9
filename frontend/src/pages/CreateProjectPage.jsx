@@ -157,7 +157,8 @@ export default function CreateProjectPage() {
     }
     if (!form.tone) e.tone = "Pick a tone";
     const d = Number(form.target_duration);
-    if (!(d >= 5 && d <= 3600)) e.target_duration = "5–3600 seconds";
+    if (d > 1800) e.target_duration = "Videos are capped at 30 minutes for now";
+    else if (!(d >= 30)) e.target_duration = "Videos need to be at least 30 seconds";
     if (isCommercial) {
       if (!form.client_name.trim()) e.client_name = "Client name is required";
       for (const key of ["service", "offer", "audience", "location"]) {
@@ -497,7 +498,7 @@ export default function CreateProjectPage() {
                 ))}
               </div>
             </Field>
-            <Field label="Target duration (seconds)" name="target_duration" controlId="field-input-target_duration" hint="5 – 3600 · total video length (includes ~2.5s intro; narration budget shown on the project, editable later)" errors={errors}>
+            <Field label="Target duration (seconds)" name="target_duration" controlId="field-input-target_duration" hint="Pick a preset or type your own, in seconds (30–1800) · total video length (includes ~2.5s intro; narration budget shown on the project, editable later)" errors={errors}>
               <div className="flex flex-wrap items-center gap-3">
                 <input
                   id="field-input-target_duration"

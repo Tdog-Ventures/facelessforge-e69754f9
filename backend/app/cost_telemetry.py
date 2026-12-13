@@ -25,7 +25,7 @@ logger = logging.getLogger("facelessforge.cost_telemetry")
 _CTX: contextvars.ContextVar[dict] = contextvars.ContextVar("ff_cost_ctx", default={})
 
 
-def set_context(*, project_id=None, scene_id=None, op_id=None, job_id=None, user_id=None, preferred_provider=None):
+def set_context(*, project_id=None, scene_id=None, op_id=None, job_id=None, user_id=None, preferred_provider=None, provider_keys=None):
     ctx = dict(_CTX.get() or {})
     if project_id:
         ctx["project_id"] = str(project_id)
@@ -39,6 +39,8 @@ def set_context(*, project_id=None, scene_id=None, op_id=None, job_id=None, user
         ctx["user_id"] = str(user_id)
     if preferred_provider:
         ctx["preferred_provider"] = str(preferred_provider)
+    if provider_keys is not None:
+        ctx["provider_keys"] = dict(provider_keys)
     _CTX.set(ctx)
 
 
@@ -63,7 +65,8 @@ async def month_spend_usd(db, user_id) -> float:
     """
     start, _reset = month_window()
     owned = [p["id"] async for p in db.projects.find({"user_id": user_id}, {"id": 1})]
-    query = {"ts": {"$gte": start}, "$or": [{"user_id": user_id}, {"project_id": {"$in": owned}}]}
+    # BYOK spend is the user's own money — never counts against EthinX limits.
+    query = {"ts": {"$gte": start}, "byok": {"$ne": True}, "$or": [{"user_id": user_id}, {"project_id": {"$in": owned}}]}
     total = 0.0
     async for ev in db.cost_events.find(query, {"cost_usd": 1}):
         try:
@@ -88,6 +91,8 @@ PROVIDER_RATES_USD_PER_1M = {
     "anthropic": (3.00, 15.00),
     "gemini": (0.30, 2.50),
     "kimi": (0.60, 2.50),
+    "openai": (0.15, 0.60),
+    "groq": (0.59, 0.79),
     "ollama": (0.0, 0.0),
 }
 
@@ -102,6 +107,10 @@ def _provider_for_model(model) -> str:
         return "kimi"
     if m.startswith("deepseek"):
         return "deepseek"
+    if m.startswith(("gpt", "openai")):
+        return "openai"
+    if m.startswith(("llama", "groq", "mixtral")):
+        return "groq"
     return "gemini"
 
 
@@ -154,7 +163,7 @@ def _usage_counts(response):
 
 async def record_model_call(*, call_kind: str, model: str, response=None,
                             latency_ms=None, verdict=None, source=None,
-                            input_tokens=None, output_tokens=None, provider=None):
+                            input_tokens=None, output_tokens=None, provider=None, byok=False):
     """Record one paid model call. Fail-open."""
     try:
         if response is not None and input_tokens is None and output_tokens is None:
@@ -182,6 +191,7 @@ async def record_model_call(*, call_kind: str, model: str, response=None,
             "cost_usd": round(usd, 8),
             "cost_aud": round(aud, 8),
             "estimated": estimated,
+            "byok": bool(byok),
         }
         ctx["spend_usd"] = float(ctx.get("spend_usd") or 0.0) + usd
         ctx["spend_input_tokens"] = int(ctx.get("spend_input_tokens") or 0) + int(input_tokens or 0)

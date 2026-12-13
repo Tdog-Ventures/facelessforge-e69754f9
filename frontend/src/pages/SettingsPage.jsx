@@ -7,15 +7,38 @@ import TopBar from "../components/TopBar";
 import { api, formatApiError } from "../lib/api";
 import { TONES, VOICES, VISUAL_STYLES, ASPECTS, DURATIONS, fmtDur } from "../lib/createOptions";
 
+const PROVIDERS = [
+  { id: "deepseek", label: "DeepSeek", needsKey: true },
+  { id: "anthropic", label: "Anthropic (Claude)", needsKey: true },
+  { id: "gemini", label: "Google Gemini", needsKey: true },
+  { id: "openai", label: "OpenAI", needsKey: true },
+  { id: "groq", label: "Groq", needsKey: true },
+  { id: "ollama", label: "Local model (Ollama)", needsKey: false },
+];
+
+const normProvider = (v) => {
+  const s = String(v || "deepseek").toLowerCase();
+  if (s.startsWith("anthropic") || s.startsWith("claude")) return "anthropic";
+  if (s.startsWith("gemini") || s.startsWith("google")) return "gemini";
+  if (s.startsWith("openai") || s.startsWith("gpt")) return "openai";
+  if (s.startsWith("groq")) return "groq";
+  if (s.startsWith("ollama") || s.startsWith("local")) return "ollama";
+  return "deepseek";
+};
+
 export default function SettingsPage() {
   const [settings, setSettings] = useState(null);
   const [billing, setBilling] = useState(null);
   const [saving, setSaving] = useState(false);
+  const [keyDrafts, setKeyDrafts] = useState({});
+  const [keyBusy, setKeyBusy] = useState({});
+  const [keyResults, setKeyResults] = useState({});
 
   useEffect(() => {
     (async () => {
       try {
         const { data } = await api.get("/settings");
+        data.preferred_provider = normProvider(data.preferred_provider);
         setSettings(data);
       } catch {/* ignore */}
       try {
@@ -26,6 +49,11 @@ export default function SettingsPage() {
   }, []);
 
   const save = async () => {
+    const dur = Number(settings.default_duration);
+    if (!(dur >= 30 && dur <= 1800)) {
+      toast.error(dur > 1800 ? "Videos are capped at 30 minutes for now" : "Videos need to be at least 30 seconds");
+      return;
+    }
     setSaving(true);
     try {
       const { data } = await api.patch("/settings", {
@@ -35,15 +63,60 @@ export default function SettingsPage() {
         default_duration: Number(settings.default_duration),
         default_aspect_ratio: settings.default_aspect_ratio,
         cost_limit_monthly: Number(settings.cost_limit_monthly),
-        preferred_provider: settings.preferred_provider,
+        preferred_provider: normProvider(settings.preferred_provider),
       });
-      setSettings(data);
+      data.preferred_provider = normProvider(data.preferred_provider);
+      setSettings({ ...settings, ...data });
       toast.success("Settings saved");
     } catch (err) {
       toast.error("Save failed", { description: formatApiError(err.response?.data?.detail) || err.message });
     } finally {
       setSaving(false);
     }
+  };
+
+  const refreshKeys = async () => {
+    try {
+      const { data } = await api.get("/settings");
+      setSettings((prev) => ({ ...prev, provider_keys: data.provider_keys }));
+    } catch { /* keep current view */ }
+  };
+
+  const saveKey = async (pid) => {
+    const val = (keyDrafts[pid] || "").trim();
+    if (val.length < 8) { toast.error("Paste the full key first"); return; }
+    setKeyBusy((b) => ({ ...b, [pid]: "save" }));
+    try {
+      await api.put(`/settings/provider-keys/${pid}`, { api_key: val });
+      setKeyDrafts((d) => ({ ...d, [pid]: "" }));
+      setKeyResults((r) => ({ ...r, [pid]: null }));
+      await refreshKeys();
+      toast.success("Key saved");
+    } catch (err) {
+      toast.error("Could not save key", { description: formatApiError(err.response?.data?.detail) || err.message });
+    } finally { setKeyBusy((b) => ({ ...b, [pid]: null })); }
+  };
+
+  const removeKey = async (pid) => {
+    setKeyBusy((b) => ({ ...b, [pid]: "remove" }));
+    try {
+      await api.delete(`/settings/provider-keys/${pid}`);
+      setKeyResults((r) => ({ ...r, [pid]: null }));
+      await refreshKeys();
+      toast.success("Key removed");
+    } catch (err) {
+      toast.error("Could not remove key", { description: formatApiError(err.response?.data?.detail) || err.message });
+    } finally { setKeyBusy((b) => ({ ...b, [pid]: null })); }
+  };
+
+  const testKey = async (pid) => {
+    setKeyBusy((b) => ({ ...b, [pid]: "test" }));
+    try {
+      const { data } = await api.post(`/settings/provider-keys/${pid}/test`);
+      setKeyResults((r) => ({ ...r, [pid]: data }));
+    } catch (err) {
+      setKeyResults((r) => ({ ...r, [pid]: { ok: false, message: formatApiError(err.response?.data?.detail) || "Test failed." } }));
+    } finally { setKeyBusy((b) => ({ ...b, [pid]: null })); }
   };
 
   if (!settings) {
@@ -97,23 +170,69 @@ export default function SettingsPage() {
             <L>Preferred provider</L>
             <select
               data-testid="setting-provider"
-              value={settings.preferred_provider}
+              value={normProvider(settings.preferred_provider)}
               onChange={(e) => setSettings({ ...settings, preferred_provider: e.target.value })}
               className={inp + " font-mono uppercase text-xs"}
             >
-              <option value="deepseek/deepseek-chat">deepseek / deepseek-chat</option>
-              <option value="anthropic/claude-sonnet-4-5-20250929">anthropic / claude-sonnet-4.5</option>
-              <option value="gemini/gemini-3-flash-preview">gemini / 3-flash-preview</option>
+              {PROVIDERS.map((p) => (<option key={p.id} value={p.id}>{p.label}</option>))}
             </select>
             <p className="font-mono text-[10px] text-[var(--ff-text-dim)] mt-2">
-              Generation runs on EthinX's server keys. A free local model is tried first when available, then your preferred provider, then the other providers in turn. If every provider fails, generation stops with an error — it never silently substitutes a template script.
+              If every provider fails, generation stops with an error — it never substitutes a template script.
             </p>
-            <div className="mt-3 space-y-1" data-testid="provider-status">
-              {(settings.providers || []).map((p) => (
-                <p key={p.id} className="font-mono text-[10px] text-[var(--ff-text-dim)]">
-                  {p.label} ({p.model || "no model set"}): {p.configured ? "key configured" : "not configured"}{p.last_success_at ? " · last worked " + new Date(p.last_success_at).toLocaleString("en-AU") : " · no successful call recorded"}
-                </p>
-              ))}
+            <div className="mt-4 space-y-3" data-testid="provider-keys">
+              <L>Your own API keys (optional)</L>
+              <p className="font-mono text-[10px] text-[var(--ff-text-dim)] -mt-2">
+                Add your own key and that provider runs on your account instead of EthinX's. Leave blank to use the server key.
+              </p>
+              {PROVIDERS.map((p) => {
+                const saved = settings.provider_keys?.[p.id]?.saved;
+                const suffix = settings.provider_keys?.[p.id]?.suffix;
+                const busy = keyBusy[p.id];
+                const result = keyResults[p.id];
+                return (
+                  <div key={p.id} className="border border-[var(--ff-border)] rounded-sm p-3" data-testid={`provider-key-${p.id}`}>
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="text-sm text-[var(--ff-text)]">{p.label}</span>
+                      {p.needsKey && saved && (
+                        <span className="font-mono text-[10px] text-[var(--ff-accent)]" data-testid={`key-saved-${p.id}`}>Your key saved{suffix ? ` ····${suffix}` : ""}</span>
+                      )}
+                      {!p.needsKey && <span className="font-mono text-[10px] text-[var(--ff-text-dim)]">Runs on the server — no key needed</span>}
+                    </div>
+                    {p.needsKey && (
+                      <input
+                        type="password"
+                        autoComplete="off"
+                        data-testid={`key-input-${p.id}`}
+                        placeholder={saved ? "Paste a new key to replace" : "Paste your API key"}
+                        value={keyDrafts[p.id] || ""}
+                        onChange={(e) => setKeyDrafts((d) => ({ ...d, [p.id]: e.target.value }))}
+                        className={inp + " font-mono mt-2"}
+                      />
+                    )}
+                    <div className="flex gap-2 mt-2 flex-wrap">
+                      {p.needsKey && (
+                        <button type="button" data-testid={`key-save-${p.id}`} disabled={!!busy} onClick={() => saveKey(p.id)}
+                          className="font-mono text-[10px] px-2 py-1 rounded-sm uppercase tracking-widest ff-pill disabled:opacity-60">
+                          {busy === "save" ? "Saving…" : saved ? "Replace key" : "Save key"}
+                        </button>
+                      )}
+                      <button type="button" data-testid={`key-test-${p.id}`} disabled={!!busy} onClick={() => testKey(p.id)}
+                        className="font-mono text-[10px] px-2 py-1 rounded-sm uppercase tracking-widest ff-pill disabled:opacity-60">
+                        {busy === "test" ? "Testing…" : "Test key"}
+                      </button>
+                      {p.needsKey && saved && (
+                        <button type="button" data-testid={`key-remove-${p.id}`} disabled={!!busy} onClick={() => removeKey(p.id)}
+                          className="font-mono text-[10px] px-2 py-1 rounded-sm uppercase tracking-widest ff-pill disabled:opacity-60">
+                          {busy === "remove" ? "Removing…" : "Remove"}
+                        </button>
+                      )}
+                    </div>
+                    {result && (
+                      <p className={`font-mono text-[10px] mt-2 ${result.ok ? "text-[var(--ff-accent)]" : "text-red-400"}`} data-testid={`key-result-${p.id}`}>{result.message}</p>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
           <div>
@@ -162,8 +281,12 @@ export default function SettingsPage() {
             </div>
             <div>
               <L>Default duration (seconds)</L>
-              <input data-testid="setting-duration" type="number" min="5" max="3600" value={settings.default_duration}
+              <input data-testid="setting-duration" type="number" min="30" max="1800" value={settings.default_duration}
                 onChange={(e) => setSettings({ ...settings, default_duration: e.target.value })} className={inp + " font-mono"} />
+              <p className="font-mono text-[10px] text-[var(--ff-text-dim)] mt-1">Pick a preset or type your own, in seconds (30–1800).</p>
+              {Number(settings.default_duration) > 1800 && (
+                <p className="font-mono text-[10px] text-red-400 mt-1">Videos are capped at 30 minutes for now.</p>
+              )}
               <div className="flex flex-wrap gap-2 mt-2">
                 {DURATIONS.map((d) => (
                   <button key={d} type="button" data-testid={`setting-duration-${d}`}
