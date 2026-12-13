@@ -980,7 +980,6 @@ def _coerce_scenes(scenes: list) -> list[dict]:
             "duration": float(s.get("duration") or 0),
             "narration_text": narration,
             "visual_direction": str(s.get("visual_direction") or ""),
-            "visual_style_params": visual_style_params(project.get("visual_style")),
             # Word-boundary cut at 80 chars — never mid-word, never a
             # hard [:120] slice that mangles the phrase.
             "caption_text": truncate_words(caption, 80),
@@ -1199,6 +1198,8 @@ async def generate_scene_plan(project: dict, script: dict) -> list[dict]:
     result = await _llm_json(SCENE_SYSTEM, user, f"scenes-{project.get('id', uuid.uuid4())}")
     if result and isinstance(result.get("scenes"), list):
         coerced = _coerce_scenes(result["scenes"])
+        for _sc in coerced:
+            _sc["visual_style_params"] = visual_style_params(project.get("visual_style"))
         if coerced:
             # Enforce semantic count, then discard every model-supplied timestamp.
             if len(coerced) != scene_count:
