@@ -88,6 +88,12 @@ class ProjectCreate(BaseModel):
         # link, the page supplies the subject and these become optional.
         if self.source_url and self.source_url.strip():
             return self
+        if self.script_text and self.script_text.strip():
+            # Paste-your-own-script: the script is the subject; niche/topic
+            # become optional (name still required below).
+            if len(self.name.strip()) < 1:
+                raise ValueError("Name is required")
+            return self
         if len(self.name.strip()) < 1:
             raise ValueError("Name is required")
         if len(self.niche.strip()) < 3:

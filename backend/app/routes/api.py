@@ -529,8 +529,10 @@ async def create_project(body: ProjectCreate, user=Depends(get_current_user)):
         source_excerpt = page["text"][:1200]
     # Create-overhaul: resolve expressive voice choice to a real ElevenLabs
     # voice id, normalise goal/CTA casing, stamp visual-style parameters.
-    from ..tts import resolve_voice_choice as _resolve_voice
-    _voice_id, _voice_choice = _resolve_voice(body.voice_id or body.voice_style)
+    from ..tts import resolve_voice_choice as _resolve_voice, _guard_voice_id as _guard_vid
+    _voice_id, _voice_choice = _resolve_voice(body.voice_style)
+    if body.voice_id:
+        _voice_id = _guard_vid(body.voice_id.strip())
     _CTA_CANON = {"visit website": "Visit website", "subscribe": "Subscribe", "buy product": "Buy product", "join newsletter": "Join newsletter", "book call": "Book a call", "book a call": "Book a call", "watch next video": "Watch next video", "follow for more": "Follow for more"}
     _GOAL_CANON = {"grow channel to 50k subs": "Grow channel to 50k subs", "sell my product": "Sell my product", "build authority": "Build authority", "ads": "Ads", "ads + affiliate": "Ads + affiliate", "affiliate": "Affiliate", "digital product": "Digital product", "sponsorship": "Sponsorship"}
     _cta = _CTA_CANON.get(str(body.cta_goal or "").strip().lower(), body.cta_goal or "Subscribe")
