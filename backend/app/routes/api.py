@@ -5620,7 +5620,7 @@ async def _enforce_cost_limit(db, user):
             raise HTTPException(status_code=402, detail={
                 "code": "cost_limit_reached",
                 "message": (
-                    f"Monthly AI cost limit reached (${spend:.2f} of ${limit:.2f}). "
+                    f"Monthly AI cost limit reached (${spend:.4f} of ${limit:.2f}). "
                     f"Generation is paused until {reset.strftime('%d %B %Y')} or until you raise the limit in Settings."
                 ),
                 "spend_usd": spend, "limit_usd": limit,
