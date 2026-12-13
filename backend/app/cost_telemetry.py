@@ -209,7 +209,28 @@ async def record_model_call(*, call_kind: str, model: str, response=None,
         return None
 
 
-async def build_receipt(project_id: str, *, job_id=None, op_id=None) -> dict | None:
+JUDGE_QA_KINDS = ("relevance_judge", "visual_qa")
+
+
+async def judge_qa_spend_today_aud(db, project_id, *, now=None) -> float:
+    """Today's (UTC) judge+QA telemetry spend for one project, in AUD."""
+    now = now or datetime.now(timezone.utc)
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    total = 0.0
+    events = await db.cost_events.find(
+        {"project_id": str(project_id), "call_kind": {"$in": list(JUDGE_QA_KINDS)},
+         "ts": {"$gte": start}},
+        {"cost_aud": 1},
+    ).to_list(10000)
+    for ev in events:
+        try:
+            total += float(ev.get("cost_aud") or 0)
+        except (TypeError, ValueError):
+            pass
+    return round(total, 6)
+
+
+async def build_receipt(project_id: str, *, job_id=None, op_id=None, judge_budget: dict | None = None) -> dict | None:
     """Aggregate cost_events into a per-video receipt. Fail-open."""
     try:
         from .db import get_db
@@ -247,6 +268,26 @@ async def build_receipt(project_id: str, *, job_id=None, op_id=None) -> dict | N
             "total_cost_usd": round(total_usd, 8),
             "total_cost_aud": round(total_aud, 8),
         }
+        if judge_budget is not None:
+            receipt["judge_budget"] = dict(judge_budget)
+        # Per-project daily judge+QA warn (Troy, 13 Dec 2026): warn only,
+        # never a hard stop — the per-attach cap is the hard bound.
+        try:
+            from . import api_limits as _al
+            warn_threshold = float(_al.current_limits().judge_daily_warn_aud)
+        except Exception:
+            warn_threshold = 0.50
+        spend_today = await judge_qa_spend_today_aud(db, project_id)
+        receipt["judge_daily"] = {
+            "spend_aud_today": spend_today,
+            "warn_threshold_aud": warn_threshold,
+            "warn": bool(warn_threshold > 0 and spend_today >= warn_threshold),
+        }
+        if receipt["judge_daily"]["warn"]:
+            logger.warning(
+                "judge+QA daily spend warn project=%s spend_aud_today=%.4f threshold=%.2f",
+                project_id, spend_today, warn_threshold,
+            )
         await db.cost_receipts.insert_one(dict(receipt))
         return receipt
     except Exception as exc:

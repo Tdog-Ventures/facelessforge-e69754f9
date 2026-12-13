@@ -8,6 +8,7 @@ import logging
 import math
 import re
 import os
+import shutil
 import time
 import uuid
 import zipfile
@@ -531,6 +532,13 @@ async def create_project(body: ProjectCreate, user=Depends(get_current_user)):
     # voice id, normalise goal/CTA casing, stamp visual-style parameters.
     from ..tts import resolve_voice_choice as _resolve_voice, _guard_voice_id as _guard_vid
     _voice_id, _voice_choice = _resolve_voice(body.voice_style)
+    if (body.voice_style or "").strip() == "personal-clone":
+        _s = await _settings_for(db, user["id"])
+        _clone = _s.get("voice_clone") or {}
+        if _clone.get("status") == "ready" and _clone.get("voice_id"):
+            _voice_id, _voice_choice = _clone["voice_id"], "personal-clone"
+        else:
+            raise HTTPException(status_code=422, detail="Clone your voice first in Settings → Voices, then pick Your voice — personal clone.")
     if body.voice_id:
         _voice_id = _guard_vid(body.voice_id.strip())
     _CTA_CANON = {"visit website": "Visit website", "subscribe": "Subscribe", "buy product": "Buy product", "join newsletter": "Join newsletter", "book call": "Book a call", "book a call": "Book a call", "watch next video": "Watch next video", "follow for more": "Follow for more"}
@@ -1753,8 +1761,9 @@ async def upload_client_asset(
 
     scene = None
     scene_id = (scene_id or "").strip()
-    if kind in {"client_image", "client_video", "before_after"} and not scene_id:
-        raise HTTPException(status_code=422, detail="scene_id is required for client visuals")
+    # No scene_id = the project's footage pool: the clip is stored unassigned
+    # (and long videos are sliced into 10-second chunks) so it can be assigned
+    # to scenes later or picked up by auto-attach, which prefers user footage.
     if scene_id:
         scene = await db.scenes.find_one({"id": scene_id, "project_id": project_id}, {"_id": 0})
         if not scene:
@@ -1838,7 +1847,8 @@ async def upload_client_asset(
         "storage_key": saved.key,
         "preview_url": saved.preview_path or saved.url,
         "source": "client_upload",
-        "provenance": "client_upload",
+        "provenance": "user_upload",
+        "owner_user_id": user["id"],
         "mime_type": mime,
         "size_bytes": len(raw),
         "sha256": hashlib.sha256(raw).hexdigest(),
@@ -1855,6 +1865,13 @@ async def upload_client_asset(
         "updated_at": _now(),
     }
     await db.assets.insert_one(dict(doc))
+    chunks: list = []
+    if kind == "client_video" and (duration or 0) > 12:
+        try:
+            chunks = await _slice_user_video(db, project_id=project_id, parent=doc, raw=raw, ext=ext, user=user)
+        except Exception:  # noqa: BLE001 - slicing must not lose the upload itself
+            logging.getLogger("facelessforge.routes").warning("user video slicing failed asset=%s", asset_id, exc_info=True)
+            chunks = []
     project_patch = {"updated_at": _now()}
     if kind in BRAND_UPLOAD_TYPES:
         project_patch["brand_assets_supplied"] = True
@@ -1862,7 +1879,9 @@ async def upload_client_asset(
         project_patch["selected_voiceover_asset_id"] = asset_id
     if len(project_patch) > 1:
         await db.projects.update_one({"id": project_id}, {"$set": project_patch})
-    return _ser(doc)
+    out = _ser(doc)
+    out["chunks"] = chunks
+    return out
 
 
 @router.post("/projects/{project_id}/assets")
@@ -2286,6 +2305,16 @@ def _stock_scene_query(project_id: str, scene_id: str) -> dict:
     return {"project_id": project_id, "scene_id": scene_id, "asset_type": {"$in": STOCK_ASSET_TYPES}}
 
 
+SCENE_CLIP_TYPES = [*STOCK_ASSET_TYPES, "client_video", "client_image", "before_after"]
+
+
+def _scene_clip_query(project_id: str, scene_id: str) -> dict:
+    """Every clip that counts toward a scene's pacing floor, stock or the
+    user's own footage. Replacement/deletion still uses the stock-only query
+    so a stock re-run can never delete the user's uploads."""
+    return {"project_id": project_id, "scene_id": scene_id, "asset_type": {"$in": SCENE_CLIP_TYPES}}
+
+
 async def _rollback_scene_assets(db, project_id: str, committed: list, restore: list) -> None:
     """Undo a scene's partial commit: remove rows this run inserted, restore removed originals."""
     import logging
@@ -2465,7 +2494,7 @@ def _chargeable_asset_ids(committed: list[dict]) -> list[str]:
     return [str(d["id"]) for d in committed if d.get("id") and not d.get("cached")]
 
 
-async def _cache_stock_clip(db, item: dict, query: str | None) -> None:
+async def _cache_stock_clip(db, item: dict, query: str | None, project_id: str | None = None) -> None:
     """Record one fetched clip in the persistent cache. Never fails the caller."""
     source = str(item.get("source") or "pexels")
     external_id = str(item.get("external_id") or "")
@@ -2492,6 +2521,8 @@ async def _cache_stock_clip(db, item: dict, query: str | None) -> None:
             "relevance_reason": item.get("relevance_reason"),
             "probed_duration": item.get("probed_duration"),
             "file_size": item.get("file_size"),
+            "licence": item.get("licence") or item.get("license") or item.get("license_name") or item.get("license_url"),
+            "attribution": item.get("attribution_name") or item.get("photographer") or item.get("author"),
             # NOTE: `queries` is NOT in $setOnInsert: it is grown by the
             # $addToSet below, and Mongo rejects updating one path with two
             # operators in a single update.
@@ -2499,8 +2530,13 @@ async def _cache_stock_clip(db, item: dict, query: str | None) -> None:
         },
         "$set": {"last_used_at": now},
     }
+    add_to_set = {}
     if query:
-        update["$addToSet"] = {"queries": str(query)}
+        add_to_set["queries"] = str(query)
+    if project_id:
+        add_to_set["projects_used"] = str(project_id)
+    if add_to_set:
+        update["$addToSet"] = add_to_set
     try:
         await db.stock_clip_cache.update_one(
             {"source": source, "external_id": external_id}, update, upsert=True,
@@ -2572,7 +2608,7 @@ async def _cache_covers_all_scenes(db, *, project: dict, scenes: list, resumed: 
             continue
         duration = _get_scene_duration(scene)
         needed = clips_to_find(duration)
-        count = await db.assets.count_documents(_stock_scene_query(project["id"], scene_id))
+        count = await db.assets.count_documents(_scene_clip_query(project["id"], scene_id))
         if not body.replace_existing and count >= needed:
             continue
         have = 0 if body.replace_existing else count
@@ -2623,12 +2659,16 @@ async def _attach_scene_stock(db, *, lease, project, scene, replace_existing, us
     originals = await db.assets.find(
         _stock_scene_query(project["id"], str(scene.get("id") or scene.get("_id"))), {"_id": 0},
     ).to_list(500)
+    user_clips = await db.assets.find(
+        {**_scene_clip_query(project["id"], str(scene.get("id") or scene.get("_id"))),
+         "asset_type": {"$in": ["client_video", "client_image", "before_after"]}}, {"_id": 0},
+    ).to_list(500)
     carried = [o for o in originals if op_id and o.get("attach_op") == op_id]
     duration = _get_scene_duration(scene)
     floor = min_distinct_clips(duration)
     # One distinct shot about every 3 seconds, and never under the floor.
     needed = max(floor, math.ceil(duration / 3))
-    have = distinct_downloadable_clips(originals)
+    have = distinct_downloadable_clips(originals) + len(user_clips)
     blocked = {str(item) for item in (used_external_ids or set()) if item}
     for original in originals:
         if original.get("external_id"):
@@ -2797,14 +2837,18 @@ async def _attach_scene_stock(db, *, lease, project, scene, replace_existing, us
             tiers = []
         async def _run_tiers(tier_list, cap: int) -> None:
             nonlocal spent
-            for tier in tiers:
-                if len(accepted_all) >= remaining or spent >= cap or rate_limited:
+            # Must iterate the tiers passed in: the recovery call passes
+            # alternate search angles, and iterating the outer 
+            # here re-ground the exhausted original terms forever
+            # (scene 3, 13 Dec 2026: 200+ judge calls, no recovery).
+            for tier in tier_list:
+                if len(accepted_all) >= remaining or spent >= cap or rate_limited or api_limits.judge_budget_exhausted():
                     break
                 cursors = [
                     {"term": term, "page": 1, "pending": [], "judged_pass": 0, "done": False}
                     for term in tier
                 ]
-                while len(accepted_all) < remaining and spent < cap and not rate_limited:
+                while len(accepted_all) < remaining and spent < cap and not rate_limited and not api_limits.judge_budget_exhausted():
                     if not any(not cursor["done"] for cursor in cursors):
                         break
                     moved = False
@@ -2885,10 +2929,18 @@ async def _attach_scene_stock(db, *, lease, project, scene, replace_existing, us
         # the queries change. Env: SCENE_RECOVERY_ENABLED (default on).
         if (
             len(accepted_all) < remaining and not rate_limited and not cache_only
+            and not api_limits.judge_budget_exhausted()
             and os.getenv("SCENE_RECOVERY_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
         ):
             tried_terms = [t for tier in tiers for t in tier]
             recovery_tiers = recovery_query_tiers(scene, project, tried_terms)
+            try:
+                from ..generation import recovery_search_terms as _llm_recovery_terms
+                _llm_terms = await _llm_recovery_terms(scene, project, tried_terms)
+            except Exception:
+                _llm_terms = []
+            if _llm_terms:
+                recovery_tiers = [_llm_terms] + recovery_tiers
             if recovery_tiers:
                 recovery_cap = inspect_cap + max(24, remaining * 6)
                 before_recovery = len(accepted_all)
@@ -2943,12 +2995,29 @@ async def _attach_scene_stock_committing(
     outcome: dict = {
         "scene_id": scene_id, "status": "failed", "attached": 0, "charged": 0, "skipped": 0,
         "near_duplicates": 0, "details": [], "reason": None,
+        "needed": num_needed, "coverage": 0,
     }
+    # Judge budget cap (Troy, 13 Dec 2026): if judging stopped because
+    # the operation's judge calls ran out, say so — "no relevant stock"
+    # would blame the footage for a budget decision.
+    _cap_blocked = any(
+        isinstance(r, dict) and r.get("reject_reason") == "judge_budget_exhausted"
+        for r in ((stock_result or {}).get("rejected") or [])
+    ) or api_limits.judge_budget_exhausted()
 
     def _detail(status: str, **extra) -> None:
         outcome["details"].append({"scene_id": scene_id, "scene_number": scene.get("scene_number"), "status": status, **extra})
 
     originals = await db.assets.find(_stock_scene_query(project_id, scene_id), {"_id": 0}).to_list(500)
+    user_clips = await db.assets.find(
+        {**_scene_clip_query(project_id, scene_id),
+         "asset_type": {"$in": ["client_video", "client_image", "before_after"]}}, {"_id": 0},
+    ).to_list(500)
+    # User footage already on the scene counts toward pacing exactly like
+    # stock. Replacement still replaces the stock selection only.
+    combined_clips = list(originals) if replace_existing else [*originals, *user_clips]
+    coverage_count = distinct_downloadable_clips(combined_clips, scene_id=scene_id)
+    outcome["coverage"] = coverage_count
     intent = {
         "kind": "auto_attach", "scene_id": scene_id, "replace_existing": replace_existing,
         "op_id": op_id, "originals": originals, "account": store,
@@ -3008,8 +3077,17 @@ async def _attach_scene_stock_committing(
                         used_external_ids.add(str(clip["external_id"]))
             return outcome
         carried_committed = True
+    if not replace_existing and user_clips and coverage_count >= num_needed:
+        # The scene is covered (by the user's own footage, alone or with
+        # stock). Never report it failed for finding no new stock.
+        if carried_committed:
+            outcome["status"] = "attached"
+        else:
+            outcome.update(status="skipped", skipped=1)
+        _detail(outcome["status"], reason="user_footage_covers_scene", available=coverage_count, required=num_needed)
+        return outcome
     if originals and not replace_existing:
-        owned = distinct_downloadable_clips(originals)
+        owned = coverage_count
         if owned >= num_needed:
             if carried_committed:
                 outcome["status"] = _coverage_status(len(originals), num_needed)
@@ -3018,11 +3096,11 @@ async def _attach_scene_stock_committing(
                 _detail("skipped", reason="already_has_stock")
             return outcome
         remaining = max(1, num_needed - owned)
-        start_order = len(originals)
+        start_order = len(combined_clips)
         excluded = originals
     else:
-        remaining = num_needed
-        start_order = 0
+        remaining = num_needed if replace_existing else max(1, num_needed - coverage_count)
+        start_order = 0 if replace_existing else len(combined_clips)
         # A replacement set must be disjoint from the selection it replaces: the
         # unique stock index would otherwise reject the same clip while the original
         # still exists, and that would be indistinguishable from a real duplicate.
@@ -3040,13 +3118,13 @@ async def _attach_scene_stock_committing(
 
     async def _keep_existing_footage(reason: str):
         """Footage already on the scene covers it. Never fail that scene for a short search."""
-        if not originals or replace_existing:
+        if replace_existing or coverage_count <= 0:
             return False
-        if len(originals) < num_needed and not holds_cover(duration, originals):
-            await _retile_scene_holds(db, project_id, originals, duration)
-        outcome["status"] = _coverage_status(len(originals), num_needed)
+        if coverage_count < num_needed and not holds_cover(duration, combined_clips):
+            await _retile_scene_holds(db, project_id, combined_clips, duration)
+        outcome["status"] = _coverage_status(coverage_count, num_needed)
         outcome["reason"] = reason if outcome["status"] == "partial" else None
-        _detail(outcome["status"], reason=reason, available=len(originals), required=num_needed)
+        _detail(outcome["status"], reason=reason, available=coverage_count, required=num_needed)
         if used_external_ids is not None:
             for clip in originals:
                 if clip.get("external_id"):
@@ -3100,6 +3178,14 @@ async def _attach_scene_stock_committing(
         # Nothing new. Keep footage the scene already has and stretch it.
         # A replacement that found nothing leaves the previous selection untouched.
         if await _keep_existing_footage("stretched_holds"):
+            return outcome
+        if _cap_blocked:
+            outcome["reason"] = "judge_budget_exhausted"
+            _detail(
+                "failed", reason="judge_budget_exhausted",
+                available=coverage_count, required=num_needed,
+                message="Judge budget for this attach was reached before this scene could be filled. Run attach again to keep judging.",
+            )
             return outcome
         outcome["reason"] = "no_relevant_stock"
         _detail("failed", reason="no_relevant_stock")
@@ -3214,29 +3300,47 @@ async def _attach_scene_stock_committing(
             return outcome
         outcome["charged"] += charged_now
 
-    final_clips = list(committed if replace_existing else [*originals, *committed])
-    if not final_clips:
+    final_clips = list(committed if replace_existing else [*combined_clips, *committed])
+    final_coverage = distinct_downloadable_clips(final_clips, scene_id=scene_id)
+    outcome["coverage"] = final_coverage
+    if not final_clips or final_coverage <= 0:
         outcome["status"] = "failed"
-        outcome["reason"] = "no_relevant_stock"
-        _detail("failed", reason="no_relevant_stock")
+        if _cap_blocked:
+            outcome["reason"] = "judge_budget_exhausted"
+            _detail(
+                "failed", reason="judge_budget_exhausted",
+                available=0, required=num_needed,
+                message="Judge budget for this attach was reached before this scene could be filled. Run attach again to keep judging.",
+            )
+        else:
+            outcome["reason"] = "no_relevant_stock"
+            _detail("failed", reason="no_relevant_stock")
         return outcome
     # Few distinct clips still cover the scene: each hold gets longer.
     # One clip is held for the whole scene. Two or more are never the same
     # clip back to back; the renderer alternates them and loops a short file.
-    if len(final_clips) < num_needed and not holds_cover(duration, final_clips):
+    if final_coverage < num_needed and not holds_cover(duration, final_clips):
         await _retile_scene_holds(db, project_id, final_clips, duration)
     for doc in committed:
         visual_titles.append(doc["name"])
         await _record_stock_rights(db, project_id=project_id, scene_id=scene_id, doc=doc, user_id=user["id"])
         # Cache every fetched clip so the next attach reuses it first and
         # never re-searches or re-pays for the same footage.
-        await _cache_stock_clip(db, doc, query)
+        await _cache_stock_clip(db, doc, query, project_id=project_id)
         _detail("attached", asset_id=doc["id"], order=doc["order"], start_offset=doc["start_offset"])
     outcome["attached"] += len(committed)
-    outcome["status"] = _coverage_status(len(final_clips), num_needed)
+    outcome["status"] = _coverage_status(final_coverage, num_needed)
     if outcome["status"] == "partial":
-        outcome["reason"] = "stretched_holds"
-        _detail("partial", reason="stretched_holds", available=len(final_clips), required=num_needed)
+        if _cap_blocked:
+            outcome["reason"] = "judge_budget_exhausted"
+            _detail(
+                "partial", reason="judge_budget_exhausted",
+                available=final_coverage, required=num_needed,
+                message="Judge budget for this attach was reached; this scene is short. Run attach again to keep judging.",
+            )
+        else:
+            outcome["reason"] = "stretched_holds"
+            _detail("partial", reason="stretched_holds", available=final_coverage, required=num_needed)
     elif not (carried_committed or committed):
         outcome["status"] = "skipped"
     if used_external_ids is not None:
@@ -3254,8 +3358,8 @@ async def _attach_scene_stock_committing(
     return outcome
 
 
-def _auto_attach_summary(*, total: int, ordered: list, mock: bool, aborted: Optional[str]) -> dict:
-    return {
+def _auto_attach_summary(*, total: int, ordered: list, mock: bool, aborted: Optional[str], judge_budget: Optional[dict] = None) -> dict:
+    summary = {
         "total": total,
         "attached": sum(r["attached"] for r in ordered),
         "skipped": sum(r["skipped"] for r in ordered),
@@ -3268,6 +3372,9 @@ def _auto_attach_summary(*, total: int, ordered: list, mock: bool, aborted: Opti
         "aborted": aborted,
         "replayed": False,
     }
+    if judge_budget is not None:
+        summary["judge_budget"] = judge_budget
+    return summary
 
 
 # Background auto-attach runs, keyed by operation id. The event loop keeps a
@@ -3544,13 +3651,14 @@ async def _auto_attach_under_lease(db, lease, project_id: str, project: dict, bo
         # Credits check: include unpaid carried rows, but do not require a second
         # balance for attachments this operation already committed and paid for.
         total_needed = 0
+        scenes_needing_footage = 0
         carried_asset_ids: list[str] = []
         for scene in scenes:
             needed = clips_to_find(_get_scene_duration(scene))
             scene_id = str(scene.get("id") or scene.get("_id"))
             if (resumed.get(scene_id) or {}).get("status") in ("attached", "skipped", "partial"):
                 continue  # finished and charged by an earlier attempt of this same operation
-            count = await db.assets.count_documents(_stock_scene_query(project_id, scene_id))
+            count = await db.assets.count_documents(_scene_clip_query(project_id, scene_id))
             if op_id:
                 carried = await db.assets.find(
                     {**_stock_scene_query(project_id, scene_id), "attach_op": op_id},
@@ -3565,8 +3673,22 @@ async def _auto_attach_under_lease(db, lease, project_id: str, project: dict, bo
                 if count >= needed:
                     continue
                 total_needed += needed - count
+                scenes_needing_footage += 1
             else:
                 total_needed += needed
+                scenes_needing_footage += 1
+
+        # Per-attach judge budget (Troy, 13 Dec 2026): cap Gemini judge
+        # calls at max(120, scenes_needing * 3) so failure loops cannot
+        # burn the prepay balance. Config: FF_JUDGE_CAP_FLOOR /
+        # FF_JUDGE_CAP_PER_SCENE (both 0 disables).
+        _op_budget = api_limits.current_budget()
+        if _op_budget is not None:
+            _judge_cap = _op_budget.set_judge_cap(scenes_needing_footage)
+            logger.info(
+                "auto-attach judge budget project=%s scenes_needing=%s cap=%s",
+                project_id, scenes_needing_footage, _judge_cap,
+            )
 
         sub = await db.subscriptions.find_one({"user_id": user["id"]}, {"_id": 0})
         if sub:
@@ -3646,6 +3768,12 @@ async def _auto_attach_under_lease(db, lease, project_id: str, project: dict, bo
 
         results: dict = {}
         aborted = None
+        try:
+            _user_assigned = await _preassign_user_footage(db, project_id, scenes, replace_existing=body.replace_existing)
+            if _user_assigned:
+                logger.info("auto-attach pre-assigned %s user clips project=%s", _user_assigned, project_id)
+        except Exception:  # noqa: BLE001 - user pre-assign must not break stock attach
+            logger.warning("user footage pre-assign failed project=%s", project_id, exc_info=True)
         used_external_ids = {
             str(asset.get("external_id"))
             for asset in await db.assets.find(
@@ -3683,13 +3811,17 @@ async def _auto_attach_under_lease(db, lease, project_id: str, project: dict, bo
                 break
             except asset_commit.CommitUncertain:
                 raise
-            except Exception:  # noqa: BLE001 - one scene must not abort the rest of the operation
+            except Exception as exc:  # noqa: BLE001 - one scene must not abort the rest of the operation
                 logger.error("auto-attach scene failed project=%s scene=%s", project_id, scene_id, exc_info=True)
+                # Surface judge outages honestly instead of a generic scene_error.
+                _reason = ("vision_judge_unavailable"
+                           if type(exc).__name__ == "JudgeUnavailableError" else "scene_error")
                 outcome = {
                     "scene_id": scene_id, "status": "failed", "attached": 0, "charged": 0, "skipped": 0,
-                    "near_duplicates": 0, "reason": "scene_error",
+                    "near_duplicates": 0, "reason": _reason,
                     "details": [{"scene_id": scene_id, "scene_number": scene.get("scene_number"),
-                                 "status": "failed", "reason": "scene_error"}],
+                                 "status": "failed", "reason": _reason,
+                                 "message": str(exc)[:220] if _reason != "scene_error" else ""}],
                 }
             results[scene_id] = outcome
             if op_id:
@@ -3699,7 +3831,35 @@ async def _auto_attach_under_lease(db, lease, project_id: str, project: dict, bo
 
         ordered = [results[str(s.get("id") or s.get("_id"))] for s in scenes if str(s.get("id") or s.get("_id")) in results]
         complete = aborted is None and len(ordered) == len(scenes) and all(r["status"] in ("attached", "skipped", "partial") for r in ordered)
-        summary = _auto_attach_summary(total=len(scenes), ordered=ordered, mock=stock_service.is_mock_mode(), aborted=aborted)
+        # Judge budget record (Troy, 13 Dec 2026): cap, calls used, and
+        # exactly which scenes the cap left short, in the operation
+        # summary and the telemetry receipt.
+        _judge_budget = None
+        _budget_now = api_limits.current_budget()
+        if _budget_now is not None:
+            _judge_budget = _budget_now.judge_snapshot()
+            _scene_numbers = {
+                str(s.get("id") or s.get("_id")): s.get("scene_number") for s in scenes
+            }
+            _judge_budget["scenes_short"] = [
+                {
+                    "scene_id": r["scene_id"],
+                    "scene_number": _scene_numbers.get(r["scene_id"]),
+                    "needed": int(r.get("needed") or 0),
+                    "coverage": int(r.get("coverage") or 0),
+                    "short_by": max(0, int(r.get("needed") or 0) - int(r.get("coverage") or 0)),
+                }
+                for r in ordered
+                if _judge_budget["cap_hit"]
+                and int(r.get("needed") or 0) > int(r.get("coverage") or 0)
+            ]
+            if _judge_budget["cap_hit"]:
+                logger.warning(
+                    "auto-attach judge budget exhausted project=%s cap=%s calls=%s scenes_short=%s",
+                    project_id, _judge_budget["cap"], _judge_budget["calls_used"],
+                    len(_judge_budget["scenes_short"]),
+                )
+        summary = _auto_attach_summary(total=len(scenes), ordered=ordered, mock=stock_service.is_mock_mode(), aborted=aborted, judge_budget=_judge_budget)
         if op_id and aborted != "lease_lost":
             # Only a fully processed operation is final. Anything else stays resumable
             # with the same key and never re-charges scenes already committed.
@@ -3708,7 +3868,7 @@ async def _auto_attach_under_lease(db, lease, project_id: str, project: dict, bo
             )
             try:
                 from .. import cost_telemetry as _ct
-                await _ct.build_receipt(project_id, op_id=op_id)
+                await _ct.build_receipt(project_id, op_id=op_id, judge_budget=_judge_budget)
             except Exception:
                 pass
         import logging as _logging
@@ -3974,7 +4134,14 @@ from ..models import GenerateVoiceoverRequest
 
 @router.get("/tts/meta")
 async def tts_meta(user=Depends(get_current_user)):
-    return tts_service.provider_info()
+    db = get_db()
+    s = await _settings_for(db, user["id"])
+    clone = s.get("voice_clone") or {}
+    info = tts_service.provider_info(user_clone_voice_id=clone.get("voice_id") if clone.get("status") == "ready" else None)
+    info["elevenlabs_affiliate_url"] = tts_service.elevenlabs_affiliate_url()
+    info["voice_clone"] = {"status": clone.get("status") or "none", "name": clone.get("name")}
+    info["standard_voice_source"] = s.get("voice_key_source") or "server"
+    return info
 
 
 def _voice_style_for(project: dict, override: Optional[str]) -> str:
@@ -4005,6 +4172,35 @@ def _voice_style_for(project: dict, override: Optional[str]) -> str:
     if "doc" in low or "neutral" in low:
         return "documentary"
     return os.environ.get("DEFAULT_VOICE_STYLE", "narrator")
+
+
+async def _voice_key_resolution(db, user: dict, project: dict, voice: str):
+    """Return (voice_id_override, api_key_override) for a voiceover request.
+
+    Personal clones always run on the user's own ElevenLabs key. Standard
+    voices run on the server key unless the user switched standard voices to
+    their own key in Settings. Returns (None, None) for plain server-key
+    standard voices.
+    """
+    from ..byok import decrypted_keys as _keys
+    try:
+        s = await _settings_for(db, user["id"])
+    except Exception:  # noqa: BLE001 - settings unavailable: server-key standard voices still work
+        s = {}
+    keys = _keys(s.get("provider_keys"))
+    user_key = keys.get("elevenlabs")
+    voice_key = (voice or "").strip()
+    clone = s.get("voice_clone") or {}
+    if voice_key == tts_service.PERSONAL_CLONE_CHOICE_ID or (project.get("voice_style") == tts_service.PERSONAL_CLONE_CHOICE_ID and not voice_key):
+        if clone.get("status") != "ready" or not clone.get("voice_id"):
+            raise HTTPException(status_code=422, detail="You have not cloned your voice yet. Add your ElevenLabs key and clone your voice in Settings → Voices.")
+        if not user_key:
+            raise HTTPException(status_code=422, detail="Your personal clone runs on your own ElevenLabs account. Add your ElevenLabs API key in Settings → Voices.")
+        return clone["voice_id"], user_key
+    if (s.get("voice_key_source") or "server") == "byok" and user_key:
+        vid, _cid = tts_service.resolve_voice_choice(voice_key or project.get("voice_style"))
+        return vid, user_key
+    return None, None
 
 
 async def _record_voice_fit(db, project_id: str, script_version: str, attempts: int,
@@ -4168,18 +4364,22 @@ async def generate_full_voiceover(
         })
     actions: list = []
     llm_calls = 0
-    duration_fallback = None
+    duration_suggestion = None
     current_text = text
     current_script_id = script.get("id")
     payload = None
     while True:
         attempts_used += 1
         try:
+            _vid_override, _key_override = await _voice_key_resolution(db, user, project, voice)
             payload = await tts_service.generate_voiceover(
-                text=current_text, voice_style=voice, tone=body.tone or project.get("tone"), project_id=project_id, voice_id=project.get("voice_id"),
+                text=current_text, voice_style=voice, tone=body.tone or project.get("tone"), project_id=project_id,
+                voice_id=_vid_override or project.get("voice_id"), api_key_override=_key_override,
                 asset_id=asset_id if attempts_used == 1 else str(uuid.uuid4()),
                 scene_id=None, name_suffix="(Full script)",
             )
+        except HTTPException:
+            raise
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:  # noqa: BLE001
@@ -4202,7 +4402,7 @@ async def generate_full_voiceover(
         if scene_work and script_source != "manual":
             actions.append(
                 f"attempt {attempts_used}: measured {measured:.2f}s outside {narration_budget:.2f}s budget — "
-                "scenes and directed visuals are kept; fitting the duration to the take"
+                "scenes and directed visuals are kept; target duration unchanged"
             )
         if script_source == "manual" or attempts_used >= 3 or scene_work:
             fitted = suggest_fitted_duration(voiceover_seconds=measured, intro_seconds=intro_seconds)
@@ -4210,10 +4410,9 @@ async def generate_full_voiceover(
             if fitted is not None and int(fitted) != current_target:
                 actions.append(
                     f"attempt {attempts_used}: measured {measured:.2f}s outside {narration_budget:.2f}s — "
-                    f"duration fallback {current_target}s -> {int(fitted)}s"
+                    f"target kept at {current_target}s; explicit duration fit to {int(fitted)}s available"
                 )
-                duration_fallback = int(fitted)
-                project["target_duration"] = duration_fallback
+                duration_suggestion = int(fitted)
                 break
             actions.append(
                 f"attempt {attempts_used}: measured {measured:.2f}s outside {narration_budget:.2f}s and no legal duration fits"
@@ -4247,7 +4446,9 @@ async def generate_full_voiceover(
         factor = narration_budget / measured
         current_words = len(current_text.split())
         intro_seconds = 0.0 if project.get("production_mode") == "commercial_ad" else 2.5
-        corrected_target = max(5.0, min(3600.0, round((current_words * factor) / 2.5 + intro_seconds)))
+        from ..timing import voice_wpm as _voice_wpm
+        _wpm = _voice_wpm(project.get("voice_id") or project.get("voice_style"))
+        corrected_target = max(5.0, min(3600.0, round((current_words * factor) * 60 / _wpm + intro_seconds)))
         actions.append(
             f"attempt {attempts_used}: measured {measured:.2f}s vs {narration_budget:.2f}s budget — "
             f"regenerating AI script at {corrected_target:.0f}s budget"
@@ -4291,37 +4492,21 @@ async def generate_full_voiceover(
         {"$set": {"status": "generated", "updated_at": _now()}},
     )
     await db.assets.insert_one(dict(payload))
-    # A byte-size estimate must not move the target. The duration fallback
-    # may: it is the measured take, and only runs after the script corrections
-    # have missed. Record the fit after that write so the stored target matches.
-    if duration_fallback is not None:
-        await db.projects.update_one(
-            {"id": project_id},
-            {"$set": {"target_duration": duration_fallback, "updated_at": _now()}},
-        )
-        # The selected target moved to the measured take, so stored scenes must
-        # carry the frame allocation the new budget implies. Scene IDs,
-        # narration text, attachments and the director plan are untouched.
-        intro_seconds = 0.0 if project.get("production_mode") == "commercial_ad" else 2.5
-        try:
-            await _persist_fitted_scene_timeline(
-                db, project_id, duration_fallback, intro_seconds=intro_seconds,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail={
-                "code": "scene_timeline_reanchor_failed",
-                "message": (
-                    "The fitted duration cannot allocate the stored scenes. "
-                    "The narration and all scene work were kept; regenerate the "
-                    "scenes or apply an explicit duration fit."
-                ),
-                "detail": str(exc),
-            }) from None
+    # Troy's duration rule: the selected target never moves silently.
+    # The measured take is stored; a fitted duration is recorded as a
+    # suggestion for the explicit /render/autofit-duration action.
     await _record_voice_fit(db, project_id, script_version, attempts_used, attempts_used, llm_calls,
                             float(payload.get("duration") or 0), actions)
+    if duration_suggestion is not None:
+        try:
+            _fit_doc = (await db.projects.find_one({"id": project_id}, {"_id": 0}) or {}).get("voice_fit") or {}
+            _fit_doc["autofit_suggestion"] = duration_suggestion
+            _fit_doc["autofit_endpoint"] = f"/api/projects/{project_id}/render/autofit-duration"
+            await db.projects.update_one(
+                {"id": project_id}, {"$set": {"voice_fit": _fit_doc, "updated_at": _now()}})
+        except Exception:  # noqa: BLE001
+            pass
     project_set = {"selected_voiceover_asset_id": payload["id"], "updated_at": _now()}
-    if duration_fallback is not None:
-        project_set["target_duration"] = duration_fallback
 
     if not payload.get("mock"):
         cost = float(payload.get("cost_estimate") or 0)
@@ -4353,8 +4538,9 @@ async def generate_scene_voiceover(
 
     asset_id = str(uuid.uuid4())
     try:
+        _svid, _skey = await _voice_key_resolution(db, user, project, _voice_style_for(project, body.voice_style if body else None))
         payload = await tts_service.generate_voiceover(
-            text=text, voice_style=voice, tone=body.tone or project.get("tone"), project_id=project_id, voice_id=project.get("voice_id"),
+            text=text, voice_style=voice, tone=body.tone or project.get("tone"), project_id=project_id, voice_id=_svid or project.get("voice_id"), api_key_override=_skey,
             asset_id=asset_id, scene_id=scene_id,
             name_suffix=f"(Scene {scene.get('scene_number', '?'):02d})" if isinstance(scene.get('scene_number'), int) else "(Scene)",
         )
@@ -5588,6 +5774,617 @@ async def alerts_test(confirm: bool = False, user=Depends(get_current_user)):
         priority=3)
 
 
+
+# ============================ GENERATION JOBS ============================
+# Long generation (script rewrite loop, scene planning, voice-fit) runs as a
+# backend job the UI polls, so a slow-but-alive run can never look failed
+# because a browser/proxy gave up waiting (Troy, 13 Dec 2026).
+
+GENERATION_JOB_KINDS = ("script", "scenes", "voiceover", "plan")
+_ACTIVE_GEN_TASKS: dict = {}
+
+
+def _job_view(job: dict) -> dict:
+    return {
+        "id": job.get("id"),
+        "project_id": job.get("project_id"),
+        "kind": job.get("kind"),
+        "status": job.get("status"),
+        "stage": job.get("stage"),
+        "stage_text": job.get("stage_text"),
+        "error": job.get("error"),
+        "summary": job.get("summary"),
+        "created_at": job.get("created_at").isoformat() if isinstance(job.get("created_at"), datetime) else job.get("created_at"),
+        "updated_at": job.get("updated_at").isoformat() if isinstance(job.get("updated_at"), datetime) else job.get("updated_at"),
+    }
+
+
+async def _job_set(db, job_id: str, **fields) -> None:
+    fields["updated_at"] = _now()
+    try:
+        await db.generation_jobs.update_one({"id": job_id}, {"$set": fields})
+    except Exception:  # noqa: BLE001 - bookkeeping must not kill the job
+        pass
+
+
+async def _run_generation_job(db, job_id: str, project_id: str, kind: str, user: dict, body: dict) -> None:
+    async def heartbeat():
+        while True:
+            await asyncio.sleep(20)
+            await _job_set(db, job_id, heartbeat_at=_now())
+
+    hb = asyncio.create_task(heartbeat())
+    try:
+        if kind == "script":
+            await _job_set(db, job_id, stage="script", stage_text="Writing your script — longer videos take a few minutes")
+            await generate_script_endpoint(project_id, user=user)
+            summary = {"message": "Script ready"}
+        elif kind == "scenes":
+            await _job_set(db, job_id, stage="scenes", stage_text="Planning scenes and visuals")
+            await generate_scenes_endpoint(project_id, _JobRequest(body), user=user)
+            summary = {"message": "Scenes ready"}
+        elif kind == "voiceover":
+            await _job_set(db, job_id, stage="voiceover", stage_text="Recording the voiceover — if the length is off, it retries automatically")
+            vo_body = GenerateVoiceoverRequest(
+                voice_style=body.get("voice_style"), tone=body.get("tone"),
+                text_override=body.get("text_override"),
+            )
+            await generate_full_voiceover(project_id, body=vo_body, user=user)
+            summary = {"message": "Voiceover ready"}
+        else:  # plan: script + scenes + footage probe in one pass
+            await _job_set(db, job_id, stage="script", stage_text="Writing your script in 10-second scenes")
+            await generate_script_endpoint(project_id, user=user)
+            await _job_set(db, job_id, stage="scenes", stage_text="Planning visuals for every scene")
+            await generate_scenes_endpoint(project_id, _JobRequest(body), user=user)
+            await _job_set(db, job_id, stage="probe", stage_text="Checking footage exists for every scene")
+            probe = await _run_footage_probe(db, project_id)
+            summary = {"message": "Script, scenes and footage check ready", "footage_probe": probe}
+        await _job_set(db, job_id, status="completed", stage="done", stage_text="Done", summary=summary)
+    except HTTPException as exc:
+        detail = exc.detail
+        msg = detail.get("message") if isinstance(detail, dict) else str(detail)
+        await _job_set(db, job_id, status="failed", stage="failed", stage_text="Failed", error=msg)
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger("facelessforge.routes").exception("generation job failed job=%s", job_id)
+        await _job_set(db, job_id, status="failed", stage="failed", stage_text="Failed", error=f"Generation failed: {exc}")
+    finally:
+        hb.cancel()
+        _ACTIVE_GEN_TASKS.pop(job_id, None)
+
+
+class _JobRequest:
+    """Minimal stand-in for starlette Request.json() inside jobs."""
+
+    def __init__(self, body: dict | None):
+        self._body = body or {}
+
+    async def json(self):
+        return self._body
+
+
+@router.post("/projects/{project_id}/jobs")
+async def start_generation_job(project_id: str, body: dict = Body(default=None), user=Depends(get_current_user)):
+    db = get_db()
+    project = await db.projects.find_one({"id": project_id}, {"_id": 0})
+    _ensure_project_access(project, user, write=True)
+    if user["role"] == "viewer":
+        raise HTTPException(status_code=403, detail="Viewer cannot generate")
+    body = body or {}
+    kind = str(body.get("kind") or "").strip().lower()
+    if kind not in GENERATION_JOB_KINDS:
+        raise HTTPException(status_code=422, detail="Unknown generation job kind")
+    running = await db.generation_jobs.find_one(
+        {"project_id": project_id, "kind": kind, "status": "running"}, {"_id": 0},
+    )
+    if running:
+        return JSONResponse(status_code=202, content={**_job_view(running), "reattached": True})
+    job = {
+        "id": str(uuid.uuid4()), "project_id": project_id, "user_id": user["id"],
+        "kind": kind, "status": "running", "stage": "starting",
+        "stage_text": "Starting…", "error": None, "summary": None,
+        "created_at": _now(), "updated_at": _now(), "heartbeat_at": _now(),
+    }
+    await db.generation_jobs.insert_one(dict(job))
+    task = asyncio.create_task(_run_generation_job(db, job["id"], project_id, kind, user, body))
+    _ACTIVE_GEN_TASKS[job["id"]] = task
+    return JSONResponse(status_code=202, content=_job_view(job))
+
+
+async def _job_or_stale(db, job: dict) -> dict:
+    if job.get("status") == "running":
+        hb = job.get("heartbeat_at") or job.get("updated_at")
+        if isinstance(hb, datetime) and hb.tzinfo is None:
+            hb = hb.replace(tzinfo=timezone.utc)  # Mongo returns naive UTC
+        if isinstance(hb, datetime) and (_now() - hb).total_seconds() > 1200 and job.get("id") not in _ACTIVE_GEN_TASKS:
+            await _job_set(db, job["id"], status="failed", stage="failed", stage_text="Failed",
+                           error="This run was interrupted (the server restarted). Nothing was charged for the unfinished part — run it again.")
+            job = await db.generation_jobs.find_one({"id": job["id"]}, {"_id": 0}) or job
+    return job
+
+
+@router.get("/projects/{project_id}/jobs/latest")
+async def latest_generation_job(project_id: str, kind: str = "", user=Depends(get_current_user)):
+    db = get_db()
+    project = await db.projects.find_one({"id": project_id}, {"_id": 0})
+    _ensure_project_access(project, user, write=False)
+    query: dict = {"project_id": project_id}
+    if kind:
+        query["kind"] = kind
+    job = await db.generation_jobs.find_one(query, {"_id": 0}, sort=[("created_at", -1)])
+    if not job:
+        return {"job": None}
+    return {"job": _job_view(await _job_or_stale(db, job))}
+
+
+@router.get("/projects/{project_id}/jobs/{job_id}")
+async def generation_job_status(project_id: str, job_id: str, user=Depends(get_current_user)):
+    db = get_db()
+    project = await db.projects.find_one({"id": project_id}, {"_id": 0})
+    _ensure_project_access(project, user, write=False)
+    job = await db.generation_jobs.find_one({"id": job_id, "project_id": project_id}, {"_id": 0})
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return _job_view(await _job_or_stale(db, job))
+
+
+# ============================ FOOTAGE PROBE ============================
+
+CLIPS_PER_SCENE_NEEDED = 3
+
+
+def _probe_verdict(candidates: int) -> str:
+    if candidates >= CLIPS_PER_SCENE_NEEDED:
+        return "ok"
+    if candidates >= 1:
+        return "weak"
+    return "none"
+
+
+def _probe_supported_seconds(rows: list[dict]) -> float:
+    return round(sum(float(r.get("duration") or 0) for r in rows if r.get("verdict") == "ok"), 1)
+
+
+async def _probe_scene_candidates(db, project: dict, scene: dict) -> int:
+    """Count plausible footage for one scene: library first, then live stock.
+
+    Count only — no judging, no downloads. This is the feasibility check that
+    runs while planning, before any render is promised.
+    """
+    terms = [str(t).strip() for t in (scene.get("search_terms") or []) if str(t or "").strip()][:3]
+    if not terms:
+        terms = [str(scene.get("visual_direction") or project.get("topic") or "").strip()]
+    count = 0
+    try:
+        cached = await _cached_clips_for_terms(db, terms, set(), 12, "both")
+        count += len(cached)
+    except Exception:  # noqa: BLE001
+        pass
+    if count >= CLIPS_PER_SCENE_NEEDED:
+        return count
+    try:
+        found = await stock_service.search_stock_aggregated(
+            query=terms[0], media_type="both", per_page=12,
+            orientation="portrait" if project.get("aspect_ratio") == "9:16" else None,
+        )
+        results = [r for r in ((found or {}).get("results") or []) if isinstance(r, dict)]
+        if (found or {}).get("mock"):
+            results = []
+        count += len(results)
+    except Exception:  # noqa: BLE001 - a failed probe counts as no evidence, not a crash
+        pass
+    return count
+
+
+async def _run_footage_probe(db, project_id: str, *, revise: bool = True) -> dict:
+    project = await db.projects.find_one({"id": project_id}, {"_id": 0})
+    scenes = await db.scenes.find({"project_id": project_id}, {"_id": 0}).sort("scene_number", 1).to_list(500)
+    sem = asyncio.Semaphore(4)
+
+    async def probe_one(scene):
+        async with sem:
+            return await _probe_scene_candidates(db, project, scene)
+
+    counts = await asyncio.gather(*(probe_one(s) for s in scenes)) if scenes else []
+    rows = []
+    for scene, count in zip(scenes, counts):
+        rows.append({
+            "scene_id": scene.get("id"), "scene_number": scene.get("scene_number"),
+            "duration": _get_scene_duration(scene), "candidates": int(count),
+            "verdict": _probe_verdict(int(count)),
+            "terms": list(scene.get("search_terms") or [])[:4],
+        })
+    revised = 0
+    if revise:
+        for row, scene in zip(rows, scenes):
+            if row["verdict"] == "ok":
+                continue
+            try:
+                new_terms = await gen.recovery_search_terms(scene, project, row["terms"])
+            except Exception:  # noqa: BLE001
+                new_terms = []
+            new_terms = [t for t in (new_terms or []) if isinstance(t, str) and t.strip()][:4]
+            if not new_terms:
+                continue
+            await db.scenes.update_one(
+                {"id": scene.get("id"), "project_id": project_id},
+                {"$set": {"search_terms": new_terms, "updated_at": _now()}},
+            )
+            scene = {**scene, "search_terms": new_terms}
+            count = await probe_one(scene)
+            row.update({"candidates": int(count), "verdict": _probe_verdict(int(count)),
+                        "terms": new_terms, "revised": True})
+            revised += 1
+    shortfall = [
+        {**r, "missing": CLIPS_PER_SCENE_NEEDED - r["candidates"]}
+        for r in rows if r["verdict"] != "ok"
+    ]
+    probe = {
+        "checked_at": _now().isoformat(),
+        "scenes": rows,
+        "scenes_total": len(rows),
+        "scenes_ok": sum(1 for r in rows if r["verdict"] == "ok"),
+        "clips_needed": len(rows) * CLIPS_PER_SCENE_NEEDED,
+        "supported_seconds": _probe_supported_seconds(rows),
+        "revised_scenes": revised,
+        "shortfall": shortfall,
+    }
+    patch = {"footage_probe": probe, "updated_at": _now()}
+    patch["footage_shortfall"] = (
+        {"scenes": shortfall, "supported_seconds": probe["supported_seconds"],
+         "target_seconds": project.get("target_duration")}
+        if shortfall else None
+    )
+    await db.projects.update_one({"id": project_id}, {"$set": patch})
+    return probe
+
+
+@router.post("/projects/{project_id}/footage/probe")
+async def footage_probe_endpoint(project_id: str, user=Depends(get_current_user)):
+    db = get_db()
+    project = await db.projects.find_one({"id": project_id}, {"_id": 0})
+    _ensure_project_access(project, user, write=True)
+    return await _run_footage_probe(db, project_id)
+
+
+@router.post("/projects/{project_id}/footage/shorten")
+async def footage_shorten_endpoint(project_id: str, user=Depends(get_current_user)):
+    """Choice (a): shorten the video to what the footage supports."""
+    db = get_db()
+    project = await db.projects.find_one({"id": project_id}, {"_id": 0})
+    _ensure_project_access(project, user, write=True)
+    probe = project.get("footage_probe") or {}
+    supported = float(probe.get("supported_seconds") or 0)
+    if supported < 30:
+        raise HTTPException(status_code=422, detail="The footage check found under 30 seconds of covered scenes. Try hunting more footage or uploading your own clips first.")
+    new_target = int(supported)
+    await db.projects.update_one(
+        {"id": project_id},
+        {"$set": {"target_duration": new_target, "footage_shortfall": None, "updated_at": _now()}},
+    )
+    return {"ok": True, "target_duration": new_target,
+            "message": f"Target set to {new_target}s — regenerate the plan so the script matches the footage."}
+
+
+@router.post("/projects/{project_id}/footage/hunt-more")
+async def footage_hunt_more_endpoint(project_id: str, user=Depends(get_current_user)):
+    """Choice (c): broaden the shortfall scenes' search angles and re-probe."""
+    db = get_db()
+    project = await db.projects.find_one({"id": project_id}, {"_id": 0})
+    _ensure_project_access(project, user, write=True)
+    probe = await _run_footage_probe(db, project_id, revise=True)
+    return {"ok": True, "footage_probe": probe}
+
+
+# ============================ USER FOOTAGE ============================
+
+SLICE_SECONDS = 10.0
+MAX_SLICE_CHUNKS = 60
+
+
+def _slice_plan(duration: float, chunk_seconds: float = SLICE_SECONDS) -> list[tuple[float, float]]:
+    """(start, length) per 10-second chunk; a tail under 2s merges into the last chunk."""
+    duration = float(duration or 0)
+    if duration <= 0:
+        return []
+    plan = []
+    start = 0.0
+    while start < duration and len(plan) < MAX_SLICE_CHUNKS:
+        length = min(chunk_seconds, duration - start)
+        plan.append((round(start, 3), round(length, 3)))
+        start += chunk_seconds
+    if len(plan) >= 2 and plan[-1][1] < 2.0:
+        prev_start, prev_len = plan[-2]
+        plan[-2] = (prev_start, round(prev_len + plan[-1][1], 3))
+        plan.pop()
+    return plan
+
+
+async def _slice_user_video(db, *, project_id: str, parent: dict, raw: bytes, ext: str, user: dict) -> list[dict]:
+    """Slice an uploaded video into 10-second chunks with thumbnails."""
+    import tempfile
+    from ..storage import get_storage as _gs
+
+    duration = float(parent.get("duration") or 0)
+    plan = _slice_plan(duration)
+    if len(plan) <= 1:
+        return []
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return []
+    src = Path(tempfile.gettempdir()) / f"slice-src-{uuid.uuid4().hex}{ext}"
+    src.write_bytes(raw)
+    chunks: list[dict] = []
+    try:
+        for index, (start, length) in enumerate(plan):
+            chunk_id = str(uuid.uuid4())
+            out_path = Path(tempfile.gettempdir()) / f"slice-{chunk_id}.mp4"
+            proc = await asyncio.create_subprocess_exec(
+                ffmpeg, "-y", "-ss", str(start), "-i", str(src), "-t", str(length),
+                "-vf", "scale='min(1920,iw)':-2", "-c:v", "libx264", "-preset", "veryfast",
+                "-c:a", "aac", "-movflags", "+faststart", str(out_path),
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(proc.communicate(), timeout=300)
+            if not out_path.exists() or out_path.stat().st_size == 0:
+                continue
+            thumb_url = None
+            thumb_path = Path(tempfile.gettempdir()) / f"slice-{chunk_id}.jpg"
+            tproc = await asyncio.create_subprocess_exec(
+                ffmpeg, "-y", "-ss", "1", "-i", str(out_path), "-frames:v", "1", str(thumb_path),
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(tproc.communicate(), timeout=60)
+            key = f"assets/{project_id}/{chunk_id}.mp4"
+            # LocalStorage.save_file moves the source file into storage, so
+            # capture the byte size before saving (stat afterwards 404s).
+            out_size = out_path.stat().st_size
+            saved = _gs().save_file(out_path, key, "video/mp4")
+            if thumb_path.exists() and thumb_path.stat().st_size > 0:
+                tsaved = _gs().save_file(thumb_path, f"assets/{project_id}/{chunk_id}.jpg", "image/jpeg")
+                thumb_url = tsaved.preview_path or tsaved.url
+                thumb_path.unlink(missing_ok=True)
+            doc = {
+                "id": chunk_id, "project_id": project_id, "scene_id": None,
+                "name": f"{(parent.get('name') or 'Upload')[:120]} — part {index + 1}",
+                "asset_type": "client_video",
+                "file_path": str(saved.file_path) if saved.file_path else None,
+                "storage_key": saved.key,
+                "preview_url": thumb_url or saved.preview_path or saved.url,
+                "source": "client_upload", "provenance": "user_upload",
+                "owner_user_id": user["id"],
+                "parent_asset_id": parent.get("id"), "chunk_index": index,
+                "chunk_start": start, "duration": length,
+                "mime_type": "video/mp4", "size_bytes": out_size,
+                "width": parent.get("width"), "height": parent.get("height"),
+                "tags": [], "status": "ready",
+                "uploaded_at": _now(), "created_at": _now(), "updated_at": _now(),
+            }
+            await db.assets.insert_one(dict(doc))
+            chunks.append(_ser(doc))
+            out_path.unlink(missing_ok=True)
+    finally:
+        src.unlink(missing_ok=True)
+    return chunks
+
+
+@router.post("/projects/{project_id}/assets/{asset_id}/assign")
+async def assign_user_asset(project_id: str, asset_id: str, body: dict = Body(default=None), user=Depends(get_current_user)):
+    db = get_db()
+    project = await db.projects.find_one({"id": project_id}, {"_id": 0})
+    _ensure_project_access(project, user, write=True)
+    scene_id = str((body or {}).get("scene_id") or "").strip()
+    scene = await db.scenes.find_one({"id": scene_id, "project_id": project_id}, {"_id": 0})
+    if not scene:
+        raise HTTPException(status_code=404, detail="Scene not found for this project")
+    asset = await db.assets.find_one({"id": asset_id, "project_id": project_id}, {"_id": 0})
+    if not asset:
+        raise HTTPException(status_code=404, detail="Asset not found")
+    count = await db.assets.count_documents(_scene_clip_query(project_id, scene_id))
+    await db.assets.update_one(
+        {"id": asset_id, "project_id": project_id},
+        {"$set": {"scene_id": scene_id, "status": "attached", "order": int(count or 0),
+                  "scene_duration": _get_scene_duration(scene), "updated_at": _now()}},
+    )
+    clips = await db.assets.find(_scene_clip_query(project_id, scene_id), {"_id": 0}).to_list(100)
+    if clips:
+        await _retile_scene_holds(db, project_id, clips, _get_scene_duration(scene))
+    return {"ok": True, "asset_id": asset_id, "scene_id": scene_id}
+
+
+async def _preassign_user_footage(db, project_id: str, scenes: list, *, replace_existing: bool) -> int:
+    """User footage first: fill scenes below the pacing floor from the pool.
+
+    Runs before the stock search so auto-attach only hunts external footage
+    for the gaps the user's own clips cannot cover.
+    """
+    if replace_existing:
+        return 0
+    pool = await db.assets.find(
+        {"project_id": project_id, "scene_id": None,
+         "asset_type": {"$in": ["client_video", "client_image", "before_after"]},
+         "status": {"$in": ["ready", "generated"]}},
+        {"_id": 0},
+    ).sort("created_at", 1).to_list(500)
+    # Prefer sliced chunks over whole parents when both are in the pool.
+    pool.sort(key=lambda a: (0 if a.get("parent_asset_id") else 1, str(a.get("created_at") or "")))
+    if not pool:
+        return 0
+    assigned = 0
+    for scene in scenes:
+        scene_id = str(scene.get("id") or scene.get("_id"))
+        needed = clips_to_find(_get_scene_duration(scene))
+        have = await db.assets.count_documents(_scene_clip_query(project_id, scene_id))
+        while have < needed and pool:
+            clip = pool.pop(0)
+            await db.assets.update_one(
+                {"id": clip["id"], "project_id": project_id},
+                {"$set": {"scene_id": scene_id, "status": "attached", "order": int(have),
+                          "scene_duration": _get_scene_duration(scene), "updated_at": _now()}},
+            )
+            have += 1
+            assigned += 1
+        clips = await db.assets.find(_scene_clip_query(project_id, scene_id), {"_id": 0}).to_list(100)
+        if clips:
+            await _retile_scene_holds(db, project_id, clips, _get_scene_duration(scene))
+    return assigned
+
+
+@router.get("/assets/my-uploads")
+async def my_uploads(user=Depends(get_current_user)):
+    db = get_db()
+    own_projects = await db.projects.find({"user_id": user["id"]}, {"_id": 0, "id": 1, "name": 1}).to_list(1000)
+    names = {p["id"]: p.get("name") for p in own_projects}
+    uploads = await db.assets.find(
+        {"$or": [{"owner_user_id": user["id"]},
+                 {"project_id": {"$in": list(names)}, "provenance": {"$in": ["user_upload", "client_upload"]}}],
+         "asset_type": {"$in": ["client_video", "client_image", "before_after", "brand_image", "brand_logo"]}},
+        {"_id": 0},
+    ).sort("created_at", -1).to_list(1000)
+    out = []
+    for a in uploads:
+        out.append({**_asset_payload(a), "project_name": names.get(a.get("project_id"))})
+    return {"uploads": out, "count": len(out)}
+
+
+@router.get("/assets/library-stats")
+async def library_stats(user=Depends(get_current_user)):
+    db = get_db()
+    library_count = await db.stock_clip_cache.count_documents({})
+    library_bytes = 0
+    async for doc in db.stock_clip_cache.find({}, {"_id": 0, "file_size": 1}):
+        try:
+            library_bytes += int(doc.get("file_size") or 0)
+        except (TypeError, ValueError):
+            pass
+    own = await my_uploads(user=user)
+    uploads_bytes = sum(int(u.get("size_bytes") or 0) for u in own["uploads"])
+    return {
+        "library_count": library_count,
+        "library_mb": round(library_bytes / (1024 * 1024), 1),
+        "my_uploads_count": own["count"],
+        "my_uploads_mb": round(uploads_bytes / (1024 * 1024), 1),
+    }
+
+
+# ============================ VOICE CLONING (BYOK) ============================
+
+CLONE_SAMPLE_MIN_SECONDS = 10.0
+CLONE_SAMPLE_MAX_SECONDS = 600.0
+
+
+@router.get("/settings/voices")
+async def get_voice_settings(user=Depends(get_current_user)):
+    db = get_db()
+    s = await _settings_for(db, user["id"])
+    from ..byok import masked_view as _view
+    clone = s.get("voice_clone") or {}
+    return {
+        "elevenlabs_key": _view(s.get("provider_keys")).get("elevenlabs"),
+        "voice_clone": {
+            "status": clone.get("status") or "none",
+            "name": clone.get("name"),
+            "created_at": clone.get("created_at").isoformat() if isinstance(clone.get("created_at"), datetime) else clone.get("created_at"),
+        },
+        "voice_key_source": s.get("voice_key_source") or "server",
+        "affiliate_url": tts_service.elevenlabs_affiliate_url(),
+    }
+
+
+@router.post("/settings/voices/clone")
+async def create_my_voice_clone(
+    file: UploadFile = File(...),
+    consent: str = Form(""),
+    name: str = Form(""),
+    user=Depends(get_current_user),
+):
+    if str(consent).strip().lower() not in ("true", "1", "yes", "on"):
+        raise HTTPException(status_code=422, detail="Tick the consent box: this must be your own voice, or a voice you have permission to clone.")
+    db = get_db()
+    s = await _settings_for(db, user["id"])
+    from ..byok import decrypted_keys as _keys
+    user_key = _keys(s.get("provider_keys")).get("elevenlabs")
+    if not user_key:
+        raise HTTPException(status_code=422, detail="Voice cloning uses your own ElevenLabs account. Add your ElevenLabs API key above first, then clone.")
+    ext = (Path(file.filename or "").suffix or "").lower()
+    if ext not in CLIENT_AUDIO_EXTS:
+        raise HTTPException(status_code=422, detail="Use an audio file: mp3, wav, m4a, ogg or flac.")
+    raw = await file.read()
+    if not raw or len(raw) > CLIENT_AUDIO_MAX_BYTES:
+        raise HTTPException(status_code=422, detail="That sample is empty or over 20 MB. Use 1–5 minutes of clear speech.")
+    import tempfile
+    tmp = Path(tempfile.gettempdir()) / f"clone-sample-{uuid.uuid4().hex}{ext}"
+    try:
+        tmp.write_bytes(raw)
+        duration = _inspect_client_audio(tmp)
+    finally:
+        tmp.unlink(missing_ok=True)
+    if duration < CLONE_SAMPLE_MIN_SECONDS:
+        raise HTTPException(status_code=422, detail="That sample is too short. Record at least 30 seconds — 1–5 minutes of clear speech works best.")
+    if duration > CLONE_SAMPLE_MAX_SECONDS:
+        raise HTTPException(status_code=422, detail="That sample is over 10 minutes. Trim it to 1–5 minutes of clear speech.")
+    existing = s.get("voice_clone") or {}
+    try:
+        created = await tts_service.create_voice_clone(user_key, name or "My FacelessForge voice", raw, file.filename or f"sample{ext}")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    if existing.get("voice_id"):
+        await tts_service.delete_voice_clone(user_key, existing["voice_id"])
+    clone = {"voice_id": created["voice_id"], "name": created["name"], "status": "ready", "created_at": _now()}
+    await db.provider_settings.update_one(
+        {"user_id": user["id"]}, {"$set": {"voice_clone": clone, "updated_at": _now()}},
+    )
+    return {"ok": True, "voice_clone": {"status": "ready", "name": clone["name"]},
+            "message": "Your voice clone is ready — pick “Your voice — personal clone” when you create a video."}
+
+
+@router.delete("/settings/voices/clone")
+async def delete_my_voice_clone(user=Depends(get_current_user)):
+    db = get_db()
+    s = await _settings_for(db, user["id"])
+    from ..byok import decrypted_keys as _keys
+    user_key = _keys(s.get("provider_keys")).get("elevenlabs")
+    clone = s.get("voice_clone") or {}
+    removed = True
+    if clone.get("voice_id") and user_key:
+        removed = await tts_service.delete_voice_clone(user_key, clone["voice_id"])
+    await db.provider_settings.update_one(
+        {"user_id": user["id"]}, {"$unset": {"voice_clone": ""}, "$set": {"updated_at": _now()}},
+    )
+    return {"ok": True, "removed_from_elevenlabs": removed}
+
+
+@router.post("/settings/voices/clone/test-line")
+async def test_my_voice_clone(body: dict = Body(default=None), user=Depends(get_current_user)):
+    db = get_db()
+    s = await _settings_for(db, user["id"])
+    from ..byok import decrypted_keys as _keys
+    user_key = _keys(s.get("provider_keys")).get("elevenlabs")
+    clone = s.get("voice_clone") or {}
+    if clone.get("status") != "ready" or not clone.get("voice_id") or not user_key:
+        raise HTTPException(status_code=422, detail="Clone your voice first, then test it here.")
+    text = str((body or {}).get("text") or "Hello — this is my voice, cloned with FacelessForge.").strip()[:300]
+    payload = await tts_service.generate_voiceover(
+        text=text, voice_style=tts_service.PERSONAL_CLONE_CHOICE_ID,
+        project_id=f"clone-test-{user['id']}", voice_id=clone["voice_id"],
+        api_key_override=user_key, name_suffix="(Clone test)",
+    )
+    return {"ok": True, "duration": payload.get("duration"),
+            "audio_url": payload.get("preview_url") or payload.get("url")}
+
+
+@router.post("/settings/voices/key-source")
+async def set_voice_key_source(body: dict = Body(default=None), user=Depends(get_current_user)):
+    source = str((body or {}).get("source") or "server").strip().lower()
+    if source not in ("server", "byok"):
+        raise HTTPException(status_code=422, detail="Choose server (standard voices included) or byok (all voiceover on your ElevenLabs key).")
+    db = get_db()
+    await _settings_for(db, user["id"])
+    await db.provider_settings.update_one(
+        {"user_id": user["id"]}, {"$set": {"voice_key_source": source, "updated_at": _now()}},
+    )
+    return {"ok": True, "voice_key_source": source}
+
+
 # ============================ SETTINGS ============================
 
 SETTINGS_DEFAULTS = {
@@ -5599,6 +6396,7 @@ SETTINGS_DEFAULTS = {
     "cost_limit_monthly": 50.0,
     "preferred_provider": "deepseek/deepseek-chat",
     "ollama_model": "qwen2.5:3b-instruct",
+    "voice_key_source": "server",
 }
 
 
@@ -5724,6 +6522,10 @@ async def test_provider_key_endpoint(provider: str, user=Depends(get_current_use
     db = get_db()
     s = await _settings_for(db, user["id"])
     keys = decrypted_keys(s.get("provider_keys"))
+    if provider == "elevenlabs":
+        from .. import tts as _tts
+        result = await _tts.test_elevenlabs_key(keys.get("elevenlabs") or "")
+        return {"provider": provider, **result}
     result = await test_provider_key(provider, key_override=keys.get(provider),
                                      ollama_model=s.get("ollama_model"))
     return {"provider": provider, **result}

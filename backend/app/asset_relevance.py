@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+
+logger = logging.getLogger("facelessforge.asset_relevance")
 import hashlib
 import base64
 from io import BytesIO
@@ -367,6 +370,13 @@ async def judge_frame(image: bytes, mime: str, narration: str, query: str) -> di
     # safe: it cannot smuggle unusable footage past the visual gate.
     if not api_limits.paid_call_permitted():
         return {"accepted": False, "score": None, "reason": "paid_api_not_authorised"}
+    # Per-attach judge budget (Troy, 13 Dec 2026): failure loops once
+    # burned ~7,700 judge-call equivalents in four days. At the cap the
+    # attach stops judging and reports the shortfall; this reason is
+    # deliberately distinct from vision_failed so the judge-outage
+    # fast-fail never mistakes a budget stop for a dead judge API.
+    if not api_limits.judge_call_permitted():
+        return {"accepted": False, "score": None, "reason": "judge_budget_exhausted"}
     key = (os.getenv("GOOGLE_API_KEY") or os.getenv("GOOGLE_GENAI_API_KEY") or "").strip()
     if not key or not image:
         return {"accepted": False, "score": None, "reason": "vision_unconfigured"}
@@ -394,7 +404,8 @@ async def judge_frame(image: bytes, mime: str, narration: str, query: str) -> di
             if fence >= 0:
                 raw = raw[:fence]
         data = json.loads(raw)
-    except Exception:
+    except Exception as exc:
+        logger.warning("vision judge call failed (%s): %s", type(exc).__name__, str(exc)[:220])
         return {"accepted": False, "score": None, "reason": "vision_failed"}
     if not isinstance(data, dict):
         return {"accepted": False, "score": None, "reason": "vision_failed"}
@@ -417,7 +428,18 @@ async def judge_local_frame(image: bytes, narration: str, query: str) -> dict:
     if not model:
         return {"accepted": False, "reason": "local_vision_unconfigured"}
     try:
-        async with httpx.AsyncClient(timeout=45, trust_env=False) as client:
+        # CPU vision models choke on full-size frames: cap at 768px.
+        try:
+            from io import BytesIO as _BytesIO
+            from PIL import Image as _Image
+            _img = _Image.open(_BytesIO(image))
+            _img.thumbnail((768, 768))
+            _buf = _BytesIO()
+            _img.convert("RGB").save(_buf, "JPEG", quality=80)
+            image = _buf.getvalue()
+        except Exception:
+            pass
+        async with httpx.AsyncClient(timeout=240, trust_env=False) as client:
             base = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/").removesuffix("/api/generate")
             details = await client.post(f"{base}/api/show", json={"model": model})
             details.raise_for_status()
@@ -494,6 +516,10 @@ async def inspect_render_range(
         return {**verdict, "timestamps": timestamps}
     except Exception:
         return {"accepted": False, "reason": "render_range_inspection_failed", "timestamps": []}
+
+
+class JudgeUnavailableError(RuntimeError):
+    """The vision judge API is failing; footage cannot be verified."""
 
 
 def _reject(candidate: dict, reason: str) -> dict:
@@ -588,7 +614,12 @@ async def _inspect_one(candidate: dict, scene: dict, query: str) -> dict | None:
         accepted["relevance_score"] = judgment.get("score")
         accepted["relevance_reason"] = judgment.get("reason")
         return accepted
-    reason = "vision_failed" if judgment.get("reason") == "vision_failed" else "vision_rejected"
+    if judgment.get("reason") == "vision_failed":
+        reason = "vision_failed"
+    elif judgment.get("reason") == "judge_budget_exhausted":
+        reason = "judge_budget_exhausted"
+    else:
+        reason = "vision_rejected"
     rejected = _reject(accepted, reason)
     rejected["relevance_score"] = judgment.get("score")
     rejected["relevance_reason"] = judgment.get("reason")
@@ -629,20 +660,29 @@ def prefilter_score(candidate: dict, scene: dict, query: str) -> float:
 
 def prefilter_shortlist(pool: list[dict], scene: dict, query: str, *, needed: int):
     """Return (shortlist, cut). Env: PREFILTER_ENABLED (default on),
-    PREFILTER_MULTIPLIER (default 2), PREFILTER_MIN (default 6)."""
+    PREFILTER_MULTIPLIER (default 3), PREFILTER_MIN (default 12).
+    Defaults widened 13 Dec 2026: at 10s scenes the old 6-wide shortlist
+    cut judgeable candidates before the judge ever saw them."""
     if os.getenv("PREFILTER_ENABLED", "true").strip().lower() in ("0", "false", "no", "off"):
         return list(pool), []
     try:
-        multiplier = max(1, int(os.getenv("PREFILTER_MULTIPLIER", "2")))
+        multiplier = max(1, int(os.getenv("PREFILTER_MULTIPLIER", "3")))
     except ValueError:
         multiplier = 2
     try:
-        minimum = max(1, int(os.getenv("PREFILTER_MIN", "6")))
+        minimum = max(1, int(os.getenv("PREFILTER_MIN", "12")))
     except ValueError:
         minimum = 6
     cap = max(minimum, int(needed or 1) * multiplier)
-    ranked = sorted(pool, key=lambda c: prefilter_score(c, scene, query), reverse=True)
-    return ranked[:cap], ranked[cap:]
+    # Web-archive candidates always reach the judge: their cataloguing
+    # titles score poorly on token overlap against narration terms, so
+    # the metadata ranking cut exactly the historical stills these
+    # scenes need (scene 3, 13 Dec 2026: every Commons candidate
+    # prefilter_cut). The vision judge and licence gate still decide.
+    archive = [c for c in pool if str(c.get("source") or "").strip().lower() in WEB_ARCHIVE_SOURCES]
+    rest = [c for c in pool if str(c.get("source") or "").strip().lower() not in WEB_ARCHIVE_SOURCES]
+    ranked = sorted(rest, key=lambda c: prefilter_score(c, scene, query), reverse=True)
+    return archive + ranked[:cap], ranked[cap:]
 
 
 async def select_footage_candidates(candidates, scene, query, *, needed: int, renew=None):
@@ -701,6 +741,7 @@ async def select_footage_candidates(candidates, scene, query, *, needed: int, re
         inspect_timeout = 120.0
     inspected = 0
     index = 0
+    judge_failures = 0
     while index < len(pool) and len(accepted) < limit and inspected < inspect_budget:
         if renew is not None and not await renew():
             break
@@ -717,6 +758,17 @@ async def select_footage_candidates(candidates, scene, query, *, needed: int, re
                 return None
 
         verdicts = await asyncio.gather(*(_guarded(c) for c in batch))
+        # Judge-unavailable fast-fail: vision_failed means the judge API
+        # itself failed (e.g. Gemini credits depleted, 13 Dec 2026) —
+        # grinding the whole pool only burns time and downloads. Six
+        # judge failures with zero acceptances aborts the scene loudly.
+        judge_failures += sum(
+            1 for v in verdicts
+            if isinstance(v, dict) and v.get("reject_reason") == "vision_failed")
+        if judge_failures >= 6 and not accepted:
+            raise JudgeUnavailableError(
+                "Vision judge unavailable: repeated judge API failures "
+                "(check Gemini billing/credits). Footage cannot be verified.")
         for candidate, verdict in zip(batch, verdicts):
             if len(accepted) >= limit:
                 break
@@ -727,6 +779,19 @@ async def select_footage_candidates(candidates, scene, query, *, needed: int, re
                 accepted.append(verdict)
             else:
                 rejected.append(_reject(verdict, "vision_rejected"))
+        # Judge budget cap: once the operation's judge calls are spent,
+        # stop inspecting. Uninspected candidates are stamped honestly
+        # so the shortfall is visible in the operation record, and the
+        # scene finishes with whatever was accepted.
+        try:
+            from . import api_limits as _al
+            _cap_hit = _al.judge_budget_exhausted()
+        except Exception:
+            _cap_hit = False
+        if _cap_hit and len(accepted) < limit:
+            for _rest in pool[index:]:
+                rejected.append(_reject(_rest, "judge_budget_exhausted"))
+            break
     return accepted, rejected
 
 

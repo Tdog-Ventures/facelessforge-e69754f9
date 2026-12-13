@@ -17,6 +17,15 @@ FF_MAX_PAID_CALLS_PER_OPERATION     int   default 300 (whole auto-attach request
 FF_MAX_API_SPEND_USD_PER_OPERATION  float default 3.00 (whole auto-attach request)
 FF_ESTIMATED_USD_PER_PAID_CALL      float default 0.01
 FF_ALLOW_PAID_API_CALLS             bool  default true (production)
+FF_JUDGE_CAP_FLOOR                  int   default 120 (min judge calls per attach op)
+FF_JUDGE_CAP_PER_SCENE              int   default 3   (judge calls per scene needing footage)
+FF_JUDGE_DAILY_WARN_AUD             float default 0.50 (per-project daily judge+QA warn)
+
+The judge cap (Troy, 13 Dec 2026) bounds Gemini relevance-judge calls per
+attach operation at max(FF_JUDGE_CAP_FLOOR, scenes_needing_footage *
+FF_JUDGE_CAP_PER_SCENE). It exists because failure loops (recovery tiers
+re-judging pools) burned ~7,700 judge-call equivalents in four days while
+a normal 90s video needs ~18. Setting both cap values to 0 disables it.
 """
 from __future__ import annotations
 
@@ -31,6 +40,9 @@ _DEFAULTS = {
     "FF_MAX_PAID_CALLS_PER_OPERATION": 300,
     "FF_MAX_API_SPEND_USD_PER_OPERATION": 3.00,
     "FF_ESTIMATED_USD_PER_PAID_CALL": 0.01,
+    "FF_JUDGE_CAP_FLOOR": 120,
+    "FF_JUDGE_CAP_PER_SCENE": 3,
+    "FF_JUDGE_DAILY_WARN_AUD": 0.50,
 }
 
 
@@ -66,6 +78,9 @@ class ApiLimits:
     max_spend_usd_per_operation: float
     estimated_usd_per_paid_call: float
     allow_paid_calls: bool
+    judge_cap_floor: int
+    judge_cap_per_scene: int
+    judge_daily_warn_aud: float
 
 
 def current_limits() -> ApiLimits:
@@ -78,6 +93,9 @@ def current_limits() -> ApiLimits:
         max_spend_usd_per_operation=_env_float("FF_MAX_API_SPEND_USD_PER_OPERATION"),
         estimated_usd_per_paid_call=_env_float("FF_ESTIMATED_USD_PER_PAID_CALL"),
         allow_paid_calls=_env_flag("FF_ALLOW_PAID_API_CALLS", True),
+        judge_cap_floor=_env_int("FF_JUDGE_CAP_FLOOR"),
+        judge_cap_per_scene=_env_int("FF_JUDGE_CAP_PER_SCENE"),
+        judge_daily_warn_aud=_env_float("FF_JUDGE_DAILY_WARN_AUD"),
     )
 
 
@@ -100,6 +118,10 @@ class OperationBudget:
     paid_calls: int = 0
     spend_usd: float = 0.0
     exhausted_reason: str | None = None
+    judge_calls: int = 0
+    judge_cap: int | None = None
+    judge_cap_hit: bool = False
+    judge_scenes_needing: int = 0
 
     def take_request(self) -> bool:
         if self.requests >= self.limits.max_requests_per_operation:
@@ -125,12 +147,56 @@ class OperationBudget:
         self.paid_calls += count
         self.spend_usd += count * self.limits.estimated_usd_per_paid_call
 
+    def set_judge_cap(self, scenes_needing_footage: int) -> int | None:
+        """Scale the judge cap to this operation's footage shortfall.
+
+        cap = max(floor, scenes_needing * per_scene). A computed cap of 0
+        (both env values 0) disables the cap entirely.
+        """
+        self.judge_scenes_needing = max(0, int(scenes_needing_footage or 0))
+        cap = max(
+            int(self.limits.judge_cap_floor),
+            self.judge_scenes_needing * int(self.limits.judge_cap_per_scene),
+        )
+        self.judge_cap = cap if cap > 0 else None
+        return self.judge_cap
+
+    def take_judge_call(self) -> bool:
+        """Reserve one Gemini judge call. False once the cap is reached.
+
+        The slot is taken before the API call, so attempted calls count:
+        a billed-but-failed call still spent money. Judge API failures
+        are handled separately by the fast-fail in asset_relevance.
+        """
+        if self.judge_cap is not None and self.judge_calls >= self.judge_cap:
+            self.judge_cap_hit = True
+            self.exhausted_reason = "judge_budget_exhausted"
+            return False
+        self.judge_calls += 1
+        return True
+
+    @property
+    def judge_exhausted(self) -> bool:
+        return self.judge_cap is not None and self.judge_calls >= self.judge_cap
+
+    def judge_snapshot(self) -> dict:
+        return {
+            "cap": self.judge_cap,
+            "calls_used": self.judge_calls,
+            "cap_hit": bool(self.judge_cap_hit or self.judge_exhausted),
+            "scenes_needing_footage": self.judge_scenes_needing,
+            "floor": self.limits.judge_cap_floor,
+            "per_scene": self.limits.judge_cap_per_scene,
+            "daily_warn_aud": self.limits.judge_daily_warn_aud,
+        }
+
     def snapshot(self) -> dict:
         return {
             "requests": self.requests,
             "paid_calls": self.paid_calls,
             "spend_usd": round(self.spend_usd, 6),
             "exhausted_reason": self.exhausted_reason,
+            "judge": self.judge_snapshot(),
             "limits": {
                 "max_requests": self.limits.max_requests_per_operation,
                 "max_pages": self.limits.max_pages_per_query,
@@ -138,6 +204,8 @@ class OperationBudget:
                 "max_paid_calls": self.limits.max_paid_calls_per_operation,
                 "max_spend_usd": self.limits.max_spend_usd_per_operation,
                 "allow_paid_calls": self.limits.allow_paid_calls,
+                "judge_cap_floor": self.limits.judge_cap_floor,
+                "judge_cap_per_scene": self.limits.judge_cap_per_scene,
             },
         }
 
@@ -174,3 +242,20 @@ def record_paid_call(count: int = 1) -> None:
     budget = current_budget()
     if budget is not None:
         budget.record_paid(count)
+
+
+def judge_call_permitted() -> bool:
+    """Reserve one Gemini judge call against the operation's judge cap.
+
+    With no budget bound (e.g. render-time QA paths that bind their own
+    or none) judging is uncapped here; the paid-call gate still applies.
+    """
+    budget = current_budget()
+    if budget is None:
+        return True
+    return budget.take_judge_call()
+
+
+def judge_budget_exhausted() -> bool:
+    budget = current_budget()
+    return bool(budget is not None and budget.judge_exhausted)
