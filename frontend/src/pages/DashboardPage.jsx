@@ -1,3 +1,4 @@
+import { DashboardSkeleton } from "@/components/Skeletons";
 import React, { useEffect, useState, useMemo } from "react";
 import { Link } from "react-router-dom";
 import { ArrowUpRight, Plus, FileVideo, CheckCircle2, Activity, DollarSign, TrendingUp, TrendingDown } from "lucide-react";
@@ -235,7 +236,7 @@ export default function DashboardPage() {
             </Link>
           </div>
           {loading ? (
-            <div className="text-sm text-[var(--ff-text-dim)] font-mono">Loading…</div>
+            <DashboardSkeleton />
           ) : projects.length === 0 ? (
             <div className="border border-[var(--ff-border)] border-dashed p-10 text-center rounded-lg bg-[var(--ff-surface)]">
               <p className="text-sm text-[var(--ff-text-muted)] mb-4">No projects yet.</p>

@@ -7,6 +7,7 @@ import "@/App.css";
 import { AuthProvider, useAuth } from "@/lib/auth";
 import { ConfirmProvider } from "@/components/ConfirmDialog";
 import BillingBankTransfer from "@/components/BillingBankTransfer";
+import { AppShellSkeleton } from "@/components/Skeletons";
 
 class ErrorBoundary extends React.Component {
   constructor(props) {
@@ -78,11 +79,7 @@ function Protected({ children, adminOnly = false }) {
     }
   }
   if (user === null) {
-    return (
-      <div className="min-h-screen bg-[var(--ff-bg)] text-[var(--ff-text-dim)] font-mono text-sm flex items-center justify-center">
-        Loading…
-      </div>
-    );
+    return <AppShellSkeleton />;
   }
   if (!user) return <Navigate to="/login" replace />;
   if (adminOnly && user.role !== "admin") return <Navigate to="/app" replace />;
@@ -98,11 +95,7 @@ function Protected({ children, adminOnly = false }) {
 function GuestOnly({ children }) {
   const { user } = useAuth();
   if (user === null) {
-    return (
-      <div className="min-h-screen bg-[var(--ff-bg)] text-[var(--ff-text-dim)] font-mono text-sm flex items-center justify-center">
-        Loading…
-      </div>
-    );
+    return <AppShellSkeleton />;
   }
   if (user) return <Navigate to="/app" replace />;
   return children;
@@ -135,7 +128,7 @@ export default function App() {
             <BrowserRouter>
             <ProductHuntRedirect />
             <ErrorBoundary>
-            <React.Suspense fallback={<div className="min-h-screen bg-[var(--ff-bg)]" />}>
+            <React.Suspense fallback={<AppShellSkeleton />}>
             <Routes>
             <Route path="/" element={<LandingPage />} />
             <Route path="/ph" element={<PHPage />} />

@@ -4,10 +4,17 @@ import StatusBadge from "./StatusBadge";
 import { formatCurrency, formatDuration, relativeTime, qualityColor } from "../lib/format";
 import { Clock, DollarSign } from "lucide-react";
 
+let detailChunkWarmed = false;
+function warmProjectDetailChunk() {
+  if (detailChunkWarmed) return;
+  detailChunkWarmed = true;
+  import("@/pages/ProjectDetailPage").catch(() => { detailChunkWarmed = false; });
+}
+
 export default function ProjectCard({ project, index = 0 }) {
   const color = qualityColor(project.quality_score || 0);
   return (
-    <Link
+    <Link onMouseEnter={warmProjectDetailChunk} onFocus={warmProjectDetailChunk}
       to={`/app/projects/${project.id}`}
       data-testid={`project-card-${project.id}`}
       className={`ff-card-hover ff-rise ${index < 4 ? `ff-rise-${index + 1}` : ""} block border border-[var(--ff-border)] bg-[var(--ff-surface)] p-5 rounded-sm`}

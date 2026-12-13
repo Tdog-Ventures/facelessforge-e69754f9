@@ -1,3 +1,4 @@
+import { ProjectSkeleton } from "@/components/Skeletons";
 import React, { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
@@ -104,7 +105,7 @@ export default function ProjectDetailPage() {
     return (
       <AppShell>
         <TopBar title="Project" />
-        <div className="p-8 text-sm text-[var(--ff-text-dim)] font-mono">Loading…</div>
+        <ProjectSkeleton />
       </AppShell>
     );
   }
