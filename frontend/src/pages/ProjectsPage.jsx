@@ -35,7 +35,7 @@ export default function ProjectsPage() {
     <AppShell>
       <TopBar
         title="Projects"
-        subtitle={`${projects.length} total`}
+        subtitle={loading ? "loading" : `${projects.length} total`}
         right={
           <Link
             to="/app/projects/new"

@@ -4,3 +4,14 @@
     background: var(--ff-bg);
     color: var(--ff-text);
 }
+
+/* Loading skeletons: visible in both themes, gentle pulse. */
+.ff-skeleton {
+  background: color-mix(in srgb, var(--ff-text-dim) 28%, transparent);
+  border-radius: 4px;
+  animation: ff-skeleton-pulse 1.4s ease-in-out infinite;
+}
+@keyframes ff-skeleton-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}

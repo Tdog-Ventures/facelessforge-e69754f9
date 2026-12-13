@@ -2,7 +2,7 @@ import React from "react";
 
 // Layout-shaped loading skeletons: first paint shows the page's shape
 // instead of a blank screen, and content swaps in without layout shift.
-const pulse = "animate-pulse bg-[var(--ff-text-dim)]/25 rounded";
+const pulse = "ff-skeleton";
 
 export function AppShellSkeleton() {
   return (
