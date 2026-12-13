@@ -35,9 +35,9 @@ export default function TopBar({ title, subtitle, right }) {
     >
       <div className="min-w-[150px] flex-1 mr-4">
         <div className="flex items-center gap-3 min-w-0">
-          <h1 className="text-lg font-semibold tracking-tight truncate min-w-0" title={title}>{title}</h1>
+          <h1 className="text-lg font-semibold tracking-tight truncate flex-none max-w-[55%]" title={title}>{title}</h1>
           {subtitle && (
-            <span className="font-mono text-[10px] text-[var(--ff-text-dim)] uppercase tracking-widest truncate min-w-0 hidden md:inline">
+            <span className="font-mono text-[10px] text-[var(--ff-text-dim)] uppercase tracking-widest truncate min-w-0 flex-1 hidden md:inline">
               / {subtitle}
             </span>
           )}
