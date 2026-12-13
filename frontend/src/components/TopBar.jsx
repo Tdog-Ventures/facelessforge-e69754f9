@@ -33,17 +33,17 @@ export default function TopBar({ title, subtitle, right }) {
       data-testid="topbar"
       className="sticky top-0 z-30 h-16 border-b border-[var(--ff-border)] bg-[var(--ff-surface)]/90 backdrop-blur-xl flex items-center justify-between px-8 pl-14 md:pl-8"
     >
-      <div className="min-w-0 flex-1 mr-4">
+      <div className="min-w-[150px] flex-1 mr-4">
         <div className="flex items-center gap-3 min-w-0">
           <h1 className="text-lg font-semibold tracking-tight truncate min-w-0" title={title}>{title}</h1>
           {subtitle && (
-            <span className="font-mono text-[10px] text-[var(--ff-text-dim)] uppercase tracking-widest whitespace-nowrap shrink-0 hidden lg:inline">
+            <span className="font-mono text-[10px] text-[var(--ff-text-dim)] uppercase tracking-widest truncate min-w-0 hidden md:inline">
               / {subtitle}
             </span>
           )}
         </div>
       </div>
-      <div className="flex items-center gap-4">
+      <div className="flex items-center gap-4 shrink-0">
         {right}
         {/* Theme toggle: sun (light) / moon (dark) with accessible labels and focus */}
         <div className="flex items-center" role="group" aria-label="Theme selection">
@@ -78,11 +78,11 @@ export default function TopBar({ title, subtitle, right }) {
             <Moon size={18} strokeWidth={1.5} aria-hidden="true" />
           </button>
         </div>
-        <div className="hidden md:flex items-center gap-2 font-mono text-[11px] text-[var(--ff-text-dim)]">
+        <div className="hidden xl:flex items-center gap-2 font-mono text-[11px] text-[var(--ff-text-dim)]">
           <Activity size={12} strokeWidth={1.5} style={{ color: online ? "var(--ff-success)" : "var(--ff-error)" }} />
           <span>{online ? "SYSTEM · ONLINE" : "SYSTEM · DEGRADED"}</span>
         </div>
-        <div className="hidden md:flex items-center gap-2 font-mono text-[11px] text-[var(--ff-text-dim)]">
+        <div className="hidden xl:flex items-center gap-2 font-mono text-[11px] text-[var(--ff-text-dim)]">
           <Clock size={12} strokeWidth={1.5} />
           <span>{now.toUTCString().split(" ").slice(4, 5)[0]} UTC</span>
         </div>
