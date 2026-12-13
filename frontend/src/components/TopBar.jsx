@@ -33,9 +33,9 @@ export default function TopBar({ title, subtitle, right }) {
       data-testid="topbar"
       className="sticky top-0 z-30 h-16 border-b border-[var(--ff-border)] bg-[var(--ff-surface)]/90 backdrop-blur-xl flex items-center justify-between px-8 pl-14 md:pl-8"
     >
-      <div>
-        <div className="flex items-center gap-3">
-          <h1 className="text-lg font-semibold tracking-tight">{title}</h1>
+      <div className="min-w-0 flex-1 mr-4">
+        <div className="flex items-center gap-3 min-w-0">
+          <h1 className="text-lg font-semibold tracking-tight truncate" title={title}>{title}</h1>
           {subtitle && (
             <span className="font-mono text-[10px] text-[var(--ff-text-dim)] uppercase tracking-widest">
               / {subtitle}

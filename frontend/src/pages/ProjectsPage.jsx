@@ -4,6 +4,7 @@ import { Plus, Search } from "lucide-react";
 import AppShell from "../components/AppShell";
 import TopBar from "../components/TopBar";
 import ProjectCard from "../components/ProjectCard";
+import { ProjectsSkeleton } from "@/components/Skeletons";
 import { api } from "../lib/api";
 import { STATUS_META } from "../lib/format";
 
@@ -72,7 +73,7 @@ export default function ProjectsPage() {
         </div>
 
         {loading ? (
-          <div className="text-sm text-[var(--ff-text-dim)] font-mono">Loading projects…</div>
+          <ProjectsSkeleton />
         ) : filtered.length === 0 ? (
           <div className="border border-[var(--ff-border)] border-dashed p-10 text-center rounded-sm">
             <p className="text-sm text-[var(--ff-text-muted)] mb-4">No projects match your filter.</p>

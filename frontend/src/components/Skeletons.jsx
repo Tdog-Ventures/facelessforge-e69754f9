@@ -2,7 +2,7 @@ import React from "react";
 
 // Layout-shaped loading skeletons: first paint shows the page's shape
 // instead of a blank screen, and content swaps in without layout shift.
-const pulse = "animate-pulse bg-[var(--ff-border)]/60 rounded";
+const pulse = "animate-pulse bg-[var(--ff-text-dim)]/25 rounded";
 
 export function AppShellSkeleton() {
   return (
@@ -55,6 +55,16 @@ export function ProjectSkeleton() {
       <div className={`${pulse} h-36`} />
       <div className={`${pulse} h-48`} />
       <div className={`${pulse} h-32`} />
+    </div>
+  );
+}
+
+export function ProjectsSkeleton() {
+  return (
+    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4" aria-busy="true" aria-label="Loading projects">
+      {[0,1,2,3,4,5].map((i) => (
+        <div key={i} className={`${pulse} h-40`} />
+      ))}
     </div>
   );
 }
