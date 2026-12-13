@@ -248,6 +248,7 @@ class ProviderSettingsUpdate(BaseModel):
     default_tone: Optional[str] = None
     default_visual_style: Optional[str] = None
     default_voice: Optional[str] = None
+    ollama_model: Optional[str] = None
     default_duration: Optional[int] = Field(default=None, ge=5, le=3600)
 
     @field_validator("default_duration")

@@ -5598,6 +5598,7 @@ SETTINGS_DEFAULTS = {
     "default_aspect_ratio": "9:16",
     "cost_limit_monthly": 50.0,
     "preferred_provider": "deepseek/deepseek-chat",
+    "ollama_model": "qwen2.5:3b-instruct",
 }
 
 
@@ -5617,7 +5618,8 @@ async def _enforce_cost_limit(db, user):
     s = await _settings_for(db, user["id"])
     from ..byok import decrypted_keys as _byok_keys
     set_context(user_id=user["id"], preferred_provider=s.get("preferred_provider"),
-                provider_keys=_byok_keys(s.get("provider_keys")))
+                provider_keys=_byok_keys(s.get("provider_keys")),
+                ollama_model=s.get("ollama_model"))
     limit = float(s.get("cost_limit_monthly") or 0)
     if limit > 0:
         spend = await month_spend_usd(db, user["id"])
@@ -5722,8 +5724,41 @@ async def test_provider_key_endpoint(provider: str, user=Depends(get_current_use
     db = get_db()
     s = await _settings_for(db, user["id"])
     keys = decrypted_keys(s.get("provider_keys"))
-    result = await test_provider_key(provider, key_override=keys.get(provider))
+    result = await test_provider_key(provider, key_override=keys.get(provider),
+                                     ollama_model=s.get("ollama_model"))
     return {"provider": provider, **result}
+
+
+@router.get("/providers/ollama/models")
+async def ollama_models(user=Depends(get_current_user)):
+    """List local Ollama generation models for the Settings dropdown."""
+    from ..generation import ollama_base_url, OLLAMA_DEFAULT_MODEL
+    import httpx as _httpx
+    db = get_db()
+    s = await _settings_for(db, user["id"])
+    selected = (s.get("ollama_model") or OLLAMA_DEFAULT_MODEL).strip()
+    try:
+        async with _httpx.AsyncClient(timeout=_httpx.Timeout(connect=3.0, read=8.0, write=5.0, pool=2.0)) as client:
+            resp = await client.get(ollama_base_url() + "/api/tags")
+        if resp.status_code != 200:
+            return {"reachable": False, "models": [], "selected": selected,
+                    "message": "Local model unreachable."}
+        models = []
+        for m in (resp.json().get("models") or []):
+            name = (m.get("name") or "").strip()
+            if not name:
+                continue
+            details = m.get("details") or {}
+            families = [str(f).lower() for f in (details.get("families") or [])]
+            family = str(details.get("family") or "").lower()
+            if "embed" in name.lower() or "bert" in families or "bert" in family:
+                continue  # embedding-only model — cannot generate text
+            models.append({"name": name, "size": m.get("size")})
+        return {"reachable": True, "models": models, "selected": selected,
+                "message": "" if models else "No generation models installed on the local model server."}
+    except Exception:
+        return {"reachable": False, "models": [], "selected": selected,
+                "message": "Local model unreachable."}
 
 
 # ============================ ADMIN USERS ============================

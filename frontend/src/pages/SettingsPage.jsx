@@ -33,6 +33,7 @@ export default function SettingsPage() {
   const [keyDrafts, setKeyDrafts] = useState({});
   const [keyBusy, setKeyBusy] = useState({});
   const [keyResults, setKeyResults] = useState({});
+  const [ollamaModels, setOllamaModels] = useState(null); // null=loading, {reachable, models, message}
 
   useEffect(() => {
     (async () => {
@@ -45,6 +46,12 @@ export default function SettingsPage() {
         const { data } = await api.get("/billing/balance");
         setBilling(data);
       } catch {/* billing card degrades to link only */}
+      try {
+        const { data } = await api.get("/providers/ollama/models");
+        setOllamaModels(data);
+      } catch {
+        setOllamaModels({ reachable: false, models: [], message: "Local model unreachable." });
+      }
     })();
   }, []);
 
@@ -64,6 +71,7 @@ export default function SettingsPage() {
         default_aspect_ratio: settings.default_aspect_ratio,
         cost_limit_monthly: Number(settings.cost_limit_monthly),
         preferred_provider: normProvider(settings.preferred_provider),
+        ollama_model: settings.ollama_model || "qwen2.5:3b-instruct",
       });
       data.preferred_provider = normProvider(data.preferred_provider);
       setSettings({ ...settings, ...data });
@@ -179,6 +187,32 @@ export default function SettingsPage() {
             <p className="font-mono text-[10px] text-[var(--ff-text-dim)] mt-2">
               If every provider fails, generation stops with an error — it never substitutes a template script.
             </p>
+            {normProvider(settings.preferred_provider) === "ollama" && (
+              <div className="mt-4" data-testid="ollama-model-picker">
+                <L>Local model</L>
+                {ollamaModels === null ? (
+                  <p className="font-mono text-[10px] text-[var(--ff-text-dim)]">Checking the local model server…</p>
+                ) : !ollamaModels.reachable ? (
+                  <p className="font-mono text-[10px] text-red-400" data-testid="ollama-unreachable">
+                    Local model unreachable — the Ollama server did not answer. Generation will fall back to the cloud providers.
+                  </p>
+                ) : ollamaModels.models.length === 0 ? (
+                  <p className="font-mono text-[10px] text-red-400">No generation models installed on the local model server.</p>
+                ) : (
+                  <select
+                    data-testid="setting-ollama-model"
+                    value={settings.ollama_model || ollamaModels.selected || "qwen2.5:3b-instruct"}
+                    onChange={(e) => setSettings({ ...settings, ollama_model: e.target.value })}
+                    className={inp + " font-mono text-xs"}
+                  >
+                    {ollamaModels.models.map((m) => (<option key={m.name} value={m.name}>{m.name}</option>))}
+                  </select>
+                )}
+                <p className="font-mono text-[10px] text-[var(--ff-text-dim)] mt-2">
+                  Runs free on the EthinX server. Save settings to keep your choice.
+                </p>
+              </div>
+            )}
             <div className="mt-4 space-y-3" data-testid="provider-keys">
               <L>Your own API keys (optional)</L>
               <p className="font-mono text-[10px] text-[var(--ff-text-dim)] -mt-2">

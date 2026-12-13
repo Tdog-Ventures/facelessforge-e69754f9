@@ -25,7 +25,7 @@ logger = logging.getLogger("facelessforge.cost_telemetry")
 _CTX: contextvars.ContextVar[dict] = contextvars.ContextVar("ff_cost_ctx", default={})
 
 
-def set_context(*, project_id=None, scene_id=None, op_id=None, job_id=None, user_id=None, preferred_provider=None, provider_keys=None):
+def set_context(*, project_id=None, scene_id=None, op_id=None, job_id=None, user_id=None, preferred_provider=None, provider_keys=None, ollama_model=None):
     ctx = dict(_CTX.get() or {})
     if project_id:
         ctx["project_id"] = str(project_id)
@@ -41,6 +41,8 @@ def set_context(*, project_id=None, scene_id=None, op_id=None, job_id=None, user
         ctx["preferred_provider"] = str(preferred_provider)
     if provider_keys is not None:
         ctx["provider_keys"] = dict(provider_keys)
+    if ollama_model:
+        ctx["ollama_model"] = str(ollama_model)
     _CTX.set(ctx)
 
 

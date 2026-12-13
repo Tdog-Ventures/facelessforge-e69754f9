@@ -6,7 +6,7 @@ Falls back to deterministic generation if no LLM is available.
 from __future__ import annotations
 from app.scene_terms import derive_search_terms, derive_visual_query
 from app.visual_query import extract_visual_keywords, is_garbage_token, truncate_words
-from app.timing import TimingContract, normalize_scene_timeline, target_word_count
+from app.timing import TimingContract, normalize_scene_timeline, target_word_count, words_per_minute
 
 import json
 import logging
@@ -284,7 +284,7 @@ def provider_models() -> dict:
         "kimi": os.environ.get("KIMI_MODEL", "kimi-k2-0711-preview").strip() or "kimi-k2-0711-preview",
         "openai": os.environ.get("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini",
         "groq": os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile",
-        "ollama": (os.environ.get("OLLAMA_MODEL") or "").strip(),
+        "ollama": _ollama_model(),
     }
 
 def _user_provider_keys() -> dict:
@@ -351,17 +351,47 @@ async def _openai_compatible_json(provider: str, url: str, model: str, system: s
     return None, _plain_provider_error(provider, resp.status_code, resp.text[:300])
 
 
-async def test_provider_key(provider: str, key_override: str | None = None) -> dict:
+OLLAMA_DEFAULT_MODEL = "qwen2.5:3b-instruct"
+
+
+def ollama_base_url() -> str:
+    url = (os.environ.get("OLLAMA_URL") or "http://localhost:11434/api/generate").strip()
+    return url.split("/api/")[0].rstrip("/")
+
+
+def _ollama_model() -> str:
+    """User's Settings choice first, then env, then the built-in default."""
+    try:
+        from .cost_telemetry import get_context as _gc
+        chosen = str(_gc().get("ollama_model") or "").strip()
+        if chosen:
+            return chosen
+    except Exception:
+        pass
+    return (os.environ.get("OLLAMA_MODEL") or "").strip() or OLLAMA_DEFAULT_MODEL
+
+
+async def test_provider_key(provider: str, key_override: str | None = None,
+                            ollama_model: str | None = None) -> dict:
     """Minimal live call to prove a key works. Never logs the key."""
     provider = (provider or "").strip().lower()
     try:
         if provider == "ollama":
-            url = (os.environ.get("OLLAMA_URL") or "http://localhost:11434/api/generate").strip()
-            base = url.split("/api/")[0]
-            async with httpx.AsyncClient(timeout=httpx.Timeout(connect=3.0, read=10.0, write=5.0, pool=2.0)) as client:
-                resp = await client.get(base + "/api/tags")
+            model = (ollama_model or "").strip() or _ollama_model()
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(connect=3.0, read=60.0, write=5.0, pool=2.0)) as client:
+                    resp = await client.post(
+                        ollama_base_url() + "/api/generate",
+                        json={"model": model, "prompt": "Reply with the single word OK.",
+                              "stream": False, "options": {"num_predict": 4}},
+                    )
+            except Exception:
+                return {"ok": False, "message": "Local model unreachable — the Ollama server did not answer."}
             if resp.status_code == 200:
-                return {"ok": True, "message": "Local model is reachable."}
+                text = (resp.json().get("response") or "").strip()
+                if text:
+                    return {"ok": True, "message": f"Local model works — {model} answered."}
+                return {"ok": False, "message": f"Local model {model} answered with no text."}
             return {"ok": False, "message": _plain_provider_error("ollama", resp.status_code, resp.text[:200])}
         key = (key_override or "").strip()
         byok = bool(key)
@@ -533,7 +563,7 @@ async def _llm_json(system: str, user: str, cache_key: str = "") -> Optional[dic
     # 1. Local Ollama only when a model is configured. A blank OLLAMA_MODEL
     # must not spend two 600s attempts on llama3 before the cloud fallbacks,
     # and a bad timeout value must not block the cloud providers either.
-    ollama_model = os.environ.get("OLLAMA_MODEL", "").strip()
+    ollama_model = _ollama_model()
     ollama_read = 60.0
     ollama_timeout = httpx.Timeout(connect=2.0, read=ollama_read, write=10.0, pool=2.0)
     ollama_url = os.environ.get("OLLAMA_URL", "http://localhost:11434/api/generate").strip() or "http://localhost:11434/api/generate"
@@ -902,7 +932,7 @@ def _finalize_script(out: dict, narration_duration: float = None) -> dict:
             pass
     words = len(re.findall(r"\b\w+\b", full))
     out["word_count"] = words
-    out["estimated_duration"] = int(words / 2.5)
+    out["estimated_duration"] = int(words * 60 / words_per_minute())
     # Duration-awareness: record the word budget the narration called for so
     # shortfalls are visible early instead of surfacing later as a render
     # "rebuild" (e.g. a 48-word script against a 30s target).
@@ -1175,6 +1205,44 @@ SCENE_SYSTEM = (
 )
 
 
+def _scene_duration_seconds() -> int:
+    """Scene length in seconds. Troy set 10s on 13 Dec 2026 (was 30s).
+    Env-overridable via SCENE_DURATION_SECONDS, clamped to a sane 5-30s."""
+    try:
+        value = int(os.environ.get("SCENE_DURATION_SECONDS", "10"))
+    except (TypeError, ValueError):
+        value = 10
+    return max(5, min(30, value))
+
+
+def _scene_batch_size() -> int:
+    """Scenes per visual-planning LLM call. A 30-minute video is ~180
+    scenes at 10s; one call cannot reliably return that much JSON, so
+    planning is batched. Env SCENE_PLAN_BATCH_SIZE, clamped 4-25."""
+    try:
+        value = int(os.environ.get("SCENE_PLAN_BATCH_SIZE", "12"))
+    except (TypeError, ValueError):
+        value = 12
+    return max(4, min(25, value))
+
+
+def _fallback_scene(chunk: str, idx: int, scene_count: int, scene_duration: int) -> dict:
+    """Deterministic scene for one exact narration chunk, used when a
+    planning batch fails or returns too few scenes. Visuals derive from
+    the chunk's own words, never from raw topic text."""
+    terms = derive_search_terms(chunk, idx, scene_count)
+    return {
+        "scene_number": idx + 1,
+        "start_time": float(idx * scene_duration),
+        "end_time": float((idx + 1) * scene_duration),
+        "duration": float(scene_duration),
+        "narration_text": chunk,
+        "visual_direction": f"stock b-roll illustrating: {terms[0]}" if terms else "stock b-roll",
+        "caption_text": truncate_words(chunk, 80) or f"Part {idx + 1}",
+        "search_terms": terms,
+    }
+
+
 def _clean_search_terms(terms: list, narration: str, *, min_terms: int = 4) -> list[str]:
     """Filter LLM search_terms down to real stock-video query terms and
     top up from the narration until we hold at least ``min_terms``.
@@ -1371,11 +1439,15 @@ def _scene_visual_prompt(
     topic: str,
     niche: str,
     visual_style: str = "cinematic b-roll",
+    start_index: int = 1,
 ) -> str:
-    """Ask for visuals per scene. Each scene's own narration is the source, not a prefix of the script."""
+    """Ask for visuals per scene. Each scene's own narration is the source, not a prefix of the script.
+
+    ``exact_chunks`` may be one batch of a longer plan; ``start_index`` is
+    the global 1-based number of the batch's first scene."""
     scene_count = len(exact_chunks)
     blocks = []
-    for index, chunk in enumerate(exact_chunks, start=1):
+    for index, chunk in enumerate(exact_chunks, start=start_index):
         visible = chunk if len(chunk) <= 1500 else chunk[:1500].rsplit(" ", 1)[0]
         blocks.append(f"Scene {index} narration:\n{visible}")
     narrations = "\n\n".join(blocks)
@@ -1386,9 +1458,9 @@ scene's visuals against its own narrated claim and keep distinct eras separate.
 Return strict JSON with this exact shape:
 {{"scenes": [
   {{
-    "scene_number": 1,
-    "start_time": 0.0,
-    "end_time": {scene_duration}.0,
+    "scene_number": {start_index},
+    "start_time": {(start_index - 1) * scene_duration}.0,
+    "end_time": {start_index * scene_duration}.0,
     "duration": {scene_duration}.0,
     "narration_text": "exact script excerpt for this scene",
     "visual_direction": "what stock footage to show — be specific to the topic",
@@ -1404,7 +1476,7 @@ Retain the exact sport or activity, named event, person, team, place and date
 in the search phrases where they matter. Never substitute a similar event or
 label an unidentified subject. Describe a factual map, score graphic, or
 timeline when that communicates the claim better than generic stock.
-You MUST generate exactly {scene_count} scenes - no more, no less.
+You MUST generate exactly {scene_count} scenes - no more, no less - numbered {start_index} to {start_index + scene_count - 1}.
 
 Do not include BEAT markers, section headers, or structural labels in narration_text or caption_text.
 
@@ -1420,93 +1492,100 @@ async def generate_scene_plan(project: dict, script: dict) -> list[dict]:
     timing = TimingContract.from_project(project)
     narration_dur = timing.narration_seconds
     # The model decides semantics only. Code owns all frame timestamps.
-    scene_duration = 30
+    scene_duration = _scene_duration_seconds()
     scene_count = max(1, math.ceil(narration_dur / scene_duration))
     full_script = script.get("full_script", "")
     if not isinstance(full_script, str):
         full_script = ""
+    # Word guard: a scene needs at least ~2 spoken words or it starves
+    # into an empty chunk (short manual scripts under long targets).
+    # Generated scripts run ~25 words per 10s scene, so this never bites
+    # them; it only stops starved plans.
+    word_count = len(full_script.split())
+    if word_count:
+        scene_count = min(scene_count, max(1, word_count // 2))
     exact_chunks = _split_script_exact(full_script, scene_count)
-
-    user = _scene_visual_prompt(
-        exact_chunks,
-        narration_dur=narration_dur,
-        target_dur=target_dur,
-        scene_duration=scene_duration,
-        topic=project.get("topic", project.get("title", "")),
-        niche=project.get("niche", "business"),
-    )
-
-    result = await _llm_json(SCENE_SYSTEM, user, f"scenes-{project.get('id', uuid.uuid4())}")
-    if result and isinstance(result.get("scenes"), list):
-        coerced = _coerce_scenes(result["scenes"])
-        for _sc in coerced:
-            _sc["visual_style_params"] = visual_style_params(project.get("visual_style"))
-        if coerced:
-            # Enforce semantic count, then discard every model-supplied timestamp.
-            if len(coerced) != scene_count:
-                logger.warning("LLM scene count mismatch: got %s expected %s, slicing/padding", len(coerced), scene_count)
-                if len(coerced) > scene_count:
-                    coerced = coerced[:scene_count]
-                else:
-                    while len(coerced) < scene_count:
-                        idx = len(coerced)
-                        start = idx * scene_duration
-                        coerced.append({
-                            "scene_number": idx + 1,
-                            "start_time": float(start),
-                            "end_time": float(start + scene_duration),
-                            "duration": float(scene_duration),
-                            "narration_text": "",
-                            "visual_direction": "",
-                            "caption_text": "",
-                            "search_terms": [],
-                        })
-            # Code owns narration: model text may paraphrase or invent claims.
-            # Keep its visual planning, but lock every word to the approved script.
-            for idx, scene in enumerate(coerced):
-                scene["narration_text"] = exact_chunks[idx]
-                # Captions are viewer-facing too: derive them from the approved
-                # narration rather than a model paraphrase.
-                first_sentence = re.split(r'(?<=[.!?])\s+', exact_chunks[idx])[0]
-                scene["caption_text"] = truncate_words(first_sentence, 80)
-                if not scene.get("visual_direction"):
-                    scene["visual_direction"] = f"stock b-roll illustrating: {exact_chunks[idx][:80]}"
-                if not scene.get("search_terms"):
-                    scene["search_terms"] = derive_search_terms(exact_chunks[idx], idx, scene_count)
-            joined = " ".join(scene["narration_text"] for scene in coerced)
-            expected = " ".join(full_script.split())
-            if joined != expected:
-                logger.warning("LLM scene narration did not preserve script; using exact fallback split")
-            else:
-                return normalize_scene_timeline(
-                    coerced,
-                    narration_frames=timing.narration_frames,
-                    fps=timing.fps,
-                )
-
-    # Deterministic fallback — visuals derived from each scene's exact
-    # narration chunk, never from the raw project topic/description text.
-    scene_dur = narration_dur / scene_count
-    scenes = []
-    for i, narration in enumerate(exact_chunks):
-        start = i * scene_dur
-        terms = derive_search_terms(narration, i, scene_count)
-        scenes.append({
-            "scene_number": i + 1,
-            "start_time": round(start, 1),
-            "end_time": round(start + scene_dur, 1),
-            "duration": round(scene_dur, 1),
-            "narration_text": narration,
-            "visual_direction": f"stock b-roll illustrating: {terms[0]}",
-            "caption_text": truncate_words(narration, 80) or f"Part {i + 1}",
-            "search_terms": terms,
-        })
+    scene_count = len(exact_chunks)
+    batch_size = _scene_batch_size()
+    style_params = visual_style_params(project.get("visual_style"))
+    scenes: list[dict] = []
+    batch_failures = 0
+    batch_total = max(1, math.ceil(scene_count / batch_size))
+    for start in range(0, scene_count, batch_size):
+        batch_chunks = exact_chunks[start:start + batch_size]
+        user = _scene_visual_prompt(
+            batch_chunks,
+            narration_dur=narration_dur,
+            target_dur=target_dur,
+            scene_duration=scene_duration,
+            topic=project.get("topic", project.get("title", "")),
+            niche=project.get("niche", "business"),
+            visual_style=project.get("visual_style") or "cinematic b-roll",
+            start_index=start + 1,
+        )
+        result = await _llm_json(
+            SCENE_SYSTEM, user,
+            f"scenes-{project.get('id', uuid.uuid4())}-b{start // batch_size}",
+        )
+        coerced = (
+            _coerce_scenes(result["scenes"])
+            if result and isinstance(result.get("scenes"), list)
+            else []
+        )
+        if not coerced:
+            batch_failures += 1
+            logger.warning(
+                "scene plan batch %s/%s returned no usable scenes; keyword fallback for %s scenes",
+                start // batch_size + 1, batch_total, len(batch_chunks),
+            )
+        if len(coerced) > len(batch_chunks):
+            logger.warning(
+                "LLM scene count mismatch in batch %s: got %s expected %s, slicing",
+                start // batch_size + 1, len(coerced), len(batch_chunks),
+            )
+            coerced = coerced[:len(batch_chunks)]
+        for offset, chunk in enumerate(batch_chunks):
+            idx = start + offset
+            scene = coerced[offset] if offset < len(coerced) else _fallback_scene(
+                chunk, idx, scene_count, scene_duration
+            )
+            scene["scene_number"] = idx + 1
+            scene["start_time"] = float(idx * scene_duration)
+            scene["end_time"] = float((idx + 1) * scene_duration)
+            scene["duration"] = float(scene_duration)
+            # Code owns narration: model text may paraphrase or invent
+            # claims. Keep its visual planning, lock every word to the
+            # approved script. Captions derive from the same chunk.
+            scene["narration_text"] = chunk
+            first_sentence = re.split(r'(?<=[.!?])\s+', chunk)[0] if chunk else ""
+            scene["caption_text"] = truncate_words(first_sentence, 80) or f"Part {idx + 1}"
+            if not scene.get("visual_direction"):
+                scene["visual_direction"] = f"stock b-roll illustrating: {chunk[:80]}"
+            scene["search_terms"] = _clean_search_terms(scene.get("search_terms") or [], chunk)
+            if not scene["search_terms"]:
+                scene["search_terms"] = derive_search_terms(chunk, idx, scene_count)
+            scene["visual_style_params"] = dict(style_params)
+            scenes.append(scene)
+    if batch_failures:
+        logger.warning(
+            "scene plan completed with %s/%s batches on keyword fallback",
+            batch_failures, batch_total,
+        )
+    joined = " ".join(scene["narration_text"] for scene in scenes)
+    expected = " ".join(full_script.split())
+    if joined != expected:
+        logger.warning("scene narration did not preserve script; using exact fallback split")
+        scenes = [
+            _fallback_scene(chunk, i, scene_count, scene_duration)
+            for i, chunk in enumerate(exact_chunks)
+        ]
+        for scene in scenes:
+            scene["visual_style_params"] = dict(style_params)
     return normalize_scene_timeline(
         scenes,
         narration_frames=timing.narration_frames,
         fps=timing.fps,
     )
-
 
 # ------------------------------ METADATA ------------------------------
 
