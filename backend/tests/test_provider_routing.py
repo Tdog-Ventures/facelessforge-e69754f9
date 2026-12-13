@@ -87,3 +87,12 @@ def test_preferred_deepseek_attempted_first(monkeypatch):
     assert out == {"full_script": "hello world script"}
     assert "deepseek.com" in _FakeClient.calls[0]
     assert len(_FakeClient.calls) == 1
+
+
+def test_chain_has_no_kimi_step():
+    from app.generation import provider_status
+    set_context(preferred_provider="deepseek/deepseek-chat")
+    assert "kimi" not in generation.provider_chain()
+    assert all(p["id"] != "kimi" for p in provider_status())
+    set_context(preferred_provider="kimi/kimi-k2")  # legacy setting falls back safely
+    assert generation.provider_chain()[0] == "deepseek"

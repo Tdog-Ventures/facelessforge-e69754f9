@@ -318,7 +318,6 @@ async def generate_broll_keywords(
         if not kws:
             for provider, url, model in (
                 ("DEEPSEEK_API_KEY", "https://api.deepseek.com/chat/completions", "deepseek-chat"),
-                ("KIMI_API_KEY", "https://api.moonshot.cn/v1/chat/completions", os.environ.get("KIMI_MODEL", "kimi-k2-0711-preview")),
             ):
                 key = os.environ.get(provider, "").strip()
                 if not key:

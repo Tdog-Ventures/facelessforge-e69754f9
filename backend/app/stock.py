@@ -381,7 +381,7 @@ async def _llm_visual_query(sentence: str) -> str:
     prompt=('Generate a 3-word Pexels search query for B-roll that visually represents: '
             f'"{sentence[:400]}" in the context of software engineering / business productivity. '
             'Return only visual nouns, no abstract words.')
-    for provider in ("DEEPSEEK_API_KEY","KIMI_API_KEY","MOONSHOT_API_KEY","ANTHROPIC_API_KEY"):
+    for provider in ("DEEPSEEK_API_KEY","ANTHROPIC_API_KEY"):
         key=os.environ.get(provider,"").strip()
         if not key: continue
         try:
@@ -391,11 +391,6 @@ async def _llm_visual_query(sentence: str) -> str:
                     if r.status_code==200:
                         txt=re.sub(r"[^a-z0-9 ]"," ",r.json()["choices"][0]["message"]["content"].strip().lower())
                         return _strip_pexels_abstract(txt) or _strip_pexels_abstract(sentence)
-            elif provider in ("KIMI_API_KEY","MOONSHOT_API_KEY"):
-                async with httpx.AsyncClient(timeout=20) as c:
-                    r=await c.post("https://api.moonshot.cn/v1/chat/completions", headers={"Authorization":f"Bearer {key}","Content-Type":"application/json"}, json={"model":os.environ.get("KIMI_MODEL","kimi-k2-0711-preview"),"messages":[{"role":"user","content":prompt}],"temperature":0.3,"max_tokens":30})
-                    if r.status_code==200:
-                        return _strip_pexels_abstract(re.sub(r"[^a-z0-9 ]"," ",r.json()["choices"][0]["message"]["content"].strip().lower()))
             else:
                 async with httpx.AsyncClient(timeout=20) as c:
                     r=await c.post("https://api.anthropic.com/v1/messages", headers={"x-api-key":key,"anthropic-version":"2023-06-01","Content-Type":"application/json"}, json={"model":os.environ.get("LLM_MODEL","claude-sonnet-4-5-20250929"),"max_tokens":30,"messages":[{"role":"user","content":prompt}]})

@@ -225,14 +225,14 @@ def _preferred_provider_key() -> str:
         return "anthropic"
     if raw.startswith("gemini") or raw.startswith("google"):
         return "gemini"
-    if raw.startswith("kimi") or raw.startswith("moonshot"):
-        return "kimi"
     return "deepseek"
 
 
 def provider_chain() -> list:
     """Cloud provider order: the user's preferred provider first."""
-    order = ["deepseek", "kimi", "anthropic", "gemini"]
+    # Kimi removed 13 Dec 2026: its fallback key is dead (401 on probe) —
+    # a silently-failing chain step helps no one. Live providers only.
+    order = ["deepseek", "anthropic", "gemini"]
     pref = _preferred_provider_key()
     return [pref] + [p for p in order if p != pref]
 
@@ -246,7 +246,6 @@ def provider_status() -> list:
         {"id": "deepseek", "label": "DeepSeek", "model": models["deepseek"], "configured": _set("DEEPSEEK_API_KEY")},
         {"id": "anthropic", "label": "Anthropic (Claude)", "model": models["anthropic"], "configured": _set("ANTHROPIC_API_KEY")},
         {"id": "gemini", "label": "Google Gemini", "model": models["gemini"], "configured": _set("GOOGLE_API_KEY", "GOOGLE_GENAI_API_KEY", "GEMINI_API_KEY")},
-        {"id": "kimi", "label": "Kimi (Moonshot)", "model": models["kimi"], "configured": _set("KIMI_API_KEY", "MOONSHOT_API_KEY")},
         {"id": "ollama", "label": "Local model (Ollama)", "model": models["ollama"], "configured": bool(models["ollama"])},
     ]
 
@@ -259,6 +258,12 @@ async def _record_llm_cost(provider: str, model: str, response_data) -> None:
         await record_model_call(call_kind="llm_json", model=model, provider=provider, response=response_data)
     except Exception:
         logger.warning("llm cost telemetry failed", exc_info=True)
+
+
+def _google_api_key() -> str:
+    """One Google key name: GOOGLE_API_KEY. GOOGLE_GENAI_API_KEY is a
+    read-fallback for one release so a lagging env cannot break Gemini."""
+    return (os.environ.get("GOOGLE_API_KEY") or os.environ.get("GOOGLE_GENAI_API_KEY") or os.environ.get("GEMINI_API_KEY") or "").strip()
 
 
 def provider_models() -> dict:
@@ -332,7 +337,7 @@ async def _cloud_provider_json(provider: str, system: str, user: str, cache_key:
                     return parsed, None
             return None, f"Claude {resp.status_code}: {resp.text[:300]}"
         if provider == "gemini":
-            key = (os.environ.get("GOOGLE_API_KEY") or os.environ.get("GOOGLE_GENAI_API_KEY") or os.environ.get("GEMINI_API_KEY") or "").strip()
+            key = _google_api_key()
             if not key:
                 return None, None
             model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"

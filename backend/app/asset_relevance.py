@@ -367,7 +367,7 @@ async def judge_frame(image: bytes, mime: str, narration: str, query: str) -> di
     # safe: it cannot smuggle unusable footage past the visual gate.
     if not api_limits.paid_call_permitted():
         return {"accepted": False, "score": None, "reason": "paid_api_not_authorised"}
-    key = (os.getenv("GOOGLE_GENAI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+    key = (os.getenv("GOOGLE_API_KEY") or os.getenv("GOOGLE_GENAI_API_KEY") or "").strip()
     if not key or not image:
         return {"accepted": False, "score": None, "reason": "vision_unconfigured"}
     model = (os.getenv("DIRECTOR_GEMINI_MODEL") or _JUDGE_MODEL).strip() or _JUDGE_MODEL

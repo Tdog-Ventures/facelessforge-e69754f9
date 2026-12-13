@@ -133,7 +133,7 @@ async def _llm_visual_query(sentence: str) -> str:
         'Return only visual nouns, no abstract words.'
     )
     # Try DeepSeek → Kimi → Claude (same keys as generation.py), else fallback
-    for provider in ("DEEPSEEK_API_KEY", "KIMI_API_KEY", "MOONSHOT_API_KEY", "ANTHROPIC_API_KEY"):
+    for provider in ("DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY"):
         key = os.environ.get(provider, "").strip()
         if not key:
             continue
@@ -147,15 +147,6 @@ async def _llm_visual_query(sentence: str) -> str:
                         txt=r.json()["choices"][0]["message"]["content"].strip().lower()
                         txt=re.sub(r"[^a-z0-9 ]"," ",txt)
                         return _strip_abstract_words(txt) or _strip_abstract_words(sentence)
-            elif provider in ("KIMI_API_KEY","MOONSHOT_API_KEY"):
-                url="https://api.moonshot.cn/v1/chat/completions"
-                model=os.environ.get("KIMI_MODEL","kimi-k2-0711-preview")
-                async with httpx.AsyncClient(timeout=20) as c:
-                    r=await c.post(url, headers={"Authorization":f"Bearer {key}","Content-Type":"application/json"},
-                        json={"model":model,"messages":[{"role":"user","content":prompt}],"temperature":0.3,"max_tokens":30})
-                    if r.status_code==200:
-                        txt=r.json()["choices"][0]["message"]["content"].strip().lower()
-                        return _strip_abstract_words(re.sub(r"[^a-z0-9 ]"," ",txt))
             else:
                 async with httpx.AsyncClient(timeout=20) as c:
                     r=await c.post("https://api.anthropic.com/v1/messages",

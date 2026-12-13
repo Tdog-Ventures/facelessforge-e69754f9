@@ -168,7 +168,7 @@ def _vertex_response_config(types: Any) -> Any:
 
 def _gemini_api_key_evaluator() -> VisionEvaluator | None:
     """Frame QA through the Gemini API key. Production stays on Vertex unless this is selected."""
-    key = (os.getenv("GOOGLE_GENAI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+    key = (os.getenv("GOOGLE_API_KEY") or os.getenv("GOOGLE_GENAI_API_KEY") or "").strip()
     if not key:
         return None
     model = (

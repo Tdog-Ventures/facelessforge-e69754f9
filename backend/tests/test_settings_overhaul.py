@@ -75,7 +75,8 @@ def test_provider_chain_prefers_setting():
     set_context(preferred_provider="gemini/gemini-3-flash-preview")
     assert provider_chain()[0] == "gemini"
     set_context(preferred_provider="deepseek/deepseek-chat")
-    assert provider_chain() == ["deepseek", "kimi", "anthropic", "gemini"]
+    assert provider_chain() == ["deepseek", "anthropic", "gemini"]
+    assert "kimi" not in provider_chain()
 
 
 def test_provider_status_never_leaks_keys(monkeypatch):

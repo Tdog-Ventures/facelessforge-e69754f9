@@ -182,7 +182,7 @@ async def gemini_choices(beats: list[dict]) -> dict:
     if not api_limits.paid_call_permitted():
         raise DirectorError("Paid planning calls are not authorised; no plan was generated")
     api_limits.record_paid_call()
-    key = (os.getenv("GOOGLE_GENAI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+    key = (os.getenv("GOOGLE_API_KEY") or os.getenv("GOOGLE_GENAI_API_KEY") or "").strip()
     if not key:
         raise DirectorError("Gemini is not configured; no plan was generated")
     model = os.getenv("DIRECTOR_GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
