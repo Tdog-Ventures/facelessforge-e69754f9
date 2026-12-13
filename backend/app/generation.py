@@ -241,14 +241,34 @@ def provider_status() -> list:
     """Per-provider key configuration (never the key itself)."""
     def _set(*names):
         return any((os.environ.get(n) or "").strip() for n in names)
+    models = provider_models()
     return [
-        {"id": "deepseek", "label": "DeepSeek", "configured": _set("DEEPSEEK_API_KEY")},
-        {"id": "anthropic", "label": "Anthropic (Claude)", "configured": _set("ANTHROPIC_API_KEY")},
-        {"id": "gemini", "label": "Google Gemini", "configured": _set("GOOGLE_API_KEY", "GOOGLE_GENAI_API_KEY", "GEMINI_API_KEY")},
-        {"id": "kimi", "label": "Kimi (Moonshot)", "configured": _set("KIMI_API_KEY", "MOONSHOT_API_KEY")},
-        {"id": "ollama", "label": "Local model (Ollama)", "configured": bool((os.environ.get("OLLAMA_MODEL") or "").strip())},
+        {"id": "deepseek", "label": "DeepSeek", "model": models["deepseek"], "configured": _set("DEEPSEEK_API_KEY")},
+        {"id": "anthropic", "label": "Anthropic (Claude)", "model": models["anthropic"], "configured": _set("ANTHROPIC_API_KEY")},
+        {"id": "gemini", "label": "Google Gemini", "model": models["gemini"], "configured": _set("GOOGLE_API_KEY", "GOOGLE_GENAI_API_KEY", "GEMINI_API_KEY")},
+        {"id": "kimi", "label": "Kimi (Moonshot)", "model": models["kimi"], "configured": _set("KIMI_API_KEY", "MOONSHOT_API_KEY")},
+        {"id": "ollama", "label": "Local model (Ollama)", "model": models["ollama"], "configured": bool(models["ollama"])},
     ]
 
+
+
+async def _record_llm_cost(provider: str, model: str, response_data) -> None:
+    """Record real tokens + computed cost for one answered LLM call."""
+    try:
+        from .cost_telemetry import record_model_call
+        await record_model_call(call_kind="llm_json", model=model, provider=provider, response=response_data)
+    except Exception:
+        logger.warning("llm cost telemetry failed", exc_info=True)
+
+
+def provider_models() -> dict:
+    return {
+        "deepseek": "deepseek-chat",
+        "anthropic": (os.environ.get("ANTHROPIC_MODEL") or os.environ.get("LLM_MODEL") or "claude-sonnet-4-5-20250929").strip(),
+        "gemini": os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash",
+        "kimi": os.environ.get("KIMI_MODEL", "kimi-k2-0711-preview").strip() or "kimi-k2-0711-preview",
+        "ollama": (os.environ.get("OLLAMA_MODEL") or "").strip(),
+    }
 
 async def _cloud_provider_json(provider: str, system: str, user: str, cache_key: str):
     """One cloud provider attempt. Returns (parsed_or_None, error_or_None)."""
@@ -264,9 +284,11 @@ async def _cloud_provider_json(provider: str, system: str, user: str, cache_key:
                     json={"model": "deepseek-chat", "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}], "temperature": 0.7, "max_tokens": 4096},
                 )
             if resp.status_code == 200:
-                parsed = _extract_json(resp.json()["choices"][0]["message"]["content"])
+                _data = resp.json()
+                parsed = _extract_json(_data["choices"][0]["message"]["content"])
                 if parsed:
                     logger.info("DeepSeek OK %s", cache_key)
+                    await _record_llm_cost("deepseek", "deepseek-chat", _data)
                     return parsed, None
                 return None, f"DeepSeek non-JSON for {cache_key}"
             return None, f"DeepSeek {resp.status_code}: {resp.text[:300]}"
@@ -282,16 +304,18 @@ async def _cloud_provider_json(provider: str, system: str, user: str, cache_key:
                     json={"model": model, "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}], "temperature": 0.7, "max_tokens": 4096},
                 )
             if resp.status_code == 200:
-                parsed = _extract_json(resp.json()["choices"][0]["message"]["content"])
+                _data = resp.json()
+                parsed = _extract_json(_data["choices"][0]["message"]["content"])
                 if parsed:
                     logger.info("Kimi OK %s", cache_key)
+                    await _record_llm_cost("kimi", model, _data)
                     return parsed, None
             return None, f"Kimi {resp.status_code}"
         if provider == "anthropic":
             key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
             if not key:
                 return None, None
-            model = os.environ.get("LLM_MODEL", "claude-sonnet-5-5").strip() or "claude-sonnet-5-5"
+            model = (os.environ.get("ANTHROPIC_MODEL") or os.environ.get("LLM_MODEL") or "claude-sonnet-4-5-20250929").strip()
             async with httpx.AsyncClient(timeout=90.0) as client:
                 resp = await client.post(
                     "https://api.anthropic.com/v1/messages",
@@ -299,10 +323,12 @@ async def _cloud_provider_json(provider: str, system: str, user: str, cache_key:
                     json={"model": model, "system": system, "messages": [{"role": "user", "content": user}], "max_tokens": 4096, "temperature": 0.7},
                 )
             if resp.status_code == 200:
-                text = "".join([b.get("text", "") for b in resp.json().get("content", [])])
+                _data = resp.json()
+                text = "".join([b.get("text", "") for b in _data.get("content", [])])
                 parsed = _extract_json(text)
                 if parsed:
                     logger.info("Claude OK %s", cache_key)
+                    await _record_llm_cost("anthropic", model, _data)
                     return parsed, None
             return None, f"Claude {resp.status_code}: {resp.text[:300]}"
         if provider == "gemini":
@@ -321,11 +347,13 @@ async def _cloud_provider_json(provider: str, system: str, user: str, cache_key:
                     },
                 )
             if resp.status_code == 200:
-                parts = (((resp.json().get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
+                _data = resp.json()
+                parts = (((_data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
                 text = "".join(p.get("text", "") for p in parts)
                 parsed = _extract_json(text)
                 if parsed:
                     logger.info("Gemini OK %s", cache_key)
+                    await _record_llm_cost("gemini", model, _data)
                     return parsed, None
             return None, f"Gemini {resp.status_code}: {resp.text[:300]}"
     except Exception as e:
@@ -345,6 +373,24 @@ async def _llm_json(system: str, user: str, cache_key: str = "") -> Optional[dic
     except OSError:
         pass
     last_error: str = ""
+
+    # 0. Preferred provider first: when the user picked one in Settings,
+    # their cloud provider leads; Ollama and the rest follow as fallback.
+    _pref_set = False
+    try:
+        from .cost_telemetry import get_context as _gc
+        _pref_set = bool(str(_gc().get("preferred_provider") or "").strip())
+    except Exception:
+        _pref_set = False
+    if _pref_set:
+        from . import api_limits as _al
+        if _al.paid_call_permitted():
+            for _provider in provider_chain():
+                _parsed, _err = await _cloud_provider_json(_provider, system, user, cache_key)
+                if _parsed:
+                    return _parsed
+                if _err:
+                    last_error = _err
 
     # 1. Local Ollama only when a model is configured. A blank OLLAMA_MODEL
     # must not spend two 600s attempts on llama3 before the cloud fallbacks,
@@ -433,7 +479,7 @@ async def _llm_json(system: str, user: str, cache_key: str = "") -> Optional[dic
     # fixed order. Every provider uses EthinX server keys only.
     from . import api_limits
     cloud_allowed = api_limits.paid_call_permitted()
-    if cloud_allowed:
+    if cloud_allowed and not _pref_set:
         for _provider in provider_chain():
             _parsed, _err = await _cloud_provider_json(_provider, system, user, cache_key)
             if _parsed:

@@ -80,17 +80,66 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-def price_call_usd(input_tokens, output_tokens) -> tuple[float, bool]:
-    """Return (usd, estimated). Estimated=True when token counts missing."""
+# Real per-provider rates (USD per 1M tokens, input/output). A/B 13 Dec 2026:
+# DeepSeek script measured 2,974 in / 1,072 out ≈ US$0.001 — the old flat
+# US$0.08/script overstated DeepSeek ~80x.
+PROVIDER_RATES_USD_PER_1M = {
+    "deepseek": (0.14, 0.28),
+    "anthropic": (3.00, 15.00),
+    "gemini": (0.30, 2.50),
+    "kimi": (0.60, 2.50),
+    "ollama": (0.0, 0.0),
+}
+
+
+def _provider_for_model(model) -> str:
+    m = str(model or "").lower()
+    if m.startswith(("claude", "anthropic")):
+        return "anthropic"
+    if m.startswith(("gemini", "google")):
+        return "gemini"
+    if m.startswith(("kimi", "moonshot")):
+        return "kimi"
+    if m.startswith("deepseek"):
+        return "deepseek"
+    return "gemini"
+
+
+def price_call_usd(input_tokens, output_tokens, provider=None, model=None) -> tuple[float, bool]:
+    """Return (usd, estimated) from real token counts and the rate table."""
     if input_tokens is None and output_tokens is None:
         return _env_float("JUDGE_CALL_ESTIMATE_USD", 0.01), True
-    inp = _env_float("GEMINI_INPUT_USD_PER_1M", 0.30)
-    out = _env_float("GEMINI_OUTPUT_USD_PER_1M", 2.50)
+    key = (provider or _provider_for_model(model)).lower()
+    inp, out = PROVIDER_RATES_USD_PER_1M.get(key, PROVIDER_RATES_USD_PER_1M["gemini"])
+    if key == "gemini":
+        inp = _env_float("GEMINI_INPUT_USD_PER_1M", inp)
+        out = _env_float("GEMINI_OUTPUT_USD_PER_1M", out)
     usd = (int(input_tokens or 0) / 1_000_000) * inp + (int(output_tokens or 0) / 1_000_000) * out
     return usd, False
 
 
+def pop_spend() -> dict:
+    """Real spend accumulated in this context since the last pop."""
+    ctx = dict(_CTX.get() or {})
+    out = {
+        "usd": round(float(ctx.pop("spend_usd", 0.0) or 0.0), 6),
+        "input_tokens": int(ctx.pop("spend_input_tokens", 0) or 0),
+        "output_tokens": int(ctx.pop("spend_output_tokens", 0) or 0),
+        "provider": ctx.pop("last_provider", None),
+        "model": ctx.pop("last_model", None),
+    }
+    _CTX.set(ctx)
+    return out
+
+
 def _usage_counts(response):
+    if isinstance(response, dict):
+        usage = response.get("usage") or response.get("usageMetadata") or {}
+        if "prompt_tokens" in usage or "completion_tokens" in usage:
+            return usage.get("prompt_tokens"), usage.get("completion_tokens")
+        if "input_tokens" in usage or "output_tokens" in usage:
+            return usage.get("input_tokens"), usage.get("output_tokens")
+        return usage.get("promptTokenCount"), usage.get("candidatesTokenCount")
     usage = getattr(response, "usage_metadata", None)
     if usage is None:
         return None, None
@@ -105,12 +154,13 @@ def _usage_counts(response):
 
 async def record_model_call(*, call_kind: str, model: str, response=None,
                             latency_ms=None, verdict=None, source=None,
-                            input_tokens=None, output_tokens=None):
+                            input_tokens=None, output_tokens=None, provider=None):
     """Record one paid model call. Fail-open."""
     try:
         if response is not None and input_tokens is None and output_tokens is None:
             input_tokens, output_tokens = _usage_counts(response)
-        usd, estimated = price_call_usd(input_tokens, output_tokens)
+        provider = provider or _provider_for_model(model)
+        usd, estimated = price_call_usd(input_tokens, output_tokens, provider=provider, model=model)
         aud = usd * _env_float("USD_AUD_RATE", 1.52)
         ctx = dict(_CTX.get() or {})
         doc = {
@@ -118,6 +168,7 @@ async def record_model_call(*, call_kind: str, model: str, response=None,
             "ts": datetime.now(timezone.utc),
             "call_kind": call_kind,
             "model": model,
+            "provider": provider,
             "project_id": ctx.get("project_id"),
             "user_id": ctx.get("user_id"),
             "scene_id": ctx.get("scene_id"),
@@ -132,6 +183,12 @@ async def record_model_call(*, call_kind: str, model: str, response=None,
             "cost_aud": round(aud, 8),
             "estimated": estimated,
         }
+        ctx["spend_usd"] = float(ctx.get("spend_usd") or 0.0) + usd
+        ctx["spend_input_tokens"] = int(ctx.get("spend_input_tokens") or 0) + int(input_tokens or 0)
+        ctx["spend_output_tokens"] = int(ctx.get("spend_output_tokens") or 0) + int(output_tokens or 0)
+        ctx["last_provider"] = provider
+        ctx["last_model"] = model
+        _CTX.set(ctx)
         from .db import get_db
         await get_db().cost_events.insert_one(doc)
         return doc

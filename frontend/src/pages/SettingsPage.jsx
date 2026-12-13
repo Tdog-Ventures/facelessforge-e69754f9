@@ -111,7 +111,7 @@ export default function SettingsPage() {
             <div className="mt-3 space-y-1" data-testid="provider-status">
               {(settings.providers || []).map((p) => (
                 <p key={p.id} className="font-mono text-[10px] text-[var(--ff-text-dim)]">
-                  {p.label}: {p.configured ? "key configured" : "not configured"}
+                  {p.label} ({p.model || "no model set"}): {p.configured ? "key configured" : "not configured"}{p.last_success_at ? " · last worked " + new Date(p.last_success_at).toLocaleString("en-AU") : " · no successful call recorded"}
                 </p>
               ))}
             </div>

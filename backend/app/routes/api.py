@@ -905,17 +905,23 @@ async def delete_project(project_id: str, user=Depends(get_current_user)):
 
 # ============================ GENERATION ============================
 
-def _log_cost(db, project_id: str, operation: str, tokens: int, cost: float):
+def _log_cost(db, project_id: str, operation: str, tokens: int, cost: float, provider: str = None, model: str = None):
     return db.cost_logs.insert_one({
         "id": str(uuid.uuid4()),
         "project_id": project_id,
-        "provider": "deepseek/deepseek-chat",
+        "provider": provider or "unknown",
+        "model": model,
         "operation": operation,
         "tokens_used": tokens,
         "characters_used": 0,
         "estimated_cost": cost,
         "created_at": _now(),
     })
+
+
+def _real_spend():
+    from ..cost_telemetry import pop_spend
+    return pop_spend()
 
 
 @router.post("/projects/{project_id}/generate-script")
@@ -950,8 +956,9 @@ async def generate_script_endpoint(project_id: str, user=Depends(get_current_use
         else:
             doc["content_revision"] = expected_revision
         await _replace_script_if_current(db, project_id, doc, expected_revision=expected_revision)
-    await _log_cost(db, project_id, "script", tokens=max(500, (data.get("word_count", 0) or 0) * 2), cost=0.08)
-    await db.projects.update_one({"id": project_id}, {"$set": {"estimated_cost": float(project.get("estimated_cost", 0)) + 0.08, "updated_at": _now()}})
+    _spend = _real_spend()
+    await _log_cost(db, project_id, "script", tokens=_spend["input_tokens"] + _spend["output_tokens"], cost=_spend["usd"], provider=_spend["provider"], model=_spend["model"])
+    await db.projects.update_one({"id": project_id}, {"$set": {"estimated_cost": float(project.get("estimated_cost", 0)) + _spend["usd"], "updated_at": _now()}})
     view = await _attach_project_view(db, await db.projects.find_one({"id": project_id}, {"_id": 0}))
     return _script_invalidation_view(view, invalidated)
 
@@ -994,8 +1001,9 @@ async def generate_scenes_endpoint(project_id: str, request: Request, user=Depen
         sc["created_at"] = _now()
         sc["updated_at"] = _now()
     await _commit_scene_plan(db, project_id, scenes, expected_revision)
-    await _log_cost(db, project_id, "scenes", tokens=len(scenes) * 200, cost=0.06)
-    await db.projects.update_one({"id": project_id}, {"$set": {"estimated_cost": float(project.get("estimated_cost", 0)) + 0.06, "updated_at": _now()}})
+    _spend = _real_spend()
+    await _log_cost(db, project_id, "scenes", tokens=_spend["input_tokens"] + _spend["output_tokens"], cost=_spend["usd"], provider=_spend["provider"], model=_spend["model"])
+    await db.projects.update_one({"id": project_id}, {"$set": {"estimated_cost": float(project.get("estimated_cost", 0)) + _spend["usd"], "updated_at": _now()}})
     return await _attach_project_view(db, await db.projects.find_one({"id": project_id}, {"_id": 0}))
 
 
@@ -1128,8 +1136,9 @@ async def generate_metadata_endpoint(project_id: str, user=Depends(get_current_u
         "updated_at": _now(),
     }
     await db.metadata_packages.replace_one({"project_id": project_id}, doc, upsert=True)
-    await _log_cost(db, project_id, "metadata", tokens=600, cost=0.04)
-    await db.projects.update_one({"id": project_id}, {"$set": {"estimated_cost": float(project.get("estimated_cost", 0)) + 0.04, "updated_at": _now()}})
+    _spend = _real_spend()
+    await _log_cost(db, project_id, "metadata", tokens=_spend["input_tokens"] + _spend["output_tokens"], cost=_spend["usd"], provider=_spend["provider"], model=_spend["model"])
+    await db.projects.update_one({"id": project_id}, {"$set": {"estimated_cost": float(project.get("estimated_cost", 0)) + _spend["usd"], "updated_at": _now()}})
 
     # Auto-create thumbnail briefs
     try:
@@ -1175,8 +1184,9 @@ async def generate_thumbnails_endpoint(project_id: str, user=Depends(get_current
             "created_at": _now(),
             "updated_at": _now(),
         })
-    await _log_cost(db, project_id, "thumbnails", tokens=400, cost=0.03)
-    await db.projects.update_one({"id": project_id}, {"$set": {"estimated_cost": float(project.get("estimated_cost", 0)) + 0.03, "updated_at": _now()}})
+    _spend = _real_spend()
+    await _log_cost(db, project_id, "thumbnails", tokens=_spend["input_tokens"] + _spend["output_tokens"], cost=_spend["usd"], provider=_spend["provider"], model=_spend["model"])
+    await db.projects.update_one({"id": project_id}, {"$set": {"estimated_cost": float(project.get("estimated_cost", 0)) + _spend["usd"], "updated_at": _now()}})
     return await _attach_project_view(db, await db.projects.find_one({"id": project_id}, {"_id": 0}))
 
 
@@ -5627,7 +5637,14 @@ async def get_settings(user=Depends(get_current_user)):
     out = _ser(s)
     out["month_spend_usd"] = await month_spend_usd(db, user["id"])
     out["cost_reset_date"] = reset.date().isoformat()
-    out["providers"] = provider_status()
+    providers = provider_status()
+    for p in providers:
+        last = await db.cost_events.find_one(
+            {"$or": [{"provider": p["id"]}, {"model": {"$regex": f"^{p['model'][:12]}"}}]},
+            {"ts": 1}, sort=[("ts", -1)],
+        ) if p.get("model") else None
+        p["last_success_at"] = last["ts"].isoformat() if last and last.get("ts") else None
+    out["providers"] = providers
     return out
 
 
