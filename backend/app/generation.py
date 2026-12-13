@@ -214,6 +214,125 @@ def _ollama_reachability_hint(url: str) -> str:
     )
 
 
+
+def _preferred_provider_key() -> str:
+    try:
+        from .cost_telemetry import get_context
+        raw = str(get_context().get("preferred_provider") or "").strip().lower()
+    except Exception:
+        raw = ""
+    if raw.startswith("anthropic") or raw.startswith("claude"):
+        return "anthropic"
+    if raw.startswith("gemini") or raw.startswith("google"):
+        return "gemini"
+    if raw.startswith("kimi") or raw.startswith("moonshot"):
+        return "kimi"
+    return "deepseek"
+
+
+def provider_chain() -> list:
+    """Cloud provider order: the user's preferred provider first."""
+    order = ["deepseek", "kimi", "anthropic", "gemini"]
+    pref = _preferred_provider_key()
+    return [pref] + [p for p in order if p != pref]
+
+
+def provider_status() -> list:
+    """Per-provider key configuration (never the key itself)."""
+    def _set(*names):
+        return any((os.environ.get(n) or "").strip() for n in names)
+    return [
+        {"id": "deepseek", "label": "DeepSeek", "configured": _set("DEEPSEEK_API_KEY")},
+        {"id": "anthropic", "label": "Anthropic (Claude)", "configured": _set("ANTHROPIC_API_KEY")},
+        {"id": "gemini", "label": "Google Gemini", "configured": _set("GOOGLE_API_KEY", "GOOGLE_GENAI_API_KEY", "GEMINI_API_KEY")},
+        {"id": "kimi", "label": "Kimi (Moonshot)", "configured": _set("KIMI_API_KEY", "MOONSHOT_API_KEY")},
+        {"id": "ollama", "label": "Local model (Ollama)", "configured": bool((os.environ.get("OLLAMA_MODEL") or "").strip())},
+    ]
+
+
+async def _cloud_provider_json(provider: str, system: str, user: str, cache_key: str):
+    """One cloud provider attempt. Returns (parsed_or_None, error_or_None)."""
+    try:
+        if provider == "deepseek":
+            key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+            if not key:
+                return None, None
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                resp = await client.post(
+                    "https://api.deepseek.com/chat/completions",
+                    headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                    json={"model": "deepseek-chat", "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}], "temperature": 0.7, "max_tokens": 4096},
+                )
+            if resp.status_code == 200:
+                parsed = _extract_json(resp.json()["choices"][0]["message"]["content"])
+                if parsed:
+                    logger.info("DeepSeek OK %s", cache_key)
+                    return parsed, None
+                return None, f"DeepSeek non-JSON for {cache_key}"
+            return None, f"DeepSeek {resp.status_code}: {resp.text[:300]}"
+        if provider == "kimi":
+            key = os.environ.get("KIMI_API_KEY", "").strip() or os.environ.get("MOONSHOT_API_KEY", "").strip()
+            if not key:
+                return None, None
+            model = os.environ.get("KIMI_MODEL", "kimi-k2-0711-preview").strip() or "kimi-k2-0711-preview"
+            async with httpx.AsyncClient(timeout=90.0) as client:
+                resp = await client.post(
+                    "https://api.moonshot.cn/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                    json={"model": model, "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}], "temperature": 0.7, "max_tokens": 4096},
+                )
+            if resp.status_code == 200:
+                parsed = _extract_json(resp.json()["choices"][0]["message"]["content"])
+                if parsed:
+                    logger.info("Kimi OK %s", cache_key)
+                    return parsed, None
+            return None, f"Kimi {resp.status_code}"
+        if provider == "anthropic":
+            key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+            if not key:
+                return None, None
+            model = os.environ.get("LLM_MODEL", "claude-sonnet-5-5").strip() or "claude-sonnet-5-5"
+            async with httpx.AsyncClient(timeout=90.0) as client:
+                resp = await client.post(
+                    "https://api.anthropic.com/v1/messages",
+                    headers={"x-api-key": key, "anthropic-version": "2023-06-01", "Content-Type": "application/json"},
+                    json={"model": model, "system": system, "messages": [{"role": "user", "content": user}], "max_tokens": 4096, "temperature": 0.7},
+                )
+            if resp.status_code == 200:
+                text = "".join([b.get("text", "") for b in resp.json().get("content", [])])
+                parsed = _extract_json(text)
+                if parsed:
+                    logger.info("Claude OK %s", cache_key)
+                    return parsed, None
+            return None, f"Claude {resp.status_code}: {resp.text[:300]}"
+        if provider == "gemini":
+            key = (os.environ.get("GOOGLE_API_KEY") or os.environ.get("GOOGLE_GENAI_API_KEY") or os.environ.get("GEMINI_API_KEY") or "").strip()
+            if not key:
+                return None, None
+            model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+            async with httpx.AsyncClient(timeout=90.0) as client:
+                resp = await client.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                    json={
+                        "systemInstruction": {"parts": [{"text": system}]},
+                        "contents": [{"parts": [{"text": user}]}],
+                        "generationConfig": {"temperature": 0.7, "responseMimeType": "application/json"},
+                    },
+                )
+            if resp.status_code == 200:
+                parts = (((resp.json().get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
+                text = "".join(p.get("text", "") for p in parts)
+                parsed = _extract_json(text)
+                if parsed:
+                    logger.info("Gemini OK %s", cache_key)
+                    return parsed, None
+            return None, f"Gemini {resp.status_code}: {resp.text[:300]}"
+    except Exception as e:
+        return None, f"{provider} {e}"
+    return None, None
+
+
 async def _llm_json(system: str, user: str, cache_key: str = "") -> Optional[dict]:
     """Ollama PRIMARY, then DeepSeek, Kimi, Claude backup.
 
@@ -309,82 +428,18 @@ async def _llm_json(system: str, user: str, cache_key: str = "") -> Optional[dic
                 ollama_model, cache_key, attempt + 1, ollama_url, e, _ollama_reachability_hint(ollama_url),
             )
 
-    # 2. DeepSeek — cloud backup. Local Ollama is free; cloud providers
-    # are paid and are gated by the same authorisation switch.
+    # 2. Cloud providers, preferred first. The user's Settings preference
+    # (carried in the cost context) leads the chain; the rest follow in a
+    # fixed order. Every provider uses EthinX server keys only.
     from . import api_limits
     cloud_allowed = api_limits.paid_call_permitted()
-    deepseek_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-    if deepseek_key and cloud_allowed:
-        try:
-            logger.info("Falling back to DeepSeek for %s", cache_key)
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                resp = await client.post(
-                    "https://api.deepseek.com/chat/completions",
-                    headers={"Authorization": f"Bearer {deepseek_key}", "Content-Type": "application/json"},
-                    json={"model": "deepseek-chat", "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}], "temperature": 0.7, "max_tokens": 4096},
-                )
-                if resp.status_code == 200:
-                    text = resp.json()["choices"][0]["message"]["content"]
-                    parsed = _extract_json(text)
-                    if parsed:
-                        logger.info("DeepSeek OK %s", cache_key)
-                        return parsed
-                    last_error = f"DeepSeek non-JSON: {text[:200]}"
-                    logger.warning(last_error)
-                else:
-                    last_error = f"DeepSeek {resp.status_code}: {resp.text[:300]}"
-                    logger.warning(last_error)
-        except Exception as e:
-            last_error = f"DeepSeek {e}"
-            logger.warning(last_error)
-
-    # 3. Kimi — second cloud backup
-    kimi_key = os.environ.get("KIMI_API_KEY", "").strip() or os.environ.get("MOONSHOT_API_KEY", "").strip()
-    if kimi_key and cloud_allowed:
-        try:
-            kimi_model = os.environ.get("KIMI_MODEL", "kimi-k2-0711-preview").strip() or "kimi-k2-0711-preview"
-            logger.info("Kimi %s for %s", kimi_model, cache_key)
-            async with httpx.AsyncClient(timeout=90.0) as client:
-                resp = await client.post(
-                    "https://api.moonshot.cn/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {kimi_key}", "Content-Type": "application/json"},
-                    json={"model": kimi_model, "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}], "temperature": 0.7, "max_tokens": 4096},
-                )
-                if resp.status_code == 200:
-                    text = resp.json()["choices"][0]["message"]["content"]
-                    parsed = _extract_json(text)
-                    if parsed:
-                        logger.info("Kimi OK %s", cache_key)
-                        return parsed
-                last_error = f"Kimi {resp.status_code}"
-        except Exception as e:
-            last_error = f"Kimi {e}"
-
-    # 4. Claude — final backup (per skill: Claude is backup only)
-    anthropic_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
-    if anthropic_key and cloud_allowed:
-        try:
-            # NOTE: "claude-3-5-sonnet-latest" and "claude-3-5-sonnet-20241022" are
-            # RETIRED (404 not_found). Sonnet 4.5 retired 30 Nov 2026; default is now claude-sonnet-5-5.
-            anthropic_model = os.environ.get("LLM_MODEL", "claude-sonnet-5-5").strip() or "claude-sonnet-5-5"
-            logger.info("Claude %s for %s (backup)", anthropic_model, cache_key)
-            async with httpx.AsyncClient(timeout=90.0) as client:
-                resp = await client.post(
-                    "https://api.anthropic.com/v1/messages",
-                    headers={"x-api-key": anthropic_key, "anthropic-version": "2023-06-01", "Content-Type": "application/json"},
-                    json={"model": anthropic_model, "system": system, "messages": [{"role": "user", "content": user}], "max_tokens": 4096, "temperature": 0.7},
-                )
-                if resp.status_code == 200:
-                    text = "".join([b.get("text", "") for b in resp.json().get("content", [])])
-                    parsed = _extract_json(text)
-                    if parsed:
-                        logger.info("Claude OK %s", cache_key)
-                        return parsed
-                else:
-                    last_error = f"Claude {resp.status_code}: {resp.text[:300]}"
-                    logger.warning(last_error)
-        except Exception as e:
-            last_error = f"Claude {e}"
+    if cloud_allowed:
+        for _provider in provider_chain():
+            _parsed, _err = await _cloud_provider_json(_provider, system, user, cache_key)
+            if _parsed:
+                return _parsed
+            if _err:
+                last_error = _err
 
     logger.error(f"All LLMs failed {cache_key}: {last_error}")
     return None

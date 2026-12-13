@@ -25,7 +25,7 @@ logger = logging.getLogger("facelessforge.cost_telemetry")
 _CTX: contextvars.ContextVar[dict] = contextvars.ContextVar("ff_cost_ctx", default={})
 
 
-def set_context(*, project_id=None, scene_id=None, op_id=None, job_id=None):
+def set_context(*, project_id=None, scene_id=None, op_id=None, job_id=None, user_id=None, preferred_provider=None):
     ctx = dict(_CTX.get() or {})
     if project_id:
         ctx["project_id"] = str(project_id)
@@ -35,7 +35,42 @@ def set_context(*, project_id=None, scene_id=None, op_id=None, job_id=None):
         ctx["op_id"] = str(op_id)
     if job_id:
         ctx["job_id"] = str(job_id)
+    if user_id:
+        ctx["user_id"] = str(user_id)
+    if preferred_provider:
+        ctx["preferred_provider"] = str(preferred_provider)
     _CTX.set(ctx)
+
+
+def get_context() -> dict:
+    return dict(_CTX.get() or {})
+
+
+def month_window(now=None):
+    """(start, reset) datetimes for the current UTC calendar month."""
+    now = now or datetime.now(timezone.utc)
+    start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    reset = (start.replace(year=start.year + 1, month=1) if start.month == 12
+             else start.replace(month=start.month + 1))
+    return start, reset
+
+
+async def month_spend_usd(db, user_id) -> float:
+    """Month-to-date AI spend (USD) for a user from cost_events telemetry.
+
+    Counts events stamped with the user id plus legacy events on projects
+    the user owns, so the figure matches the telemetry either way.
+    """
+    start, _reset = month_window()
+    owned = [p["id"] async for p in db.projects.find({"user_id": user_id}, {"id": 1})]
+    query = {"ts": {"$gte": start}, "$or": [{"user_id": user_id}, {"project_id": {"$in": owned}}]}
+    total = 0.0
+    async for ev in db.cost_events.find(query, {"cost_usd": 1}):
+        try:
+            total += float(ev.get("cost_usd") or 0)
+        except (TypeError, ValueError):
+            pass
+    return round(total, 6)
 
 
 def _env_float(name: str, default: float) -> float:
@@ -84,6 +119,7 @@ async def record_model_call(*, call_kind: str, model: str, response=None,
             "call_kind": call_kind,
             "model": model,
             "project_id": ctx.get("project_id"),
+            "user_id": ctx.get("user_id"),
             "scene_id": ctx.get("scene_id"),
             "op_id": ctx.get("op_id"),
             "job_id": ctx.get("job_id"),

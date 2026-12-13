@@ -923,6 +923,7 @@ async def generate_script_endpoint(project_id: str, user=Depends(get_current_use
     if check_credits:
         await check_credits(user, required=1)
     db = get_db()
+    await _enforce_cost_limit(db, user)
     project = await db.projects.find_one({"id": project_id}, {"_id": 0})
     _ensure_project_access(project, user, write=True)
     expected_revision = int(project.get("content_revision") or 0)
@@ -960,6 +961,7 @@ async def generate_scenes_endpoint(project_id: str, request: Request, user=Depen
     if check_credits:
         await check_credits(user, required=1)
     db = get_db()
+    await _enforce_cost_limit(db, user)
     project = await db.projects.find_one({"id": project_id}, {"_id": 0})
     _ensure_project_access(project, user, write=True)
     script = await db.scripts.find_one({"project_id": project_id}, {"_id": 0})
@@ -1107,6 +1109,7 @@ async def generate_metadata_endpoint(project_id: str, user=Depends(get_current_u
     if check_credits:
         await check_credits(user, required=1)
     db = get_db()
+    await _enforce_cost_limit(db, user)
     project = await db.projects.find_one({"id": project_id}, {"_id": 0})
     _ensure_project_access(project, user, write=True)
     script = await db.scripts.find_one({"project_id": project_id}, {"_id": 0})
@@ -5573,22 +5576,59 @@ async def alerts_test(confirm: bool = False, user=Depends(get_current_user)):
 
 # ============================ SETTINGS ============================
 
+SETTINGS_DEFAULTS = {
+    "default_tone": "calm-authoritative",
+    "default_visual_style": "cinematic b-roll",
+    "default_voice": "aussie-expressive-male",
+    "default_duration": 300,
+    "default_aspect_ratio": "9:16",
+    "cost_limit_monthly": 50.0,
+    "preferred_provider": "deepseek/deepseek-chat",
+}
+
+
+async def _settings_for(db, user_id) -> dict:
+    s = await db.provider_settings.find_one({"user_id": user_id}, {"_id": 0})
+    if not s:
+        s = {"user_id": user_id, **SETTINGS_DEFAULTS, "created_at": _now(), "updated_at": _now()}
+        await db.provider_settings.insert_one(s)
+    for k, v in SETTINGS_DEFAULTS.items():
+        s.setdefault(k, v)
+    return s
+
+
+async def _enforce_cost_limit(db, user):
+    """Pause generation at the monthly AI cost limit with a clear error."""
+    from ..cost_telemetry import month_spend_usd, month_window, set_context
+    s = await _settings_for(db, user["id"])
+    set_context(user_id=user["id"], preferred_provider=s.get("preferred_provider"))
+    limit = float(s.get("cost_limit_monthly") or 0)
+    if limit > 0:
+        spend = await month_spend_usd(db, user["id"])
+        if spend >= limit:
+            _start, reset = month_window()
+            raise HTTPException(status_code=402, detail={
+                "code": "cost_limit_reached",
+                "message": (
+                    f"Monthly AI cost limit reached (${spend:.2f} of ${limit:.2f}). "
+                    f"Generation is paused until {reset.strftime('%d %B %Y')} or until you raise the limit in Settings."
+                ),
+                "spend_usd": spend, "limit_usd": limit,
+            })
+
+
 @router.get("/settings")
 async def get_settings(user=Depends(get_current_user)):
     db = get_db()
-    s = await db.provider_settings.find_one({"user_id": user["id"]}, {"_id": 0})
-    if not s:
-        s = {
-            "user_id": user["id"],
-            "default_tone": "calm-authoritative",
-            "default_visual_style": "cinematic b-roll",
-            "cost_limit_monthly": 50.0,
-            "preferred_provider": "deepseek/deepseek-chat",
-            "created_at": _now(),
-            "updated_at": _now(),
-        }
-        await db.provider_settings.insert_one(s)
-    return _ser(s)
+    s = await _settings_for(db, user["id"])
+    from ..cost_telemetry import month_spend_usd, month_window
+    from ..generation import provider_status
+    _start, reset = month_window()
+    out = _ser(s)
+    out["month_spend_usd"] = await month_spend_usd(db, user["id"])
+    out["cost_reset_date"] = reset.date().isoformat()
+    out["providers"] = provider_status()
+    return out
 
 
 @router.patch("/settings")

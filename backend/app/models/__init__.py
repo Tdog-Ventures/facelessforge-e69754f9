@@ -238,7 +238,10 @@ class MetadataUpdate(BaseModel):
 class ProviderSettingsUpdate(BaseModel):
     default_tone: Optional[str] = None
     default_visual_style: Optional[str] = None
-    cost_limit_monthly: Optional[float] = None
+    default_voice: Optional[str] = None
+    default_duration: Optional[int] = Field(default=None, ge=5, le=3600)
+    default_aspect_ratio: Optional[Literal["9:16", "1:1", "16:9"]] = None
+    cost_limit_monthly: Optional[float] = Field(default=None, ge=0)
     preferred_provider: Optional[str] = None
     # White-label branding (Advanced plan)
     brand_name: Optional[str] = Field(default=None, max_length=120)

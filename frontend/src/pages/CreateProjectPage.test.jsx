@@ -75,6 +75,26 @@ describe("CreateProjectPage theme, accessibility, and semantic token guardrails"
     api.get.mockImplementation(() => Promise.resolve({ data: { status: "ok" } }));
   });
 
+  it("initialises from saved Settings defaults (voice, duration, shape, tone)", async () => {
+    api.get.mockImplementation(() =>
+      Promise.resolve({
+        data: {
+          default_tone: "mysterious",
+          default_visual_style: "moody minimal",
+          default_voice: "deep-dramatic-male",
+          default_duration: 90,
+          default_aspect_ratio: "16:9",
+        },
+      }),
+    );
+    renderPage();
+    await waitFor(() => expect(screen.getByTestId("field-voice")).toHaveValue("deep-dramatic-male"));
+    expect(screen.getByTestId("field-tone")).toHaveValue("mysterious");
+    expect(screen.getByTestId("field-visual")).toHaveValue("moody minimal");
+    expect(screen.getByTestId("field-duration")).toHaveValue(90);
+    expect(screen.getByTestId("aspect-16:9")).toHaveAttribute("aria-pressed", "true");
+  });
+
   it("forbids hard-coded dark card/input/text classes in CreateProjectPage.jsx and uses shared semantic tokens", () => {
     const source = fs.readFileSync(path.join(__dirname, "CreateProjectPage.jsx"), "utf8");
 
