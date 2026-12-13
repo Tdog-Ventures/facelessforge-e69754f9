@@ -16,9 +16,9 @@ _TASK_VOICE_RESOLVER = "voice_id = VOICE_MAP.get(payload.get('voiceStyle') if is
 VOICE_MAP = {'narrator':'21m00Tcm4TlvDq8ikWAM','female-narrator':'EXAVITQu4vr4xnSDxMaL','female':'EXAVITQu4vr4xnSDxMaL','energetic':'pNInz6obpgDQGcFmaJgB','documentary':'ErXwobaYiN019PkySvjV','calm':'MF3mGyEYCl7XYWbV9V6O','dramatic':'VR6AewLTigWG4xSOukaG','corporate':'onwK4e9ZLuTAKqWWBvbd'}
 # Extended VOICE_MAP with preset env overrides (keeps lowercase hyphen keys above, adds uppercase preset keys)
 VOICE_MAP.update({
-    "NEUTRAL_MALE_NARRATOR": os.environ.get("ELEVENLABS_VOICE_NEUTRAL_MALE") or os.environ.get("ELEVENLABS_VOICE_ID") or DEFAULT_CLONED_ID,
-    "NARRATOR": os.environ.get("ELEVENLABS_VOICE_NEUTRAL_MALE") or os.environ.get("ELEVENLABS_VOICE_ID") or DEFAULT_CLONED_ID,
-    "MALE_NARRATOR": os.environ.get("ELEVENLABS_VOICE_NEUTRAL_MALE") or os.environ.get("ELEVENLABS_VOICE_ID") or DEFAULT_CLONED_ID,
+    "NEUTRAL_MALE_NARRATOR": "HhZz3hiP5lrqMIJOxTVX",
+    "NARRATOR": "onwK4e9ZLuTAKqWW03F9",
+    "MALE_NARRATOR": "HhZz3hiP5lrqMIJOxTVX",
     "NEUTRAL_FEMALE_NARRATOR": os.environ.get("ELEVENLABS_VOICE_NEUTRAL_FEMALE") or os.environ.get("ELEVENLABS_VOICE_FEMALE") or "21m00Tcm4TlvDq8ikWAM",
     "FEMALE_NARRATOR": os.environ.get("ELEVENLABS_VOICE_WARM_FEMALE") or "EXAVITQu4vr4xnSDxMaL",
     "WARM_FEMALE_NARRATOR": os.environ.get("ELEVENLABS_VOICE_WARM_FEMALE") or "EXAVITQu4vr4xnSDxMaL",
@@ -29,14 +29,7 @@ VOICE_MAP.update({
     "LOW_KEY_MALE": os.environ.get("ELEVENLABS_VOICE_YOUNG_MALE") or "TxGEqnHWrfWFTfGW9XjX",
     "LOW_KEY_FEMALE": os.environ.get("ELEVENLABS_VOICE_WARM_FEMALE") or "EXAVITQu4vr4xnSDxMaL",
 })
-DISPLAY_VOICES = [
-    {"id": "NEUTRAL_MALE_NARRATOR", "label": "Neutral Male (Your Clone)", "voice_id": DEFAULT_CLONED_ID},
-    {"id": "NEUTRAL_FEMALE_NARRATOR", "label": "Neutral Female - Rachel", "voice_id": "21m00Tcm4TlvDq8ikWAM"},
-    {"id": "WARM_FEMALE_NARRATOR", "label": "Warm Female - Bella", "voice_id": "EXAVITQu4vr4xnSDxMaL"},
-    {"id": "YOUNG_FEMALE_NARRATOR", "label": "Young Female - Elli", "voice_id": "MF3mGyEYCl7XYWbV9V6O"},
-    {"id": "DEEP_MALE_NARRATOR", "label": "Deep Male - Antoni", "voice_id": "ErXwobaYiN019PkySvjV"},
-    {"id": "YOUNG_MALE_NARRATOR", "label": "Young Male - Josh", "voice_id": "TxGEqnHWrfWFTfGW9XjX"},
-]
+DISPLAY_VOICES = []  # replaced by VOICE_CHOICES below (create-overhaul)
 VOICE_STYLE_MAP = {
     "narrator": {"stability": 0.55, "similarity_boost": 0.80, "style": 0.0},
     "energetic": {"stability": 0.30, "similarity_boost": 0.85, "style": 0.45},
@@ -47,6 +40,63 @@ VOICE_STYLE_MAP = {
     "mysterious": {"stability": 0.45, "similarity_boost": 0.82, "style": 0.30},
 }
 SUPPORTED_STYLES = list(VOICE_STYLE_MAP.keys())
+
+# --- Create-overhaul (13 Dec 2026): expressive voice choices + tone delivery ---
+BANNED_VOICE_IDS = {"f1cjr1nonq70hmw0yrhf"}  # "Tdog 1" clone: never authorised
+TDOG2_VOICE_ID = "kq0Y9X6PiaL98w7VYlV3"
+DEFAULT_VOICE_CHOICE = "aussie-expressive-male"
+VOICE_CHOICES = [
+    {"id": "aussie-expressive-male", "label": "Aussie & expressive — male", "voice_id": "HhZz3hiP5lrqMIJOxTVX", "description": "Australian male in his 30s, natural and expressive. Sounds like a local talking to you, not reading at you.", "pairs_with": ["energetic", "curious-expert", "warm-narrative"]},
+    {"id": "calm-steady-male", "label": "Calm & steady — male", "voice_id": "onwK4e9ZLuTAKqWW03F9", "description": "Steady broadcaster delivery. Even, trusted, unhurried — the voice of a documentary narrator.", "pairs_with": ["calm-authoritative", "curious-expert"]},
+    {"id": "deep-dramatic-male", "label": "Deep & dramatic — male", "voice_id": "nPczCjzI2devNBz1zQrb", "description": "Deep, resonant and comforting with real weight. Built for tension and big moments.", "pairs_with": ["mysterious", "cinematic"]},
+    {"id": "warm-storyteller-male", "label": "Warm storyteller — male", "voice_id": "JBFqnCBsd6RMkjVDRZzb", "description": "Warm, captivating storytelling voice. Draws the viewer in like a story around a fire.", "pairs_with": ["warm-narrative", "cinematic"]},
+    {"id": "warm-friendly-female", "label": "Warm & friendly — female", "voice_id": "hpp4J3VqNfWAUOO0d1Us", "description": "Professional, bright and warm. Approachable and human — good for explainers people trust.", "pairs_with": ["warm-narrative", "calm-authoritative"]},
+    {"id": "bright-energetic-female", "label": "Bright & energetic — female", "voice_id": "cgSgspJ2msm6clMCkdW9", "description": "Playful, bright and warm with pace. Keeps short videos moving and upbeat.", "pairs_with": ["energetic", "curious-expert"]},
+    {"id": "clear-confident-female", "label": "Clear & confident — female", "voice_id": "EXAVITQu4vr4xnSDxMaL", "description": "Mature, reassuring and confident. Clear diction that carries facts without sounding cold.", "pairs_with": ["calm-authoritative", "curious-expert"]},
+    {"id": "aussie-warm-female", "label": "Aussie & warm — female", "voice_id": "45QK5CxiD3FlRfGSmrSb", "description": "Australian female, middle-aged and warm. Local and relatable for Australian audiences.", "pairs_with": ["warm-narrative", "energetic"]},
+    {"id": "troy-clone", "label": "Your voice — Troy clone", "voice_id": TDOG2_VOICE_ID, "description": "Troy's approved voice clone (Tdog 2). Use when the video should sound like Troy himself.", "pairs_with": ["calm-authoritative", "warm-narrative", "energetic", "curious-expert", "cinematic", "mysterious"]},
+]
+VOICE_CHOICE_BY_ID = {c["id"]: c for c in VOICE_CHOICES}
+LEGACY_VOICE_STYLE_TO_CHOICE = {
+    "neutral male narrator": "aussie-expressive-male",
+    "neutral female narrator": "clear-confident-female",
+    "warm female narrator": "warm-friendly-female",
+    "young female narrator": "bright-energetic-female",
+    "deep male narrator": "deep-dramatic-male",
+    "young male narrator": "aussie-expressive-male",
+    "narrator": "calm-steady-male",
+}
+TONE_VOICE_SETTINGS = {
+    "calm-authoritative": {"stability": 0.68, "similarity_boost": 0.78, "style": 0.05},
+    "curious-expert": {"stability": 0.50, "similarity_boost": 0.80, "style": 0.25},
+    "cinematic": {"stability": 0.42, "similarity_boost": 0.85, "style": 0.45},
+    "energetic": {"stability": 0.30, "similarity_boost": 0.82, "style": 0.55},
+    "mysterious": {"stability": 0.48, "similarity_boost": 0.85, "style": 0.35},
+    "warm-narrative": {"stability": 0.55, "similarity_boost": 0.80, "style": 0.20},
+}
+def _guard_voice_id(voice_id):
+    if voice_id and voice_id.strip().lower() in BANNED_VOICE_IDS:
+        logger.warning("[tts] banned voice id requested; substituting approved clone")
+        return TDOG2_VOICE_ID
+    return voice_id
+def resolve_voice_choice(value):
+    """Return (elevenlabs_voice_id, choice_id) for a choice id, legacy label or raw voice id."""
+    if value:
+        v = str(value).strip()
+        if v in VOICE_CHOICE_BY_ID:
+            return VOICE_CHOICE_BY_ID[v]["voice_id"], v
+        legacy = LEGACY_VOICE_STYLE_TO_CHOICE.get(v.lower())
+        if legacy:
+            return VOICE_CHOICE_BY_ID[legacy]["voice_id"], legacy
+        if re.fullmatch(r"[A-Za-z0-9]{16,24}", v):
+            return _guard_voice_id(v), v
+    return VOICE_CHOICE_BY_ID[DEFAULT_VOICE_CHOICE]["voice_id"], DEFAULT_VOICE_CHOICE
+def voice_settings_for(tone=None, voice_style=None):
+    if tone and str(tone).strip().lower() in TONE_VOICE_SETTINGS:
+        return dict(TONE_VOICE_SETTINGS[str(tone).strip().lower()])
+    key = _style_key_for(voice_style, tone)
+    return dict(VOICE_STYLE_MAP.get(key, VOICE_STYLE_MAP["narrator"]))
+
 MAX_CHARS_PER_CHUNK = 4500
 ELEVENLABS_BASE_URL = "https://api.elevenlabs.io/v1"
 
@@ -151,13 +201,16 @@ def tts_text_with_phoneme(text: str) -> str:
 def _elevenlabs_key() -> str:
     return os.environ.get("ELEVENLABS_API_KEY", "").strip()
 def _voice_id() -> str:
-    return DEFAULT_CLONED_ID
+    return _guard_voice_id(DEFAULT_CLONED_ID) if DEFAULT_CLONED_ID.strip().lower() not in BANNED_VOICE_IDS else TDOG2_VOICE_ID
 def _normalize_preset(value: Optional[str]) -> str:
     if not value: return ""
     cleaned = re.sub(r"[^0-9A-Za-z\s_]", "", value)
     return "_".join(cleaned.strip().upper().replace("-", " ").split())
 def _voice_id_for(voice_style: Optional[str]) -> str:
     if voice_style:
+        _vid, _cid = resolve_voice_choice(voice_style)
+        if _cid in VOICE_CHOICE_BY_ID or re.fullmatch(r"[A-Za-z0-9]{16,24}", str(voice_style).strip()):
+            return _vid
         # Direct hyphen/lowercase lookup for task compliance (female-narrator -> Bella)
         low = voice_style.strip().lower()
         if low in VOICE_MAP:
@@ -167,7 +220,7 @@ def _voice_id_for(voice_style: Optional[str]) -> str:
         if voice_id:
             return voice_id
         key = _normalize_preset(voice_style)
-        if key in VOICE_MAP: return VOICE_MAP[key]
+        if key in VOICE_MAP: return _guard_voice_id(VOICE_MAP[key])
         for k, v in VOICE_MAP.items():
             if key in k or k in key: return v
     return _voice_id()
@@ -187,11 +240,11 @@ def provider_info() -> dict:
     try:
         mock = _use_mock()
         if _tts_provider() == "kokoro" and not mock:
-            return {"mock": False, "configured": True, "provider": "kokoro", "model": "Kokoro-82M", "voice_id": f"kokoro-{_kokoro_voice()}", "voices": SUPPORTED_STYLES, "styles": [{"id": k, "label": k.title()} for k in VOICE_STYLE_MAP.keys()], "voice_presets": list(VOICE_MAP.keys()), "display_voices": DISPLAY_VOICES, "voice_map": VOICE_MAP, "style_map": VOICE_STYLE_MAP, "default_voice": os.environ.get("DEFAULT_VOICE", "NEUTRAL_MALE_NARRATOR"), "default_voice_style": os.environ.get("DEFAULT_VOICE_STYLE", "narrator"), "cloned_voice_id": DEFAULT_CLONED_ID}
-        return {"mock": mock, "configured": mock or bool(_elevenlabs_key()), "provider": "mock" if mock else "elevenlabs", "model": "mock" if mock else "eleven_multilingual_v2", "voice_id": _voice_id(), "voices": SUPPORTED_STYLES, "styles": [{"id": k, "label": k.title()} for k in VOICE_STYLE_MAP.keys()], "voice_presets": list(VOICE_MAP.keys()), "display_voices": DISPLAY_VOICES, "voice_map": VOICE_MAP, "style_map": VOICE_STYLE_MAP, "default_voice": os.environ.get("DEFAULT_VOICE", "NEUTRAL_MALE_NARRATOR"), "default_voice_style": os.environ.get("DEFAULT_VOICE_STYLE", "narrator"), "cloned_voice_id": DEFAULT_CLONED_ID}
+            return {"mock": False, "configured": True, "provider": "kokoro", "model": "Kokoro-82M", "voice_id": f"kokoro-{_kokoro_voice()}", "voices": SUPPORTED_STYLES, "styles": [{"id": k, "label": k.title()} for k in VOICE_STYLE_MAP.keys()], "voice_presets": list(VOICE_MAP.keys()), "display_voices": VOICE_CHOICES, "voice_choices": VOICE_CHOICES, "tone_voice_settings": TONE_VOICE_SETTINGS, "voice_map": VOICE_MAP, "style_map": VOICE_STYLE_MAP, "default_voice": os.environ.get("DEFAULT_VOICE", "NEUTRAL_MALE_NARRATOR"), "default_voice_style": os.environ.get("DEFAULT_VOICE_STYLE", "narrator"), "cloned_voice_id": DEFAULT_CLONED_ID}
+        return {"mock": mock, "configured": mock or bool(_elevenlabs_key()), "provider": "mock" if mock else "elevenlabs", "model": "mock" if mock else "eleven_multilingual_v2", "voice_id": _voice_id(), "voices": SUPPORTED_STYLES, "styles": [{"id": k, "label": k.title()} for k in VOICE_STYLE_MAP.keys()], "voice_presets": list(VOICE_MAP.keys()), "display_voices": VOICE_CHOICES, "voice_choices": VOICE_CHOICES, "tone_voice_settings": TONE_VOICE_SETTINGS, "voice_map": VOICE_MAP, "style_map": VOICE_STYLE_MAP, "default_voice": os.environ.get("DEFAULT_VOICE", "NEUTRAL_MALE_NARRATOR"), "default_voice_style": os.environ.get("DEFAULT_VOICE_STYLE", "narrator"), "cloned_voice_id": DEFAULT_CLONED_ID}
     except Exception as e:
         logger.exception(f"provider_info error: {e}")
-        return {"mock": False, "configured": bool(_elevenlabs_key()), "provider": "elevenlabs", "model": "eleven_multilingual_v2", "voice_id": DEFAULT_CLONED_ID, "voices": SUPPORTED_STYLES, "voice_presets": list(VOICE_MAP.keys()), "display_voices": DISPLAY_VOICES, "voice_map": VOICE_MAP}
+        return {"mock": False, "configured": bool(_elevenlabs_key()), "provider": "elevenlabs", "model": "eleven_multilingual_v2", "voice_id": DEFAULT_CLONED_ID, "voices": SUPPORTED_STYLES, "voice_presets": list(VOICE_MAP.keys()), "display_voices": VOICE_CHOICES, "voice_choices": VOICE_CHOICES, "tone_voice_settings": TONE_VOICE_SETTINGS, "voice_map": VOICE_MAP}
 def _estimate_duration_seconds(text: str) -> int:
     import re as _re; words = len(_re.findall(r"\b\w+\b", text or "")); return max(2, int(round(words / 2.5)))
 def _write_mock_wav(path: Path, duration_s: int) -> None:
@@ -214,9 +267,7 @@ def _split_text(text: str, max_chars: int = MAX_CHARS_PER_CHUNK) -> list[str]:
     return chunks or [text[:max_chars]]
 async def _elevenlabs_tts(text: str, voice_style: str, voice_id: str | None = None, tone: str | None = None) -> bytes:
     api_key = _elevenlabs_key(); vid = voice_id or _voice_id_for(voice_style); settings_kw = _style_key_for(voice_style, tone); settings = VOICE_STYLE_MAP.get(settings_kw, VOICE_STYLE_MAP["narrator"])
-    if tone:
-        biased = (tone or "").strip().lower()
-        if biased in STABILITY_FOR_TONE: settings = {**settings, "stability": STABILITY_FOR_TONE[biased]}
+    settings = voice_settings_for(tone, voice_style)
     chunks = _split_text(text); audio_parts: list[bytes] = []
     async with httpx.AsyncClient(timeout=120.0) as client:
         for chunk in chunks:
@@ -284,18 +335,16 @@ async def _synthesize_with_kokoro(text: str, voice_style: str, tone: str | None,
     return result
 
 
-async def _synthesize_with_elevenlabs(text: str, voice_style: str, tone: str | None, project_id: str, asset_id: str, scene_id: str | None, name_suffix: str | None) -> dict:
+async def _synthesize_with_elevenlabs(text: str, voice_style: str, tone: str | None, project_id: str, asset_id: str, scene_id: str | None, name_suffix: str | None, voice_id: str | None = None) -> dict:
     if not _elevenlabs_key():
         raise RuntimeError("ElevenLabs is not configured; add a valid ELEVENLABS_API_KEY before generating voiceover.")
-    payload = {'voiceStyle': voice_style}
-    voice_id = VOICE_MAP.get(payload.get('voiceStyle') if isinstance(payload, dict) else getattr(payload, 'voiceStyle', 'female-narrator'), 'EXAVITQu4vr4xnSDxMaL')
-    _low = (voice_style or '').strip().lower()
-    if _low in VOICE_MAP and VOICE_MAP[_low] != voice_id:
-        voice_id = VOICE_MAP[_low]
-    elif _low not in VOICE_MAP and voice_style:
-        _preset = _voice_id_for(voice_style)
-        if _preset != voice_id and _preset != DEFAULT_CLONED_ID:
-            voice_id = _preset
+    if voice_id:
+        voice_id = _guard_voice_id(voice_id)
+    else:
+        voice_id, _choice = resolve_voice_choice(voice_style)
+        _low = (voice_style or '').strip().lower()
+        if _low in VOICE_MAP and _choice == DEFAULT_VOICE_CHOICE and _low not in LEGACY_VOICE_STYLE_TO_CHOICE:
+            voice_id = _guard_voice_id(VOICE_MAP[_low])
     style_key = _style_key_for(voice_style, tone)
     logger.info("[tts] ElevenLabs: voice=%s preset=%s style=%s tone=%s chars=%d", voice_id, voice_style, style_key, tone or "-", len(text))
     mp3_bytes = await _elevenlabs_tts(text, voice_style, voice_id=voice_id, tone=tone)
@@ -347,7 +396,7 @@ async def _measure_audio_duration(path: Path, timeout: int = 30) -> Optional[flo
     except Exception as exc:  # noqa: BLE001
         logger.warning("[tts] ffprobe measure failed for %s: %s", path.name, exc)
         return None
-async def generate_voiceover(text: str, voice_style: str = "narrator", tone: str | None = None, project_id: str = "", asset_id: str | None = None, scene_id: str | None = None, name_suffix: str | None = None) -> dict:
+async def generate_voiceover(text: str, voice_style: str = "narrator", tone: str | None = None, project_id: str = "", asset_id: str | None = None, scene_id: str | None = None, name_suffix: str | None = None, voice_id: str | None = None) -> dict:
     display_text = text  # keep original for logs/display
     text = sanitize_for_tts(text)
     # Normalize for TTS pronunciation only - display/subtitles keep EthinX
@@ -370,7 +419,7 @@ async def generate_voiceover(text: str, voice_style: str = "narrator", tone: str
             logger.warning("[tts] Kokoro primary failed (%s); checking fallback=%s", type(exc).__name__, fallback)
             if fallback == "elevenlabs" and _elevenlabs_key():
                 try:
-                    res = await _synthesize_with_elevenlabs(text, voice_style, tone, project_id, asset_id, scene_id, name_suffix)
+                    res = await _synthesize_with_elevenlabs(text, voice_style, tone, project_id, asset_id, scene_id, name_suffix, voice_id=voice_id)
                     res["failover_from"] = "kokoro"
                     return res
                 except Exception as fb_exc:

@@ -488,7 +488,16 @@ async def _attach_project_view(db, project: dict) -> dict:
         voiceover=selected_voiceover,
     )
     return {
-        "project": _ser(project) | {"quality_label": quality_label(score)},
+        # target_duration is the TOTAL video length the user picked; the
+        # narration budget (total minus the intro) travels alongside it so
+        # the UI can show both instead of a mysterious 180 -> 178 shave.
+        "project": _ser(project) | {
+            "cta_goal": {"visit website": "Visit website", "subscribe": "Subscribe", "buy product": "Buy product", "join newsletter": "Join newsletter", "book call": "Book a call", "book a call": "Book a call", "watch next video": "Watch next video", "follow for more": "Follow for more"}.get(str(project.get("cta_goal") or "").strip().lower(), project.get("cta_goal")),
+            "monetisation_intent": {"grow channel to 50k subs": "Grow channel to 50k subs", "sell my product": "Sell my product", "build authority": "Build authority", "ads": "Ads", "ads + affiliate": "Ads + affiliate", "affiliate": "Affiliate", "digital product": "Digital product", "sponsorship": "Sponsorship"}.get(str(project.get("monetisation_intent") or "").strip().lower(), project.get("monetisation_intent")),
+            "quality_label": quality_label(score),
+            "narration_seconds": timing.get("narration_seconds"),
+            "intro_seconds": timing.get("intro_seconds"),
+        },
         "script": _ser(script) if script else None,
         "scenes": sorted([_ser(s) for s in scenes], key=lambda s: s.get("scene_number", 0)),
         "metadata": _ser(metadata) if metadata else None,
@@ -505,20 +514,49 @@ async def create_project(body: ProjectCreate, user=Depends(get_current_user)):
     if user["role"] == "viewer":
         raise HTTPException(status_code=403, detail="Viewers cannot create projects")
     db = get_db()
+    # Website-link projects: re-read the page server-side at create time so
+    # the stored source text is the full extraction (never client-supplied),
+    # and script generation can ground itself in the page.
+    source_url = (body.source_url or "").strip() or None
+    source_title = None
+    source_text = None
+    source_excerpt = (body.source_excerpt or "").strip() or None
+    if source_url:
+        page = await _read_project_link(db, user["id"], source_url)
+        source_url = page["url"]
+        source_title = page["title"] or None
+        source_text = page["text"]
+        source_excerpt = page["text"][:1200]
+    # Create-overhaul: resolve expressive voice choice to a real ElevenLabs
+    # voice id, normalise goal/CTA casing, stamp visual-style parameters.
+    from ..tts import resolve_voice_choice as _resolve_voice
+    _voice_id, _voice_choice = _resolve_voice(body.voice_id or body.voice_style)
+    _CTA_CANON = {"visit website": "Visit website", "subscribe": "Subscribe", "buy product": "Buy product", "join newsletter": "Join newsletter", "book call": "Book a call", "book a call": "Book a call", "watch next video": "Watch next video", "follow for more": "Follow for more"}
+    _GOAL_CANON = {"grow channel to 50k subs": "Grow channel to 50k subs", "sell my product": "Sell my product", "build authority": "Build authority", "ads": "Ads", "ads + affiliate": "Ads + affiliate", "affiliate": "Affiliate", "digital product": "Digital product", "sponsorship": "Sponsorship"}
+    _cta = _CTA_CANON.get(str(body.cta_goal or "").strip().lower(), body.cta_goal or "Subscribe")
+    _goal = _GOAL_CANON.get(str(body.monetisation_intent or "").strip().lower(), body.monetisation_intent or "Ads + affiliate")
+    _script_text = (body.script_text or "").replace("\x00", "").strip() or None
+    _script_words = 0
+    if _script_text:
+        import re as _re2
+        _script_words = len(_re2.findall(r"\b\w+\b", _script_text))
+        if _script_words < 20:
+            raise HTTPException(status_code=422, detail="Your script needs at least 20 words — paste the full voiceover script.")
     proj = {
         "id": str(uuid.uuid4()),
         "user_id": user["id"],
-        "name": body.name,
-        "niche": body.niche,
-        "topic": body.topic,
-        "audience": body.audience,
+        "name": body.name.strip() or (source_title or "Video from link")[:160],
+        "niche": body.niche.strip() or "general",
+        "topic": body.topic.strip() or (source_title or "The subject of the linked page")[:1000],
+        "audience": body.audience.strip() or "general audience",
         "tone": body.tone,
         "target_duration": body.target_duration,
-        "voice_style": body.voice_style or "neutral male narrator",
-        "voice_id": body.voice_id or body.voice_style or "neutral male narrator",
+        "voice_style": _voice_choice,
+        "voice_id": _voice_id,
         "visual_style": body.visual_style or "cinematic b-roll",
-        "monetisation_intent": body.monetisation_intent or "ads + affiliate",
-        "cta_goal": body.cta_goal or "subscribe",
+        "visual_style_params": gen.visual_style_params(body.visual_style),
+        "monetisation_intent": _goal,
+        "cta_goal": _cta,
         "auto_post": body.auto_post if body.auto_post is not None else False,
         "platforms": body.platforms or [],
         "production_mode": body.production_mode,
@@ -528,6 +566,10 @@ async def create_project(body: ProjectCreate, user=Depends(get_current_user)):
         "brand_assets_supplied": bool(body.brand_assets_supplied),
         "aspect_ratio": body.aspect_ratio or "9:16",
         "resolution": body.resolution or "1080x1920",
+        "source_url": source_url,
+        "source_title": source_title,
+        "source_text": source_text,
+        "source_excerpt": source_excerpt,
         "status": "DRAFT",
         "quality_score": 0,
         "estimated_cost": 0.0,
@@ -548,7 +590,103 @@ async def create_project(body: ProjectCreate, user=Depends(get_current_user)):
             detail="Commercial project requires: " + ", ".join(errors),
         )
     await db.projects.insert_one(proj)
+    if _script_text:
+        # Paste-your-own-script: save verbatim as the project script (manual
+        # path, no AI call), mirroring PATCH /script manual-save fields.
+        _est = int(_script_words / 2.5)
+        try:
+            _budget = gen.target_word_count(max(float(proj["target_duration"]) - 2.5, 1.0))
+        except Exception:
+            _budget = None
+        await db.scripts.insert_one({
+            "id": str(uuid.uuid4()), "project_id": proj["id"],
+            "full_script": _script_text, "word_count": _script_words,
+            "estimated_duration": _est, "word_budget": _budget,
+            "budget_coverage": round(_script_words / _budget, 3) if _budget else None,
+            "source": "manual", "created_at": _now(), "updated_at": _now(),
+        })
+        proj["script_word_count"] = _script_words
+        proj["script_estimated_duration"] = _est
     return _ser(proj)
+
+
+LINK_READ_LIMIT_PER_HOUR = 20
+
+
+async def _check_link_read_limit(db, user_id: str) -> None:
+    window_start = _now() - timedelta(hours=1)
+    recent = await db.link_read_attempts.count_documents({
+        "user_id": user_id,
+        "created_at": {"$gte": window_start},
+    })
+    if recent >= LINK_READ_LIMIT_PER_HOUR:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many link reads in the last hour — wait a bit, then try again.",
+        )
+    await db.link_read_attempts.insert_one({"user_id": user_id, "created_at": _now()})
+
+
+async def _read_project_link(db, user_id: str, source_url: str) -> dict:
+    """Read a website link via the guarded link reader; explicit errors only."""
+    from ..link_reader import LinkReadError, read_link
+
+    await _check_link_read_limit(db, user_id)
+    try:
+        return await read_link(source_url)
+    except LinkReadError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+class FromUrlPreviewRequest(BaseModel):
+    url: str = Field(min_length=4, max_length=2048)
+
+
+def _derive_from_url_fields(data: dict, url: str) -> dict:
+    """Turn a scrape_website result into reviewable create-form suggestions."""
+    title = (data.get("title") or "").strip()
+    text = (data.get("text") or "").strip()
+    keywords = [k for k in (data.get("keywords") or []) if isinstance(k, str) and k.strip()]
+    products = [p for p in (data.get("products") or []) if isinstance(p, str) and p.strip()]
+    host = url.split("://", 1)[-1].split("/", 1)[0]
+    name = (title or f"Video from {host}")[:120]
+    niche = " ".join(keywords[:3]).strip() or "general knowledge"
+    if len(niche) < 3:
+        niche = "general knowledge"
+    topic_parts = []
+    if title:
+        topic_parts.append(title)
+    if text:
+        topic_parts.append(text[:480])
+    topic = " — ".join(topic_parts).strip()[:600]
+    if len(topic) < 10:
+        topic = f"Explain what {host} is about and why it matters."
+    tone = data.get("brand_tone") or "calm-authoritative"
+    if tone not in ("calm-authoritative", "curious-expert", "cinematic", "energetic", "mysterious", "warm-narrative"):
+        tone = "calm-authoritative"
+    return {
+        "source_url": url,
+        "title": title,
+        "suggested_name": name,
+        "suggested_niche": niche[:120],
+        "suggested_topic": topic,
+        "suggested_audience": "general viewers interested in this topic",
+        "suggested_tone": tone,
+        "keywords": keywords[:8],
+        "products": products[:6],
+        "excerpt": text[:1200],
+    }
+
+
+@router.post("/projects/from-url/preview")
+async def preview_project_from_url(body: FromUrlPreviewRequest, user=Depends(get_current_user)):
+    """Read a website link and suggest create-form fields. Creates nothing:
+    the user reviews and edits the suggestions, then creates normally."""
+    if user["role"] == "viewer":
+        raise HTTPException(status_code=403, detail="Viewers cannot create projects")
+    db = get_db()
+    data = await _read_project_link(db, user["id"], body.url.strip())
+    return _derive_from_url_fields(data, data["url"])
 
 
 @router.get("/projects")
@@ -4019,7 +4157,7 @@ async def generate_full_voiceover(
         attempts_used += 1
         try:
             payload = await tts_service.generate_voiceover(
-                text=current_text, voice_style=voice, tone=body.tone, project_id=project_id,
+                text=current_text, voice_style=voice, tone=body.tone or project.get("tone"), project_id=project_id, voice_id=project.get("voice_id"),
                 asset_id=asset_id if attempts_used == 1 else str(uuid.uuid4()),
                 scene_id=None, name_suffix="(Full script)",
             )
@@ -4197,7 +4335,7 @@ async def generate_scene_voiceover(
     asset_id = str(uuid.uuid4())
     try:
         payload = await tts_service.generate_voiceover(
-            text=text, voice_style=voice, tone=body.tone, project_id=project_id,
+            text=text, voice_style=voice, tone=body.tone or project.get("tone"), project_id=project_id, voice_id=project.get("voice_id"),
             asset_id=asset_id, scene_id=scene_id,
             name_suffix=f"(Scene {scene.get('scene_number', '?'):02d})" if isinstance(scene.get('scene_number'), int) else "(Scene)",
         )

@@ -2160,7 +2160,20 @@ def _is_image_asset(asset: dict | None) -> bool:
     return False
 
 
-def _ken_burns_filter(direction: str, w: int = None, h: int = None) -> str:
+STYLE_GRADES = {
+    "cinematic b-roll": "eq=contrast=1.06:saturation=1.08",
+    "moody minimal": "eq=brightness=-0.08:contrast=1.12:saturation=0.75",
+    "motion graphic heavy": "eq=contrast=1.04:saturation=1.05",
+    "archival + painterly": "eq=saturation=0.85:contrast=1.05",
+    "anime-inspired": "eq=saturation=1.25:contrast=1.08",
+    "stock + text cards": "eq=brightness=0.03:saturation=1.05",
+}
+def style_grade(project) -> str:
+    try:
+        return STYLE_GRADES.get(str((project or {}).get("visual_style") or "").strip().lower(), "")
+    except Exception:
+        return ""
+def _ken_burns_filter(direction: str, w: int = None, h: int = None, grade: str = "") -> str:
     """Return the -vf filter string for a Ken Burns direction - FIX pacing 1.0->1.15 + pan x+10px.
 
     Handles any input aspect by first crop-filling to WIDTHxHEIGHT,
@@ -2200,10 +2213,10 @@ def _ken_burns_filter(direction: str, w: int = None, h: int = None) -> str:
             f"zoompan=d=1:s={W}x{H}:"
             f"z='min(pzoom+0.0008,1.15)':x='iw/2-(iw/zoom/2)+10*on/100':y='ih/2-(ih/zoom/2)'"
         )
-    return f"{pre},{zp},setsar=1,format=yuv420p"
+    return f"{pre},{zp},setsar=1" + (f",{grade}" if grade else "") + ",format=yuv420p"
 
 
-def _ffmpeg_ken_burns_image(src: Path, duration: float, out: Path, direction: str = "random", w: int = None, h: int = None) -> list[str]:
+def _ffmpeg_ken_burns_image(src: Path, duration: float, out: Path, direction: str = "random", w: int = None, h: int = None, grade: str = "") -> list[str]:
     """Build ffmpeg command for Ken Burns effect on a static image — motion 29.5.
 
     Args:
@@ -2216,7 +2229,7 @@ def _ffmpeg_ken_burns_image(src: Path, duration: float, out: Path, direction: st
     """
     if direction == "random":
         direction = random.choice(list(KEN_BURNS_DIRECTIONS))
-    vf = _ken_burns_filter(direction, w, h)
+    vf = _ken_burns_filter(direction, w, h, grade=grade)
     # motion 29.5 Ken Burns verified — log for journalctl proof
     logger.debug("_ffmpeg_ken_burns_image motion 29.5 direction=%s duration=%.2f", direction, duration)
     return [
@@ -2339,7 +2352,7 @@ def _video_motion_vf(motion: str, duration: float, W: int, H: int) -> str:
 def _ffmpeg_normalise_video(src: Path, duration: float, out: Path,
                             *, start_offset: float = 0.0,
                             punch_in: bool = False, w: int = None, h: int = None,
-                            motion: Optional[str] = None) -> list[str]:
+                            motion: Optional[str] = None, grade: str = "") -> list[str]:
     W = w or WIDTH
     H = h or HEIGHT
     cmd = [FFMPEG_BIN, "-y"]
@@ -2362,6 +2375,8 @@ def _ffmpeg_normalise_video(src: Path, duration: float, out: Path,
         )
     else:
         vf = _blur_fill_vf(W, H) + f",format=yuv420p,fps={FPS}"
+    if grade:
+        vf = vf.replace(",format=yuv420p,fps=", f",{grade},format=yuv420p,fps=", 1)
     # A hold may be longer than the source. Loop the short file for the
     # full hold instead of stopping when the original clip ends.
     cmd += [
@@ -3329,7 +3344,7 @@ async def _run_render(job_id: str, project_id: str):
                         offset = 0.0
                     cmd = _ffmpeg_normalise_video(path, dur, out, start_offset=offset,
                                                    punch_in=(j % 2 == 1), w=W, h=H,
-                                                   motion=motion)
+                                                   motion=motion, grade=style_grade(project))
                     if motion:
                         logger.info("FOOTAGE_REUSE_CLIP scene=%02d clip=%02d source=%d pass=%d offset=%.2f motion=%s",
                                     i + 1, j + 1, chosen, pass_num, offset, motion)
@@ -3345,7 +3360,7 @@ async def _run_render(job_id: str, project_id: str):
                     # Also support explicit check as per task wiring pseudocode:
                     # if is_image: clip = apply_ken_burns_effect(downloaded_path, scene_duration)
                     # Here we call the builder:
-                    cmd = _ffmpeg_ken_burns_image(path, dur, out, direction=direction, w=W, h=H)
+                    cmd = _ffmpeg_ken_burns_image(path, dur, out, direction=direction, w=W, h=H, grade=style_grade(project))
                     logger.info("KEN_BURNS_APPLIED scene=%02d clip=%02d direction=%s duration=%.2f image=%s motion 29.5",
                                 i + 1, j + 1, direction, dur, Path(path).name)
                     print(f"[RENDER] KEN_BURNS motion 29.5 scene={i+1} clip={j+1} direction={direction}", flush=True)

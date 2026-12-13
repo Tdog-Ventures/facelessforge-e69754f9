@@ -1,7 +1,7 @@
 """Pydantic models for request/response schemas."""
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Literal
-from pydantic import BaseModel, EmailStr, Field, ConfigDict
+from pydantic import BaseModel, EmailStr, Field, ConfigDict, model_validator
 # ---------- Auth ----------
 class RegisterRequest(BaseModel):
     name: str = Field(min_length=1, max_length=80)
@@ -50,10 +50,18 @@ class VerifiedCTA(BaseModel):
 
 
 class ProjectCreate(BaseModel):
-    name: str = Field(min_length=1, max_length=160)
-    niche: str = Field(min_length=3, max_length=120)
-    topic: str = Field(min_length=10, max_length=1000)
-    audience: str = Field(min_length=1, max_length=200)
+    name: str = Field(default="", max_length=160)
+    niche: str = Field(default="", max_length=120)
+    topic: str = Field(default="", max_length=1000)
+    audience: str = Field(default="", max_length=200)
+    # Optional website link: when supplied, the page is read server-side and
+    # supplies the subject, so niche/topic/audience/name become optional.
+    source_url: Optional[str] = Field(default=None, max_length=2048)
+    # Preview excerpt echoed by the client; the server re-reads the page at
+    # create time and stores the full extracted text, so this is advisory.
+    source_excerpt: Optional[str] = Field(default=None, max_length=2000)
+    # Paste-your-own-script start: saved verbatim as the project script.
+    script_text: Optional[str] = Field(default=None, max_length=60000)
     tone: str = Field(min_length=1, max_length=80)
     target_duration: int = Field(ge=5, le=3600)
     voice_style: Optional[str] = "neutral male narrator"
@@ -73,6 +81,22 @@ class ProjectCreate(BaseModel):
     brand_assets_supplied: bool = False
     aspect_ratio: Optional[Literal["9:16", "1:1", "16:9"]] = "9:16"
     resolution: Optional[str] = Field(default="1080x1920", max_length=30)
+
+    @model_validator(mode="after")
+    def _require_typed_idea_without_link(self):
+        # Typed path keeps its original requirements exactly. With a website
+        # link, the page supplies the subject and these become optional.
+        if self.source_url and self.source_url.strip():
+            return self
+        if len(self.name.strip()) < 1:
+            raise ValueError("Name is required")
+        if len(self.niche.strip()) < 3:
+            raise ValueError("YouTube niche needs at least 3 characters")
+        if len(self.topic.strip()) < 10:
+            raise ValueError("Video topic needs at least 10 characters")
+        if len(self.audience.strip()) < 1:
+            raise ValueError("Audience is required")
+        return self
 
 
 class ProjectUpdate(BaseModel):

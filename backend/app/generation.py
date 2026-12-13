@@ -125,6 +125,27 @@ def _is_educational_topic(project: dict) -> bool:
     return True if any(k in (topic+" "+audience) for k in ["pet","dog","cat","mental","health","how much"]) else False
 
 
+def _source_material_block(project: dict) -> str:
+    """Source-material prompt block when the project was created from a link."""
+    text = (project.get("source_text") or project.get("source_excerpt") or "").strip()
+    if not text:
+        return ""
+    title = (project.get("source_title") or "").strip()
+    url = (project.get("source_url") or "").strip()
+    header = "SOURCE MATERIAL"
+    if title:
+        header += f" — from the page titled \"{title}\""
+    if url:
+        header += f" ({url})"
+    return (
+        f"\n\n{header}:\n{text}\n\n"
+        "Base the script on this source material. Use its facts, names and "
+        "offerings; do not invent facts, prices or claims that are not in it. "
+        "If the material is thin on a point, stay general rather than making "
+        "details up."
+    )
+
+
 def _render_educational_prompt(project: dict, template: str, target_words: int) -> str:
     """Fill the educational template placeholders from the project."""
     filled = template
@@ -134,7 +155,7 @@ def _render_educational_prompt(project: dict, template: str, target_words: int) 
         "{tone}": project.get("tone") or "documentary",
         "{voice}": project.get("voice_style") or "neutral male narrator",
         "{visual}": project.get("visual_style") or "cinematic b-roll",
-        "{cta}": project.get("cta") or "Subscribe for more videos like this.",
+        "{cta}": (goal_cta_directive(project) + " " + (project.get("cta") or "")).strip() or "Subscribe for more videos like this.",
     }
     for key, value in replacements.items():
         filled = filled.replace(key, str(value))
@@ -418,23 +439,143 @@ def _coerce_script(result: dict) -> dict:
 # 34% ("Scene 1 does not match the spoken words at '08'") — and the
 # voiceover speaks a wrong number. Contact details belong in cta_block
 # (shown on screen / in metadata), never in the spoken narration.
+# Ordinary numbers and years are NOT deleted (13 Dec 2026 fix): deleting
+# them left holes like "Construction began in…" / "But in the bridge
+# opened". They are converted to spoken words so the aligner still sees
+# words and the narration keeps its facts.
 _PHONE_RE = re.compile(r"\(?\d[\d\s().-]{5,}\d")
 _URL_RE = re.compile(r"(?:https?://|www\.)\S+|\b[\w-]+(?:\.[\w-]+)+\.[a-z]{2,}\b", re.IGNORECASE)
 _DIGIT_TOKEN_RE = re.compile(r"\S*\d\S*")
 _TLD_TOKEN_RE = re.compile(r"\b(?:com|net|org|io|au)\b", re.IGNORECASE)
 
+_ONES = [
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight",
+    "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen",
+    "sixteen", "seventeen", "eighteen", "nineteen",
+]
+_TENS = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
+_ORDINAL_ONES = {
+    "one": "first", "two": "second", "three": "third", "five": "fifth",
+    "eight": "eighth", "nine": "ninth", "twelve": "twelfth",
+}
+
+
+def _int_to_words(n: int) -> str:
+    if n < 0:
+        return "minus " + _int_to_words(-n)
+    if n < 20:
+        return _ONES[n]
+    if n < 100:
+        tens, ones = divmod(n, 10)
+        return _TENS[tens] + (f"-{_ONES[ones]}" if ones else "")
+    if n < 1000:
+        hundreds, rest = divmod(n, 100)
+        return f"{_ONES[hundreds]} hundred" + (f" and {_int_to_words(rest)}" if rest else "")
+    for scale, name in ((1_000_000_000, "billion"), (1_000_000, "million"), (1_000, "thousand")):
+        if n >= scale:
+            head, rest = divmod(n, scale)
+            tail = ""
+            if rest:
+                tail = (" and " if rest < 100 else " ") + _int_to_words(rest)
+            return f"{_int_to_words(head)} {name}{tail}"
+    return str(n)
+
+
+def _ordinal_to_words(n: int) -> str:
+    words = _int_to_words(n)
+    head, sep, last = words.rpartition(" ")
+    hyphen_head, hyphen_sep, hyphen_last = last.rpartition("-")
+    target = hyphen_last if hyphen_sep else last
+    if target in _ORDINAL_ONES:
+        ordinal = _ORDINAL_ONES[target]
+    elif target.endswith("y"):
+        ordinal = target[:-1] + "ieth"
+    else:
+        ordinal = target + "th"
+    if hyphen_sep:
+        last = f"{hyphen_head}-{ordinal}"
+    else:
+        last = ordinal
+    return f"{head} {last}" if sep else last
+
+
+def _year_to_words(year: int) -> str:
+    if 2000 <= year <= 2009:
+        return "two thousand" + (f" and {_ONES[year % 100]}" if year % 100 else "")
+    if 2010 <= year <= 2099:
+        return f"twenty {_int_to_words(year % 100)}"
+    if 1100 <= year <= 1999:
+        hi, lo = divmod(year, 100)
+        if lo == 0:
+            return f"{_int_to_words(hi)} hundred"
+        if lo < 10:
+            return f"{_int_to_words(hi)} oh {_ONES[lo]}"
+        return f"{_int_to_words(hi)} {_int_to_words(lo)}"
+    return _int_to_words(year)
+
+
+def _spoken_number(raw: str) -> str:
+    """One numeric token (no surrounding punctuation) as spoken words."""
+    token = raw.strip()
+    prefix = ""
+    if token.startswith("$"):
+        prefix, token = "dollars", token[1:]
+    suffix = ""
+    if token.endswith("%"):
+        suffix, token = "percent", token[:-1]
+    ordinal_match = re.fullmatch(r"(\d[\d,]*)(st|nd|rd|th)", token, re.IGNORECASE)
+    if ordinal_match:
+        words = _ordinal_to_words(int(ordinal_match.group(1).replace(",", "")))
+        return " ".join(p for p in (words, suffix, prefix) if p)
+    if re.fullmatch(r"\d{4}", token) and 1100 <= int(token) <= 2099:
+        return " ".join(p for p in (_year_to_words(int(token)), suffix, prefix) if p)
+    if re.fullmatch(r"\d[\d,]*(\.\d+)?", token):
+        whole, dot, frac = token.partition(".")
+        words = _int_to_words(int(whole.replace(",", "")))
+        if dot:
+            words += " point " + " ".join(_ONES[int(d)] for d in frac)
+        return " ".join(p for p in (words, suffix, prefix) if p)
+    # Mixed token (e.g. "3D", "1080p"): speak each numeric run, keep letters.
+    return re.sub(r"\d[\d,]*", lambda m: _int_to_words(int(m.group(0).replace(",", ""))), token)
+
+
+_YEAR_RANGE_RE = re.compile(r"\b(\d{4})\s*[-–—]\s*(\d{4})\b")
+_YEAR_RE = re.compile(r"\b(1[1-9]\d\d|20\d\d)\b")
+
+
+def _numbers_to_words(text: str) -> str:
+    """Convert numeric tokens to spoken words; punctuation is preserved."""
+
+    def convert_token(match: re.Match) -> str:
+        token = match.group(0)
+        lead = re.match(r"^[^\w$]*", token).group(0)
+        trail = re.search(r"[^\w%]*$", token).group(0)
+        core = token[len(lead): len(token) - len(trail) if trail else len(token)]
+        if not core:
+            return token
+        return f"{lead}{_spoken_number(core)}{trail}"
+
+    return _DIGIT_TOKEN_RE.sub(convert_token, text)
+
 
 def _sanitize_narration(text: str) -> str:
-    """Strip phone numbers, URLs and digit tokens from spoken narration.
+    """Make narration speakable: URLs/phones out, numbers as spoken words.
 
     A trailing contact clause left dangling by the removal ("Call or visit
     today.") is replaced with a speakable call to action.
     """
     if not text:
         return text
-    cleaned = _PHONE_RE.sub(" ", text)
-    cleaned = _URL_RE.sub(" ", cleaned)
-    cleaned = _DIGIT_TOKEN_RE.sub(" ", cleaned)
+    cleaned = _URL_RE.sub(" ", text)
+    # Years (and year ranges) first: the phone pattern would otherwise eat
+    # "1932-1934" as a phone-shaped digit run.
+    cleaned = _YEAR_RANGE_RE.sub(
+        lambda m: f"{_year_to_words(int(m.group(1)))} to {_year_to_words(int(m.group(2)))}",
+        cleaned,
+    )
+    cleaned = _YEAR_RE.sub(lambda m: _year_to_words(int(m.group(1))), cleaned)
+    cleaned = _PHONE_RE.sub(" ", cleaned)
+    cleaned = _numbers_to_words(cleaned)
     # A bare domain split across two tokens ("texasdiner com") — drop both.
     cleaned = re.sub(r"\b[\w-]+\s+(?:com|net|org|io|au)\b", " ", cleaned)
     cleaned = _TLD_TOKEN_RE.sub(" ", cleaned)
@@ -456,12 +597,42 @@ def _sanitize_narration(text: str) -> str:
     return cleaned
 
 
+def _norm_sentence(sentence: str) -> str:
+    return " ".join(re.sub(r"[^a-z0-9 ]", " ", (sentence or "").lower()).split())
+
+
+def _dedupe_opening_hook(text: str, hook: str = "") -> str:
+    """Drop a duplicated opening hook line (13 Dec 2026: the 180s test
+    script opened with the same hook sentence twice)."""
+    if not text or not text.strip():
+        return text
+    stripped = text.strip()
+    parts = re.split(r"(?<=[.!?])\s+", stripped, maxsplit=2)
+    if len(parts) >= 2 and _norm_sentence(parts[0]) and _norm_sentence(parts[0]) == _norm_sentence(parts[1]):
+        logger.info("Dropped duplicated opening hook sentence: %r", parts[0][:120])
+        return " ".join([parts[0]] + parts[2:]).strip()
+    hook_norm = _norm_sentence(hook)
+    if hook_norm:
+        text_norm = _norm_sentence(stripped)
+        if text_norm.startswith(hook_norm + " " + hook_norm):
+            # Same hook twice back-to-back at the very start: cut the second
+            # occurrence by character position of the repeated sentence.
+            hook_len = len(hook.strip())
+            rest = stripped[hook_len:].lstrip()
+            if _norm_sentence(rest).startswith(hook_norm):
+                logger.info("Dropped duplicated selected hook at script start")
+                return (hook.strip() + " " + rest[hook_len:].lstrip()).strip()
+    return text
+
+
 def _finalize_script(out: dict, narration_duration: float = None) -> dict:
     """Attach derived stats so API consumers never see missing fields. Enforce target duration if given."""
     full = out.get("full_script") or ""
-    # Narration must be speakable AND alignable: strip phone numbers, URLs
-    # and digit tokens before any truncation/stats (see _sanitize_narration).
+    # Narration must be speakable AND alignable: strip phone numbers and
+    # URLs, speak numbers as words, before any truncation/stats
+    # (see _sanitize_narration).
     sanitized = _sanitize_narration(full)
+    sanitized = _dedupe_opening_hook(sanitized, out.get("selected_hook") or "")
     if sanitized != full:
         out["full_script"] = sanitized
         full = sanitized
@@ -519,9 +690,11 @@ async def _rewrite_to_word_budget(coerced: dict, target_words: int, cache_key: s
     """Retry when a draft is too short or too long for the narration budget.
 
     The voiceover fit loop speaks whatever this returns. A short draft burns
-    the correction budget, returns 400, and drops scenes. Two rewrites, then
-    the draft closest to the budget. A caller whose model returns one fixed
-    script still receives that script.
+    the correction budget, returns 400, and drops scenes. Up to four
+    rewrites (13 Dec 2026: two attempts left a 180s script 14% short),
+    accepting only a draft inside the ±5% window; otherwise the draft
+    closest to the budget is kept and the shortfall logged. A caller whose
+    model returns one fixed script still receives that script.
     """
     if not coerced or not (coerced.get("full_script") or "").strip():
         return coerced
@@ -531,18 +704,20 @@ async def _rewrite_to_word_budget(coerced: dict, target_words: int, cache_key: s
     best_gap = abs(best_words - target_words)
     if low <= best_words <= high:
         return best
-    for attempt in range(2):
+    for attempt in range(4):
         words = _script_words(best.get("full_script"))
         if words < low:
             direction = (
                 f"The draft is {words} words, which is short. Rewrite full_script to "
-                f"between {low} and {high} words by adding concrete steps, times, and "
-                "examples from the same topic."
+                f"between {low} and {high} words by adding about {target_words - words} "
+                "more words of concrete steps, times, and examples from the same "
+                "topic. Do not repeat the opening line."
             )
         else:
             direction = (
                 f"The draft is {words} words, which is long. Rewrite full_script to "
-                f"between {low} and {high} words without changing the topic."
+                f"between {low} and {high} words by cutting about {words - target_words} "
+                "words without changing the topic. Do not repeat the opening line."
             )
         user = (
             "Rewrite this faceless narration as strict JSON with keys "
@@ -604,7 +779,7 @@ async def generate_script(project: dict) -> dict:
         logger.info(f"EDUCATIONAL topic detected: {project.get('topic')} -> using educational_script.txt (Ollama primary)")
         tmpl = _load_prompt_template("educational_script.txt")
         if tmpl:
-            user = _render_educational_prompt(project, tmpl, target_words)
+            user = _render_educational_prompt(project, tmpl, target_words) + _source_material_block(project)
             result = await _llm_json(SCRIPT_SYSTEM, user, f"script-{project.get('id','edu')}")
             if result:
                 coerced = _coerce_script(result)
@@ -639,7 +814,7 @@ CRITICAL: full_script must be ONE continuous string of ~{target_words} words, no
 Write specifically about the Topic above. Do NOT fall back to a generic entrepreneur/startup origin story (instant noodles, sleeping in the office, investors saying no, first 100 customers) unless the Topic explicitly asks for one.
 Do not include BEAT markers, section headers, or structural labels (such as "BEAT 1", "INTRO:", "HOOK:", "CTA:", "SCENE 1:", etc.) in the output. All text must read as continuous voiceover.
 Never put a phone number, email address, website URL, or any number written as digits in full_script. Contact details belong in cta_block only. If you mention a year, write it out in words. End the narration with a speakable call to action that contains no digits, for example "Call us today or visit our website."
-"""
+""" + _source_material_block(project)
 
         result = await _llm_json(SCRIPT_SYSTEM, user, f"script-{project.get('id', uuid.uuid4())}")
         if result:
@@ -805,6 +980,7 @@ def _coerce_scenes(scenes: list) -> list[dict]:
             "duration": float(s.get("duration") or 0),
             "narration_text": narration,
             "visual_direction": str(s.get("visual_direction") or ""),
+            "visual_style_params": visual_style_params(project.get("visual_style")),
             # Word-boundary cut at 80 chars — never mid-word, never a
             # hard [:120] slice that mangles the phrase.
             "caption_text": truncate_words(caption, 80),
@@ -907,6 +1083,45 @@ def _split_script_exact(full_script: str, scene_count: int) -> list[str]:
     return chunks
 
 
+
+# --- Create-overhaul (13 Dec 2026): visual style parameters + goal/CTA directives ---
+VISUAL_STYLE_PARAMS = {
+    "cinematic b-roll": {"source_preference": "stock", "search_bias": "cinematic film footage", "grade": "eq=contrast=1.06:saturation=1.08", "text_card_density": "low", "directive": "Use cinematic stock footage with slow, sweeping movement. Favour wide establishing shots and smooth motion."},
+    "moody minimal": {"source_preference": "stock", "search_bias": "dark moody minimal", "grade": "eq=brightness=-0.08:contrast=1.12:saturation=0.75", "text_card_density": "low", "directive": "Use dark, sparse, minimal visuals. Favour shadow, negative space and single strong subjects over busy scenes."},
+    "motion graphic heavy": {"source_preference": "stock", "search_bias": "clean background texture", "grade": "eq=contrast=1.04:saturation=1.05", "text_card_density": "high", "directive": "Plan bold on-screen text and graphic moments for key claims: numbers, labels and short phrases the viewer reads while listening. Choose clean backgrounds that carry text well."},
+    "archival + painterly": {"source_preference": "archive_first", "search_bias": "archival historical photograph", "grade": "eq=saturation=0.85:contrast=1.05", "text_card_density": "medium", "directive": "Prefer genuine archival and historical imagery over modern stock. Search terms should name the era and subject so archive sources can match. A warm, painterly grade is applied at render."},
+    "anime-inspired": {"source_preference": "stock", "search_bias": "illustrated stylised scene", "grade": "eq=saturation=1.25:contrast=1.08", "text_card_density": "medium", "directive": "Favour stylised, illustrated-looking visuals and vivid colour. Note: the pipeline sources real footage and stills, so this delivers a vivid illustrated feel, not true hand-drawn animation."},
+    "stock + text cards": {"source_preference": "stock", "search_bias": "bright clear footage", "grade": "eq=brightness=0.03:saturation=1.05", "text_card_density": "high", "directive": "Use bright, clear stock footage and plan a bold text card for every key point: short phrases, big and readable."},
+}
+def visual_style_params(style):
+    return dict(VISUAL_STYLE_PARAMS.get((style or "").strip().lower(), VISUAL_STYLE_PARAMS["cinematic b-roll"]))
+GOAL_DIRECTIVES = {
+    "grow channel to 50k subs": "The goal is channel growth: hook fast, keep retention high, and end by inviting the viewer to subscribe for more like this.",
+    "sell my product": "The goal is selling the product: build the problem, show the product as the answer, and end with a direct invitation to buy.",
+    "build authority": "The goal is authority: teach something genuinely useful, show expertise with specifics, and end by positioning the creator as the go-to source.",
+    "ads": "The goal is ad revenue: maximise watch time with a strong open loop and steady pacing; avoid anything that would limit ad suitability.",
+    "ads + affiliate": "The goal is ad revenue plus affiliate income: maximise watch time and naturally recommend the relevant product or tool with a link invitation.",
+    "affiliate": "The goal is affiliate income: demonstrate the recommended product or tool in use and invite the viewer to check the link.",
+    "digital product": "The goal is selling a digital product: teach the core idea, show the transformation, and invite the viewer to get the full product.",
+    "sponsorship": "The goal is sponsorship appeal: keep production quality and brand safety high, and leave a natural place where a sponsor message would fit.",
+}
+CTA_DIRECTIVES = {
+    "visit website": "End by inviting the viewer to visit the website.",
+    "subscribe": "End by inviting the viewer to subscribe.",
+    "buy product": "End by inviting the viewer to buy the product now.",
+    "join newsletter": "End by inviting the viewer to join the newsletter.",
+    "book a call": "End by inviting the viewer to book a call.",
+    "watch next video": "End by pointing the viewer to the next video on this topic.",
+    "follow for more": "End by inviting the viewer to follow for more.",
+}
+def goal_cta_directive(project):
+    parts = []
+    g = GOAL_DIRECTIVES.get(str(project.get("monetisation_intent") or "").strip().lower())
+    if g: parts.append(g)
+    c = CTA_DIRECTIVES.get(str(project.get("cta_goal") or "").strip().lower())
+    if c: parts.append(c)
+    return " ".join(parts)
+
 def _scene_visual_prompt(
     exact_chunks: list[str],
     *,
@@ -915,6 +1130,7 @@ def _scene_visual_prompt(
     scene_duration: int,
     topic: str,
     niche: str,
+    visual_style: str = "cinematic b-roll",
 ) -> str:
     """Ask for visuals per scene. Each scene's own narration is the source, not a prefix of the script."""
     scene_count = len(exact_chunks)
@@ -940,6 +1156,8 @@ Return strict JSON with this exact shape:
     "search_terms": ["term1", "term2", "term3"]
   }}
 ]}}
+
+Visual style: {visual_style}. {visual_style_params(visual_style)["directive"]} Search bias: {visual_style_params(visual_style)["search_bias"]}.
 
 The visual_direction and search_terms MUST be specific to the topic, not generic business footage.
 Retain the exact sport or activity, named event, person, team, place and date

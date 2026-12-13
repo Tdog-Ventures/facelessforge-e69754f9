@@ -118,7 +118,7 @@ describe("CreateProjectPage theme, accessibility, and semantic token guardrails"
     expect(screen.getByLabelText(/Video topic/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/Who's watching/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/Tone/i)).toBeInTheDocument();
-    expect(screen.getByLabelText(/Voice style/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/^Voice$/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/Visual style/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/Target duration \(seconds\)/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/What's the goal/i)).toBeInTheDocument();
@@ -167,7 +167,7 @@ describe("CreateProjectPage theme, accessibility, and semantic token guardrails"
     fireEvent.change(screen.getByTestId("field-niche"), { target: { value: "design" } });
     fireEvent.change(screen.getByTestId("field-topic"), { target: { value: "How contrast tokens prevent invisible text regressions" } });
     fireEvent.change(screen.getByTestId("field-audience"), { target: { value: "Frontend engineers" } });
-    fireEvent.click(screen.getByRole("button", { name: "60s" }));
+    fireEvent.click(screen.getByRole("button", { name: "60s · 1:00" }));
 
     fireEvent.click(screen.getByTestId("create-project-submit"));
 

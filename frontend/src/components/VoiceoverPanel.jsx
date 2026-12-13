@@ -173,6 +173,11 @@ export default function VoiceoverPanel({
         </div>
       </div>
 
+      {project?.voice_id && (
+        <p className="ff-hint text-xs" data-testid="project-voice">
+          Project voice: {(meta.voice_choices || []).find((v) => v.voice_id === project.voice_id)?.label || project.voice_style || "default"} · tone delivery follows the project tone ({project.tone || "default"}).
+        </p>
+      )}
       {canEdit && <VoiceStylePicker value={voiceStyle} onChange={setVoiceStyle} />}
 
       {/* Full-script section */}
