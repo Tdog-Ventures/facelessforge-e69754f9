@@ -436,6 +436,17 @@ def _gemini_judge(frame_path: str, phrase: str, era: str | None) -> tuple[dict, 
     return parsed, meta
 
 
+def _parse_judge_json(text: str) -> dict:
+    """Parse a judge JSON reply, tolerating prose around the object."""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", text, re.S)
+        if match:
+            return json.loads(match.group(0))
+        raise
+
+
 def _ollama_generate(base: str, model: str, prompt: str, image_b64: str | None,
                      fmt: str | None, num_predict: int, timeout: float = 300) -> dict:
     import httpx
@@ -443,7 +454,7 @@ def _ollama_generate(base: str, model: str, prompt: str, image_b64: str | None,
     body: dict[str, Any] = {
         "model": model, "prompt": prompt, "stream": False, "keep_alive": "15m",
         "options": {"temperature": 0, "num_predict": num_predict,
-                    "num_thread": 4, "num_ctx": 2048},
+                    "num_thread": 2, "num_ctx": 2048},
     }
     if image_b64:
         body["images"] = [image_b64]
@@ -486,7 +497,7 @@ def _ollama_judge(frame_path: str, phrase: str, era: str | None) -> tuple[dict, 
         except Exception as exc:
             raise ProviderUnavailable(f"ollama VL judge failed: {type(exc).__name__}") from exc
         try:
-            parsed = json.loads(str(data.get("response") or ""))
+            parsed = _parse_judge_json(str(data.get("response") or ""))
         except json.JSONDecodeError as exc:
             raise ProviderUnavailable("ollama VL judge returned invalid JSON") from exc
         model_label = vl_model
@@ -533,13 +544,13 @@ def _ollama_judge(frame_path: str, phrase: str, era: str | None) -> tuple[dict, 
                 "\"contradictory_text\":{\"pass\":bool,\"evidence\":\"...\"},"
                 "\"crop_survival\":{\"pass\":bool,\"evidence\":\"...\"}}"
             )
-            data = _ollama_generate(base, text_model, judge_prompt, None, "json", 300, timeout=300)
+            data = _ollama_generate(base, text_model, judge_prompt, None, "json", 220, timeout=300)
         except ProviderUnavailable:
             raise
         except Exception as exc:
             raise ProviderUnavailable(f"ollama fallback judge failed: {type(exc).__name__}") from exc
         try:
-            parsed = json.loads(str(data.get("response") or ""))
+            parsed = _parse_judge_json(str(data.get("response") or ""))
         except json.JSONDecodeError as exc:
             raise ProviderUnavailable("ollama fallback judge returned invalid JSON") from exc
         model_label = f"{vision_model}+{text_model}"
@@ -576,17 +587,17 @@ def judge_frame(frame_path: str, frame_ref: str, timestamp: float, phrase: str) 
     if ocr_source == "tesseract" and ocr_text:
         contradicts, evidence = text_contradiction(ocr_text, phrase)
         if contradicts:
+            # Hard override (proven on the 146.6km sign frame, 15 Dec retest).
             deterministic["contradictory_text"] = CheckVerdict(
                 "contradictory_text", False, f"OCR: {evidence}", "deterministic")
-        else:
-            deterministic["contradictory_text"] = CheckVerdict(
-                "contradictory_text", True,
-                f"OCR text {ocr_text[:120]!r} does not contradict the narration",
-                "deterministic")
+        # No contradiction found by OCR is NOT proof of no contradiction
+        # (tesseract misses text) — the judge's verdict stands.
+    # Crop edge analysis is advisory only. Retest 15 Dec: edge-band ink
+    # fired on 13/15 frames incl. all controls (full-bleed photos carry
+    # content at the edges) and missed the one true cut diagram, so the
+    # heuristic cannot separate photo edges from cut diagrams. It is
+    # recorded in the receipt (crop_suspect) but never overrides.
     suspect, crop_evidence = crop_edge_analysis(frame_path)
-    if suspect:
-        deterministic["crop_survival"] = CheckVerdict(
-            "crop_survival", False, crop_evidence, "deterministic")
 
     raw: dict[str, Any] = {}
     meta: dict[str, Any] | None = None
@@ -621,6 +632,11 @@ def judge_frame(frame_path: str, frame_ref: str, timestamp: float, phrase: str) 
     verdict.output_tokens = meta["output_tokens"]
     verdict.cost_aud = meta["cost_aud"]
     verdict.checks = aggregate_checks(raw, deterministic)
+    if suspect:
+        crop = verdict.checks["crop_survival"]
+        verdict.checks["crop_survival"] = CheckVerdict(
+            "crop_survival", crop.passed,
+            f"{crop.evidence} | advisory edge analysis: {crop_evidence}", crop.source)
     # OCR unavailable: the VLM's quoted-text evidence still goes through the
     # mechanical contradiction comparison.
     if ocr_source != "tesseract":
