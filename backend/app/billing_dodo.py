@@ -69,6 +69,20 @@ r = redis.Redis(
     socket_timeout=2,
 )
 
+# --- Redis (async; request-path reads must not block the event loop) ---
+# The sync client above stays for webhook fulfillment (Lua grant path).
+import redis.asyncio as aioredis
+
+ar = aioredis.Redis(
+    host=os.getenv("REDIS_HOST", "localhost"),
+    port=int(os.getenv("REDIS_PORT", "6379")),
+    password=os.getenv("REDIS_PASSWORD") or None,
+    db=0,
+    decode_responses=True,
+    socket_connect_timeout=2,
+    socket_timeout=2,
+)
+
 # --- Auth (JWT tenant isolation) ---
 try:
     from app.auth import get_current_user
@@ -323,7 +337,7 @@ async def _credits_from_mongo(user: Any, tenant_id: str) -> dict:
 async def get_credits_by_tenant(tenant_id: str, user=Depends(get_current_user)):
     _check_tenant_access(tenant_id, user)
     try:
-        data = r.hgetall(f"tenant:{tenant_id}")
+        data = await ar.hgetall(f"tenant:{tenant_id}")
     except redis.RedisError:
         logger.warning("Dodo credits Redis unreadable tenant=%s; using Mongo balance", tenant_id)
         return await _credits_from_mongo(user, tenant_id)
@@ -340,7 +354,7 @@ async def get_credits_by_tenant(tenant_id: str, user=Depends(get_current_user)):
 async def get_my_credits(user=Depends(get_current_user)):
     tenant_id = _get_tenant_id_from_user(user)
     try:
-        data = r.hgetall(f"tenant:{tenant_id}")
+        data = await ar.hgetall(f"tenant:{tenant_id}")
     except redis.RedisError:
         logger.warning("Dodo credits Redis unreadable tenant=%s; using Mongo balance", tenant_id)
         return await _credits_from_mongo(user, tenant_id)
