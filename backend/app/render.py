@@ -3931,6 +3931,19 @@ async def _run_render(job_id: str, project_id: str):
         else:
             await _set_job(job_id, status="verifying", current_step="video_qa", progress=96)
             qa_evaluator = configured_vision_evaluator()
+            # Five-check gate scene windows: frame timestamps map to the
+            # narration line on screen (intro offset applied).
+            try:
+                _fc_windows = [
+                    {
+                        "start": float(s.get("start_time") or 0) + float(intro_duration or 0),
+                        "end": float(s.get("end_time") or 0) + float(intro_duration or 0),
+                        "text": s.get("narration_text") or "",
+                    }
+                    for s in scenes
+                ]
+            except Exception:
+                _fc_windows = None
             async with _budget_pause(deadline):
                 raw_qa = await asyncio.to_thread(
                     run_video_qa,
@@ -3939,6 +3952,7 @@ async def _run_render(job_id: str, project_id: str):
                     out_dir / "qa_runs",
                     visual_evaluator=qa_evaluator,
                     policy=QAPolicy(require_audio=True),
+                    scene_windows=_fc_windows,
                 )
             qa_result = evaluate_release_eligibility(raw_qa, qa_enabled=True)
             try:
@@ -3946,6 +3960,7 @@ async def _run_render(job_id: str, project_id: str):
 
                 qa_result = {**qa_result,
                              "judge_provider": getattr(qa_evaluator, "last_provider", None) or _al_qa_label.judge_provider(),
+                             "five_check": raw_qa.get("five_check"),
                              "run_budget": _al_qa_label.run_budget_snapshot(project_id)}
             except Exception:
                 pass

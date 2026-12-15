@@ -829,6 +829,7 @@ def _run_one_pass(
     artifacts: QAArtifacts,
     evaluator: VisionEvaluator | None,
     policy: QAPolicy,
+    scene_windows: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], VisualQAResult | None]:
     try:
         probe = probe_media(video_path)
@@ -838,13 +839,51 @@ def _run_one_pass(
         if deterministic["status"] != "PASS":
             return {"status": "FAIL", "reason": "deterministic_qa_failed"}, None
         frames = extract_sampled_frames(video_path, artifacts.root / "frames", deterministic["duration_seconds"])
+        # Five-check judge gate (15 Dec 2026): shadow mode logs verdicts and
+        # would_block without changing the release decision; enforce mode
+        # merges five-check failures into the visual result. The gate never
+        # raises into the QA stage: provider failures fall back inside the
+        # gate and are labelled in its receipt.
+        five_check_summary: dict[str, Any] | None = None
+        try:
+            from . import five_check_gate
+
+            if five_check_gate.gate_mode() != "off":
+                five_check_summary = five_check_gate.judge_frames(frames, scene_windows)
+                artifacts.write_json("five_check_findings.json", five_check_summary)
+        except Exception as exc:  # gate errors must not kill the QA stage
+            five_check_summary = {"mode": "error", "error": f"{type(exc).__name__}: {exc}"[:300]}
+            artifacts.write_json("five_check_findings.json", five_check_summary)
         if evaluator is None:
             result = {"status": "FAIL", "reason": "visual_evaluator_not_configured", "frames_analyzed": 0}
             artifacts.write_json("visual_findings.json", result)
             return result, None
         visual = validate_visual_result(evaluator(video_id, frames), video_id=video_id, frame_count=len(frames))
         artifacts.write_json("visual_findings.json", visual.model_dump(mode="json"))
-        return {"status": visual.status, "reason": "visual_qa", "frames_analyzed": len(frames), "score": visual.score}, visual
+        result = {"status": visual.status, "reason": "visual_qa", "frames_analyzed": len(frames), "score": visual.score}
+        if five_check_summary is not None:
+            result["five_check"] = {
+                "mode": five_check_summary.get("mode"),
+                "would_block": five_check_summary.get("would_block"),
+                "frames_failed": five_check_summary.get("frames_failed"),
+                "providers": five_check_summary.get("providers"),
+                "fallback_used": five_check_summary.get("fallback_used"),
+                "total_cost_aud": five_check_summary.get("total_cost_aud"),
+            }
+            if five_check_summary.get("mode") == "enforce" and five_check_summary.get("would_block"):
+                from . import five_check_gate as _fcg
+
+                extra_issues = _fcg.issues_from_summary(five_check_summary)
+                if extra_issues:
+                    merged = visual.model_dump(mode="json")
+                    merged["status"] = "FAIL"
+                    merged["issues"] = (merged.get("issues") or []) + extra_issues
+                    visual = validate_visual_result(
+                        json.dumps(merged), video_id=video_id, frame_count=len(frames))
+                    artifacts.write_json("visual_findings.json", visual.model_dump(mode="json"))
+                    result["status"] = "FAIL"
+                    result["reason"] = "five_check_gate"
+        return result, visual
     except VideoQAError as exc:
         artifacts.write_json("visual_findings.json", {"status": "FAIL", "error": str(exc)})
         return {"status": "FAIL", "reason": "qa_stage_error", "error": str(exc)}, None
@@ -858,6 +897,7 @@ def run_video_qa(
     visual_evaluator: VisionEvaluator | None,
     policy: QAPolicy = QAPolicy(),
     repair_executor: RepairExecutor | None = None,
+    scene_windows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run fresh QA, optionally bounded repairs, and return release eligibility.
 
@@ -878,7 +918,7 @@ def run_video_qa(
     for qa_pass in range(policy.max_repair_attempts + 1):
         pass_artifacts = artifacts if qa_pass == 0 else QAArtifacts(root / f"repair_{qa_pass}")
         pass_artifacts.root.mkdir(parents=True, exist_ok=True)
-        result, visual = _run_one_pass(current_video, video_id, pass_artifacts, visual_evaluator, policy)
+        result, visual = _run_one_pass(current_video, video_id, pass_artifacts, visual_evaluator, policy, scene_windows)
         attempts.append({"qa_pass": qa_pass, "video_path": str(current_video), **result})
         if result["status"] == "PASS":
             state.mark_fresh_pass(root.name)
@@ -925,6 +965,8 @@ def run_video_qa(
         # per-attempt detail lives under "attempts". Previously this was the
         # raw attempts list, so a real vision PASS could never count.
         "qa_passes": sum(1 for a in attempts if a.get("status") == "PASS"),
+        "five_check": next(
+            (a.get("five_check") for a in reversed(attempts) if a.get("five_check")), None),
         "attempts": attempts,
         "escalation_reason": escalation_reason,
     }
