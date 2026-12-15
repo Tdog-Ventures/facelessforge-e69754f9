@@ -78,7 +78,7 @@ ASS_HEADER = build_ass_header()
 # Tighter caption defaults per the Quality Constitution.
 DEFAULT_WORDS_PER_CUE = 7        # CONSTITUTION §5: 6-8 word chunks
 DEFAULT_MAX_CUE_SECONDS = 3.0    # CONSTITUTION §5: timed proportionally
-DEFAULT_MIN_CUE_SECONDS = 0.5    # CONSTITUTION §5: never more than 2 lines
+DEFAULT_MIN_CUE_SECONDS = 0.8  # Pride2/Astra#4: no sub-0.8s caption flashes    # CONSTITUTION §5: never more than 2 lines
 DEFAULT_MAX_CHARS_PER_LINE = 38  # CONSTITUTION §5: text band ≤15% frame height
 
 
@@ -196,8 +196,31 @@ def build_cues_from_words(
     if fit_scale <= 0:
         raise ValueError("fit_scale must be positive")
     pause_gap = 0.45
+    # Brand tokens Whisper splits ("Faceless Forge") rejoin as one word so
+    # captions never split the product name (Episode 0 frame-check, 14 Dec 2026).
+    _BRAND_JOINS = {("faceless", "forge"): "FacelessForge"}
+    _raw_words = list(words or [])
+    _joined: list[dict] = []
+    _i = 0
+    while _i < len(_raw_words):
+        _w = _raw_words[_i]
+        _tok = str(_w.get("word") or "").strip()
+        if _i + 1 < len(_raw_words):
+            _nxt = str(_raw_words[_i + 1].get("word") or "").strip()
+            _pair = (_tok.strip(".,!?;:").lower(), _nxt.strip(".,!?;:").lower())
+            if _pair in _BRAND_JOINS:
+                _punct = _nxt[len(_nxt.rstrip(".,!?;:")):]
+                _joined.append({
+                    "word": _BRAND_JOINS[_pair] + _punct,
+                    "start": _w.get("start"), "end": _raw_words[_i + 1].get("end"),
+                })
+                _i += 2
+                continue
+        _joined.append(_w)
+        _i += 1
+
     placed: list[dict] = []
-    for word in words or []:
+    for word in _joined:
         token = str(word.get("word") or "").strip()
         if not token:
             continue
@@ -237,14 +260,107 @@ def build_cues_from_words(
         if cue is not None:
             cues.append(cue)
 
+    # Pride2/Astra#4: a cue must not end on a function word ("across the |
+    # harbour"). When the word cap lands on one, carry it into the next cue.
+    _BAD_END = {
+        "a", "an", "the", "and", "but", "or", "nor", "for", "so", "yet",
+        "although", "as", "because", "before", "after", "if", "once",
+        "since", "than", "that", "though", "unless", "until", "when",
+        "whenever", "whereas", "whether", "while", "about", "above",
+        "across", "against", "along", "among", "around", "at", "behind",
+        "below", "beneath", "beside", "between", "beyond", "by", "despite",
+        "down", "during", "except", "from", "in", "inside", "into", "like",
+        "near", "of", "off", "on", "onto", "out", "outside", "over", "past",
+        "per", "through", "throughout", "to", "toward", "towards", "under",
+        "underneath", "up", "upon", "via", "with", "within", "without",
+        "is", "are", "was", "were", "be", "been", "this", "it", "its",
+        "their", "his", "her", "then", "no", "not", "my", "your", "our",
+    }
+
+    def _bad_end(token: str) -> bool:
+        return token.strip(".,!?;:").lower() in _BAD_END
+
+    # Astra#4 extension (Episode 0 v2, 14 Dec 2026): the word cap also split
+    # phrases the function-word guard cannot see — adverb|verb ("unfairly |
+    # dismissed"), determiner|noun ("one | video"), verb|prep-phrase ("work |
+    # for anyone"), verb|participle ("wished | existed"). "extend" holds the
+    # cue open (max +3 words) until the phrase completes; "carry" moves the
+    # verb into the next cue so its prepositional phrase stays whole.
+    _DET = {
+        "one", "two", "three", "four", "five", "six", "seven", "eight",
+        "nine", "ten", "every", "each", "any", "some", "another", "other",
+        "first", "second", "third", "last", "next", "same", "own", "single",
+    }
+    _PREP = {
+        "about", "above", "across", "against", "along", "among", "around",
+        "at", "behind", "below", "beneath", "beside", "between", "beyond",
+        "by", "despite", "down", "during", "except", "for", "from", "in", "inside",
+        "into", "like", "near", "of", "off", "on", "onto", "out", "outside",
+        "over", "past", "per", "through", "throughout", "to", "toward",
+        "towards", "under", "underneath", "up", "upon", "via", "with",
+        "within", "without",
+    }
+
+    def _phrase_extension(word: str, nxt_word: str) -> str | None:
+        w = word.strip(".,!?;:").lower()
+        nw = nxt_word.strip(".,!?;:").lower()
+        if not w or not nw:
+            return None
+        if w.endswith("ly") and len(w) > 3:
+            return "extend"  # adverb -> its verb follows
+        if w in _DET:
+            return "extend"  # determiner/quantifier -> its noun follows
+        if w.endswith("ed") and nw.endswith("ed"):
+            return "extend"  # verb + participle complement ("wished existed")
+        if w.endswith("ed") and nw not in _BAD_END:
+            return "extend"  # participle + its noun ("finished video")
+        if nw in {"you", "me", "him", "her", "us", "them", "it"}:
+            return "extend"  # verb + object pronoun ("teach you")
+        if w in {"you", "me", "him", "her", "us", "them"}:
+            return "extend"  # object pronoun + complement ("teach you AI")
+        if nw in _PREP and w not in _BAD_END:
+            return "carry"  # verb + prepositional phrase ("work for anyone")
+        return None
+
     for index, word in enumerate(placed):
         bucket.append(word)
         nxt = placed[index + 1] if index + 1 < len(placed) else None
         long_pause = nxt is not None and (nxt["start"] - word["end"]) > pause_gap
         sentence_break = word["word"].endswith((".", "!", "?"))
         cue_full = len(bucket) >= words_per_cue
-        if sentence_break or long_pause or cue_full:
+        if sentence_break:
             _flush()
+        elif long_pause:
+            _flush()
+        elif cue_full:
+            ext = _phrase_extension(word["word"], nxt["word"]) if nxt is not None else None
+            if ext == "carry" and len(bucket) > words_per_cue:
+                ext = "extend"  # mid-phrase already; complete it instead
+            if ext == "extend" and len(bucket) < words_per_cue + 3 and nxt is not None:
+                pass  # hold open: phrase completes within the +3 allowance
+            elif (
+                word["word"].strip(".,!?;:").lower() in _PREP
+                and len(bucket) >= 5
+                and nxt is not None
+                and bucket[-2]["word"].strip(".,!?;:").lower()
+                not in {"it", "them", "him", "her", "us", "me", "this", "that", "you"}
+            ):
+                pair = bucket[-2:]
+                del bucket[-2:]
+                _flush()
+                bucket = pair
+            elif (
+                word["word"].strip(".,!?;:").lower() in _PREP
+                and len(bucket) < words_per_cue + 3
+                and nxt is not None
+            ):
+                pass  # adjunct prep phrase: hold open to its end
+            elif (ext == "carry" or _bad_end(word["word"])) and len(bucket) >= 3 and nxt is not None:
+                carried = bucket.pop()
+                _flush()
+                bucket = [carried]
+            else:
+                _flush()
     _flush()
 
     # A 1-2 word tail with no real pause is the rest of the previous sentence
@@ -257,6 +373,113 @@ def build_cues_from_words(
             if merged is not None:
                 cues[-2] = merged
                 cues.pop()
+
+    # A cue clamped below the minimum duration by the next cue's start
+    # merges into its neighbour instead of flashing (Astra#4): backwards
+    # into the previous cue, or forwards when it is the first cue.
+    def _clamped_end(index: int) -> float:
+        end = cues[index]["end"]
+        if index + 1 < len(cues):
+            end = min(end, cues[index + 1]["start"])
+        if video_end is not None:
+            end = min(end, float(video_end))
+        return end
+
+    # Merges are capped: chaining short sentence cues ("Script." "Voice.")
+    # into one 28-word wall cue was the Episode 0 defect (14 Dec 2026).
+    _merge_cap = max(14, words_per_cue * 2)
+    changed = True
+    while changed and len(cues) > 1:
+        changed = False
+        for index, cue in enumerate(cues):
+            if _clamped_end(index) - cue["start"] >= min_cue_seconds:
+                continue
+            if index > 0:
+                if len(cues[index - 1]["words"]) + len(cue["words"]) > _merge_cap:
+                    continue
+                merged = _close(cues[index - 1]["words"] + cue["words"])
+                if merged is None:
+                    continue
+                cues[index - 1] = merged
+                cues.pop(index)
+            else:
+                if len(cue["words"]) + len(cues[1]["words"]) > _merge_cap:
+                    continue
+                merged = _close(cue["words"] + cues[1]["words"])
+                if merged is None:
+                    continue
+                cues[1] = merged
+                cues.pop(0)
+            changed = True
+            break
+
+    # A sentence can legitimately end on a function word ("kicks in.").
+    # On screen that still reads as a split, so such a cue merges forward
+    # into the next cue and the combined cue ends on a content word.
+    changed = True
+    while changed and len(cues) > 1:
+        changed = False
+        for index, cue in enumerate(cues[:-1]):
+            # Sentence-final particles ("crowd around.") still read as a
+            # split on screen and fail the pacing gate: merge forward so
+            # the combined cue ends on a content word.
+            if not _bad_end(cue["words"][-1]["word"]):
+                continue
+            if len(cue["words"]) + len(cues[index + 1]["words"]) > _merge_cap:
+                # Merging would breach the cap: shift the trailing
+                # function-word run forward instead, so this cue ends
+                # on a content word and the next cue carries the phrase.
+                words = cue["words"]
+                cut = len(words)
+                while cut > 3 and _bad_end(words[cut - 1]["word"]):
+                    cut -= 1
+                if cut >= len(words) or _bad_end(words[cut - 1]["word"]):
+                    continue
+                head = _close(words[:cut])
+                tail = _close(words[cut:] + cues[index + 1]["words"])
+                if head is None or tail is None:
+                    continue
+                cues[index] = head
+                cues[index + 1] = tail
+                changed = True
+                break
+            merged = _close(cue["words"] + cues[index + 1]["words"])
+            if merged is None:
+                continue
+            cues[index] = merged
+            cues.pop(index + 1)
+            changed = True
+            break
+
+    # Final guard: no cue may exceed the merge cap. Split at sentence
+    # boundaries first, then at the largest pause, carrying a bad-end
+    # function word forward so no chunk ends mid-phrase.
+    def _split_long(cue_words: list[dict]) -> list[list[dict]]:
+        if len(cue_words) <= _merge_cap:
+            return [cue_words]
+        best = None
+        for cut in range(3, len(cue_words) - 2):
+            w = cue_words[cut - 1]
+            score = 0
+            if w["word"].endswith((".", "!", "?")):
+                score += 100
+            score += min(40, int((cue_words[cut]["start"] - w["end"]) * 100))
+            if _bad_end(w["word"]):
+                score -= 60
+            if _phrase_extension(w["word"], cue_words[cut]["word"]) is not None:
+                score -= 60
+            if best is None or score > best[0]:
+                best = (score, cut)
+        cut = best[1] if best else len(cue_words) // 2
+        return _split_long(cue_words[:cut]) + _split_long(cue_words[cut:])
+
+    _split_cues: list[dict] = []
+    for cue in cues:
+        for chunk in _split_long(cue["words"]):
+            closed = _close(chunk)
+            if closed is not None:
+                _split_cues.append(closed)
+    cues = _split_cues
 
     # The floor stretches forward. The next cue already owns the clock from
     # its first word, so this end cannot pass that start.

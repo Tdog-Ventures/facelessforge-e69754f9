@@ -254,7 +254,8 @@ def test_release_eligibility_requires_fresh_full_qa_after_repair(tmp_path: Path,
     )
     assert result["release_eligible"] is True
     assert evaluator_calls == 2
-    assert len(result["qa_passes"]) == 2
+    assert len(result["attempts"]) == 2
+    assert result["qa_passes"] == 1
 
 
 def test_new_blocking_regression_after_repair_escalates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -275,6 +276,185 @@ def test_new_blocking_regression_after_repair_escalates(tmp_path: Path, monkeypa
     )
     assert result["status"] == "ESCALATE"
     assert result["escalation_reason"] == "new_blocking_regression_after_repair"
+
+
+def _operator_chain(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, verdict: dict | None, local):
+    verdict_path = tmp_path / "operator_qa_verdict.json"
+    if verdict is not None:
+        verdict_path.write_text(json.dumps(verdict), encoding="utf-8")
+    monkeypatch.setenv("FF_OPERATOR_QA_VERDICT", str(verdict_path))
+    monkeypatch.setattr(video_qa, "_ollama_evaluator", lambda: local)
+    return video_qa._operator_evaluator()
+
+
+def test_operator_verdict_for_this_video_decides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    local = Mock(side_effect=AssertionError("local judge must not run"))
+    evaluator = _operator_chain(
+        monkeypatch, tmp_path,
+        {"video_id": "render-1", "status": "PASS", "score": 91, "issues": []}, local)
+    result = json.loads(evaluator("render-1", [{"frame_ref": "frame_000.png"}]))
+    assert result["status"] == "PASS"
+    assert result["score"] == 91
+    assert evaluator.last_provider == "operator"
+    local.assert_not_called()
+
+
+def test_operator_fail_verdict_still_blocks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    evaluator = _operator_chain(
+        monkeypatch, tmp_path,
+        {"video_id": "render-1", "status": "FAIL", "score": 30,
+         "issues": [{"category": "black_frames", "severity": "high",
+                     "timestamp_start": 1.0, "timestamp_end": 2.0,
+                     "observation": "black frame", "expected": "footage"}]},
+        Mock(side_effect=AssertionError("local judge must not run")))
+    result = json.loads(evaluator("render-1", [{"frame_ref": "frame_000.png"}]))
+    assert result["status"] == "FAIL"
+    assert result["issues"][0]["category"] == "black_frames"
+
+
+def test_missing_operator_verdict_runs_local_judge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    local = Mock(return_value=json.dumps(_pass_visual("render-1", [{}])))
+    evaluator = _operator_chain(monkeypatch, tmp_path, None, local)
+    result = json.loads(evaluator("render-1", [{"frame_ref": "frame_000.png"}]))
+    assert result["status"] == "PASS"
+    assert evaluator.last_provider == "ollama"
+    local.assert_called_once()
+
+
+def test_stale_operator_verdict_for_other_video_is_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    local = Mock(return_value=json.dumps(_pass_visual("render-1", [{}])))
+    evaluator = _operator_chain(
+        monkeypatch, tmp_path,
+        {"video_id": "some-other-render", "status": "PASS", "score": 99, "issues": []}, local)
+    evaluator("render-1", [{"frame_ref": "frame_000.png"}])
+    assert evaluator.last_provider == "ollama"
+    local.assert_called_once()
+
+
+def test_local_judge_error_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    evaluator = _operator_chain(monkeypatch, tmp_path, None, Mock(side_effect=RuntimeError("ollama down")))
+    with pytest.raises(video_qa.VisualContractError, match="local QA judge failed"):
+        evaluator("render-1", [{"frame_ref": "frame_000.png"}])
+
+
+def test_no_operator_verdict_and_no_local_judge_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    evaluator = _operator_chain(monkeypatch, tmp_path, None, None)
+    with pytest.raises(video_qa.VisualContractError, match="no local QA judge configured"):
+        evaluator("render-1", [{"frame_ref": "frame_000.png"}])
+
+
+def _local_judge_with_fake_ollama(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, black: bool, judge_json: dict):
+    from PIL import Image
+
+    frames = []
+    for i in range(2):
+        path = tmp_path / f"frame_{i:03d}.png"
+        Image.new("RGB", (64, 64), (0, 0, 0) if black else (200, 180, 160)).save(path)
+        frames.append({"frame_ref": f"frame_{i:03d}.png", "timestamp": float(i * 10), "path": str(path)})
+    responses = iter([
+        {"response": "a dog in a field", "prompt_eval_count": 1, "eval_count": 1},
+        {"response": "a dog in a field", "prompt_eval_count": 1, "eval_count": 1},
+        {"response": json.dumps(judge_json), "prompt_eval_count": 1, "eval_count": 1},
+    ])
+
+    class FakeResponse:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, json=None):
+            return FakeResponse(next(responses))
+
+    monkeypatch.setenv("FF_LOCAL_VISION_MODEL", "moondream:latest")
+    monkeypatch.setattr("httpx.Client", FakeClient)
+    from app import api_limits
+    monkeypatch.setattr(api_limits, "judge_call_permitted", lambda: True)
+    evaluator = video_qa._ollama_evaluator()
+    return json.loads(evaluator("render-1", frames))
+
+
+def test_local_judge_black_claim_falsified_by_bright_frames(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    result = _local_judge_with_fake_ollama(
+        monkeypatch, tmp_path, black=False,
+        judge_json={"status": "FAIL", "score": 25, "issues": [{
+            "category": "black", "severity": "low", "timestamp_start": 888,
+            "timestamp_end": 991, "observation": "The frames are all black and blank.",
+            "expected": "footage"}]})
+    assert result["status"] == "PASS"
+    assert result["issues"] == []
+
+
+def test_local_judge_objectively_black_frame_blocks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    result = _local_judge_with_fake_ollama(
+        monkeypatch, tmp_path, black=True,
+        judge_json={"status": "PASS", "score": 90, "issues": []})
+    assert result["status"] == "FAIL"
+    assert result["issues"][0]["category"] == "black_frame"
+
+
+def test_local_judge_requests_configured_ollama_threads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from PIL import Image
+
+    path = tmp_path / "frame_000.png"
+    Image.new("RGB", (64, 64), (200, 180, 160)).save(path)
+    frames = [{"frame_ref": "frame_000.png", "timestamp": 0.0, "path": str(path)}]
+    bodies: list[dict] = []
+    responses = iter([
+        {"response": "a dog in a field", "prompt_eval_count": 1, "eval_count": 1},
+        {"response": json.dumps({"status": "PASS", "score": 90, "issues": []}),
+         "prompt_eval_count": 1, "eval_count": 1},
+    ])
+
+    class FakeResponse:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, json=None):
+            bodies.append(json)
+            return FakeResponse(next(responses))
+
+    monkeypatch.setenv("FF_LOCAL_VISION_MODEL", "moondream:latest")
+    monkeypatch.setenv("FF_OLLAMA_NUM_THREAD", "3")
+    monkeypatch.setattr("httpx.Client", FakeClient)
+    from app import api_limits
+    monkeypatch.setattr(api_limits, "judge_call_permitted", lambda: True)
+    evaluator = video_qa._ollama_evaluator()
+    result = json.loads(evaluator("render-1", frames))
+    assert result["status"] == "PASS"
+    assert len(bodies) == 2
+    assert all(body["options"]["num_thread"] == 3 for body in bodies)
+    assert all(body["options"]["temperature"] == 0 for body in bodies)
 
 
 def test_frame_extraction_uses_modern_fps_mode_and_never_shells(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

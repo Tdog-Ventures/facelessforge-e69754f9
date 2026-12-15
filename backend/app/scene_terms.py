@@ -13,7 +13,7 @@ import re
 # One judged frame-batch per search term before the next term gets a turn.
 PER_TERM_JUDGE_BUDGET = 8
 # The scene judge cap is this many frames for every clip the floor requires.
-JUDGE_FRAMES_PER_REQUIRED_CLIP = 6
+JUDGE_FRAMES_PER_REQUIRED_CLIP = 10
 
 # Expanded stopwords to block abstract/modal/temporal leaks and single-word script dregs
 _STOP = set(
@@ -102,7 +102,12 @@ def scene_judge_cap(duration: float, *, configured_cap: int = 0) -> int:
         configured = int(configured_cap or 0)
     except (TypeError, ValueError):
         configured = 0
-    return max(scaled, configured, 12)
+    # 10s scenes (13 Dec 2026): the floor is 3 clips but judge acceptance
+    # on specific historical queries runs ~1 per 15-20 judged frames, so
+    # a 12-18 frame cap starved short scenes below the render floor.
+    # The loop still stops the moment the floor is met; the higher cap
+    # only spends on scenes that are still short.
+    return max(scaled, configured, 30)
 
 
 def footage_shortfall_message(scene_number, have: int, required: int) -> str:
@@ -115,11 +120,11 @@ def footage_shortfall_message(scene_number, have: int, required: int) -> str:
 
 
 _FETCHABLE_FIELDS = ("download_url", "preview_url", "source_url", "file_path", "storage_key")
-_OWN_VISUAL_TYPES = {"stock_image", "stock_video"}
+_OWN_VISUAL_TYPES = {"stock_image", "stock_video", "client_video", "client_image", "before_after"}
 
 
 def clip_is_downloadable(asset: dict) -> bool:
-    """A scene's own stock clip that can actually be fetched. Mocks never count."""
+    """A scene's own clip (stock or user footage) that can be fetched. Mocks never count."""
     if not isinstance(asset, dict):
         return False
     if asset.get("status") == "rejected" or asset.get("mock"):
@@ -283,7 +288,34 @@ def recovery_query_tiers(scene: dict, project: dict, tried_terms) -> list[list[s
         for year in years[:1]:
             add(entity_terms, f"{name} {year}")
     base = topic or niche
+    # Era + visual grounding: spoken years ("nineteen hundreds") never
+    # match the \d{4} entity scan, and abstract narration yields no
+    # entities at all. Mine the visual direction for eras and concrete
+    # subjects so recovery searches what archives actually hold.
+    visual = str(scene.get("visual_direction") or "")
+    era_text = f"{narration} {visual}".casefold()
+    eras = []
+    for pattern, label in (
+        (r"nineteen hundreds|early 1900s|1900s", "1900s"),
+        (r"nineteen twenties|1920s", "1920s"),
+        (r"nineteen thirties|1930s", "1930s"),
+        (r"eighteen hundreds|1800s|19th century|nineteenth century", "1800s"),
+        (r"20th century|twentieth century", "20th century"),
+    ):
+        if re.search(pattern, era_text):
+            eras.append(label)
+    visual_subjects = []
+    for subject in ("blueprint", "sketch", "drawing", "construction",
+                    "street scene", "photograph", "tram", "harbour",
+                    "workers", "bridge", "cityscape"):
+        if subject in era_text:
+            visual_subjects.append(subject)
     if base:
+        for era in eras[:2]:
+            add(angle_terms, f"{base} {era} photograph")
+            add(angle_terms, f"{base} {era}")
+        for subject in visual_subjects[:3]:
+            add(angle_terms, f"{base} {subject}")
         for year in years[:2]:
             add(angle_terms, f"{base} {year}")
         for angle in ("crowd celebration", "stadium crowd", "celebration"):

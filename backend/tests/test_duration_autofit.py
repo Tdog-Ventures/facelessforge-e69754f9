@@ -31,8 +31,8 @@ def test_suggest_rejects_out_of_bounds_and_empty():
 def test_finalize_script_reports_word_budget():
     script = "word " * 48
     out = _finalize_script({"full_script": script.strip()}, 27.5)
-    assert out["word_budget"] == 69  # 27.5s * 150wpm / 60
-    assert out["budget_coverage"] == pytest.approx(48 / 69, abs=0.01)
+    assert out["word_budget"] == 85  # 27.5s * 185wpm / 60 (calibrated 13 Dec 2026)
+    assert out["budget_coverage"] == pytest.approx(48 / 85, abs=0.01)
     assert out["word_count"] == 48
 
 

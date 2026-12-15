@@ -118,14 +118,14 @@ export default function MusicPanel({ projectId, project, assets, canEdit, onProj
             </button>
             {enabled && (
               <button data-testid="music-save-btn" onClick={select} disabled={working}
-                className="font-mono text-[10px] uppercase tracking-widest bg-[#00E5FF] text-black px-3 py-2 rounded-sm hover:bg-[#33EFFF] disabled:opacity-50">
+                className="font-mono text-[10px] uppercase tracking-widest bg-[#B08D57] text-black px-3 py-2 rounded-sm hover:bg-[#D4AF37] disabled:opacity-50">
                 {working ? "Saving…" : "Save music settings"}
               </button>
             )}
           </div>
           <label className="flex items-center gap-2 text-sm text-[var(--ff-text)]">
             <input type="checkbox" checked={ducking} onChange={(e) => setDucking(e.target.checked)}
-              className="h-4 w-4 accent-[#00E5FF] bg-[var(--ff-surface)] border-[var(--ff-input-border)] rounded" />
+              className="h-4 w-4 accent-[#B08D57] bg-[var(--ff-surface)] border-[var(--ff-input-border)] rounded" />
             Dynamic ducking under narration
             <span className="font-mono text-[10px] text-[var(--ff-text-dim)]">(default on)</span>
           </label>
@@ -134,12 +134,12 @@ export default function MusicPanel({ projectId, project, assets, canEdit, onProj
               Music level: {gain} dB (safe range −30…−6)
             </label>
             <input data-testid="music-gain-slider" type="range" min={-30} max={-6} step={1} value={gain}
-              onChange={(e) => setGain(Number(e.target.value))} className="w-full accent-[#00E5FF]" />
+              onChange={(e) => setGain(Number(e.target.value))} className="w-full accent-[#B08D57]" />
           </div>
           <label className="flex items-start gap-2 text-sm text-[var(--ff-text)]">
             <input data-testid="music-rights-checkbox" type="checkbox" checked={rights}
               onChange={(e) => setRights(e.target.checked)}
-              className="h-4 w-4 mt-0.5 accent-[#00E5FF] bg-[var(--ff-surface)] border-[var(--ff-input-border)] rounded" />
+              className="h-4 w-4 mt-0.5 accent-[#B08D57] bg-[var(--ff-surface)] border-[var(--ff-input-border)] rounded" />
             <span>I confirm I have the rights to use this track in this video.
               <span className="block font-mono text-[10px] text-[var(--ff-text-dim)]">Required before a render will use uploaded music.</span>
             </span>

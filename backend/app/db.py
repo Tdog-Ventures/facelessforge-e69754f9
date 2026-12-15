@@ -64,6 +64,11 @@ async def ensure_indexes():
     await db.cost_logs.create_index("project_id")
     await db.provider_settings.create_index("user_id")
     await db.login_attempts.create_index("identifier")
+    # Auth rate limiting + refresh-token revocation (secfix2)
+    await db.login_attempts.create_index("created_at", expireAfterSeconds=86400)
+    await db.login_attempts.create_index([("identifier", 1), ("created_at", -1)])
+    await db.revoked_refresh_tokens.create_index("jti", unique=True)
+    await db.revoked_refresh_tokens.create_index("expires_at", expireAfterSeconds=0)
     # Share tokens
     await db.projects.create_index("share_token", sparse=True, unique=True)
     # Password reset tokens (TTL on expires_at)

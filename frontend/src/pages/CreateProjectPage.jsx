@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Loader2, Sparkles } from "lucide-react";
 import { toast } from "sonner";
@@ -6,6 +6,7 @@ import AppShell from "../components/AppShell";
 import TopBar from "../components/TopBar";
 import { api, formatApiError } from "../lib/api";
 import { TONES, TONE_VALUES, VOICES, VISUAL_STYLES, MONETISATION, CTAS, ASPECTS, DURATIONS, fmtDur, countWords } from "../lib/createOptions";
+import InfoTip, { USD_TIP, VOICE_COST_LINE, AFFILIATE_DISCLOSURE } from "../components/InfoTip";
 
 const PLATFORMS = [
   { key: "instagram", label: "Instagram" },
@@ -98,6 +99,21 @@ export default function CreateProjectPage() {
   const [startMode, setStartMode] = useState("idea");
   const [scriptText, setScriptText] = useState("");
   const [durationTouched, setDurationTouched] = useState(false);
+  const [voiceOptions, setVoiceOptions] = useState(VOICES);
+  const [affiliateUrl, setAffiliateUrl] = useState("https://try.elevenlabs.io/xxsv7adtmcgq");
+  const voiceOptionsRef = useRef(VOICES);
+  useEffect(() => {
+    (async () => {
+      try {
+        const { data } = await api.get("/tts/meta");
+        const choices = (data.voice_choices || []).map((c) => ({
+          id: c.id, label: c.label, voice_id: c.voice_id, desc: c.description, pairs: c.pairs_with || [],
+        }));
+        if (choices.length) { setVoiceOptions(choices); voiceOptionsRef.current = choices; }
+        if (data.elevenlabs_affiliate_url) setAffiliateUrl(data.elevenlabs_affiliate_url);
+      } catch { /* static list stays */ }
+    })();
+  }, []);
   const scriptWords = countWords(scriptText);
   const scriptEstSeconds = Math.max(5, Math.min(3600, Math.round(scriptWords / 2.5) || 0));
 
@@ -109,7 +125,7 @@ export default function CreateProjectPage() {
           ...f,
           tone: TONE_VALUES.includes(data.default_tone) ? data.default_tone : f.tone,
           visual_style: VISUAL_STYLES.some((v) => v.value === data.default_visual_style) ? data.default_visual_style : f.visual_style,
-          voice_style: VOICES.some((v) => v.id === data.default_voice) ? data.default_voice : f.voice_style,
+          voice_style: (voiceOptionsRef.current || VOICES).some((v) => v.id === data.default_voice) ? data.default_voice : f.voice_style,
           target_duration: Number(data.default_duration) >= 5 ? Number(data.default_duration) : f.target_duration,
           aspect_ratio: ASPECTS.some((a) => a.value === data.default_aspect_ratio) ? data.default_aspect_ratio : f.aspect_ratio,
           resolution: (ASPECTS.find((a) => a.value === data.default_aspect_ratio) || {}).resolution || f.resolution,
@@ -175,7 +191,7 @@ export default function CreateProjectPage() {
     if (!validate()) return;
     setLoading(true);
     try {
-      const voice = VOICES.find((v) => v.id === form.voice_style) || VOICES[0];
+      const voice = voiceOptions.find((v) => v.id === form.voice_style) || voiceOptions[0] || VOICES[0];
       const payload = {
         ...form,
         voice_style: voice.id,
@@ -468,14 +484,21 @@ export default function CreateProjectPage() {
               <div>
                 <Field label="Voice" name="voice_style" errors={errors}>
                   <select data-testid="field-voice" value={form.voice_style} onChange={(e) => update("voice_style", e.target.value)} className={selectClass}>
-                    {VOICES.map((v) => (<option key={v.id} value={v.id}>{v.label}</option>))}
+                    {voiceOptions.map((v) => (<option key={v.id} value={v.id}>{v.label}</option>))}
                   </select>
                 </Field>
-                <p className="ff-hint text-xs mt-2" data-testid="voice-desc">{(VOICES.find((v) => v.id === form.voice_style) || {}).desc}</p>
+                <p className="ff-hint text-xs mt-2" data-testid="voice-desc">{(voiceOptions.find((v) => v.id === form.voice_style) || {}).desc}</p>
                 <p className="ff-hint text-xs mt-1" data-testid="voice-pairing">
-                  {((VOICES.find((v) => v.id === form.voice_style) || {}).pairs || []).includes(form.tone)
+                  {((voiceOptions.find((v) => v.id === form.voice_style) || {}).pairs || []).includes(form.tone)
                     ? `Good match for the ${(TONES.find((t) => t.value === form.tone) || {}).label} tone.`
-                    : `Pairs best with: ${((VOICES.find((v) => v.id === form.voice_style) || {}).pairs || []).map((p) => (TONES.find((t) => t.value === p) || {}).label).join(", ")}.`}
+                    : `Pairs best with: ${((voiceOptions.find((v) => v.id === form.voice_style) || {}).pairs || []).map((p) => (TONES.find((t) => t.value === p) || {}).label).join(", ")}.`}
+                </p>
+                <p className="ff-hint text-xs mt-2" data-testid="voice-cost-note">
+                  {VOICE_COST_LINE}<InfoTip text={USD_TIP} label="About US dollar pricing" />
+                </p>
+                <p className="ff-hint text-xs mt-1">
+                  <a href={affiliateUrl} target="_blank" rel="noreferrer" className="underline">Get an ElevenLabs account</a>
+                  {" "}· {AFFILIATE_DISCLOSURE}
                 </p>
               </div>
               <div>

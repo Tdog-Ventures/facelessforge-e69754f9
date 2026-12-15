@@ -8,7 +8,7 @@ import jwt
 from fastapi import HTTPException, Request, Depends
 
 JWT_ALGORITHM = "HS256"
-ACCESS_TTL_MINUTES = 60 * 24  # 1 day for comfort
+ACCESS_TTL_MINUTES = 60  # 1 hour; the 7-day refresh cookie rotates silently (frontend auto-refreshes on 401)
 REFRESH_TTL_DAYS = 7
 
 
@@ -28,28 +28,32 @@ def _secret() -> str:
     return os.environ["JWT_SECRET"]
 
 
-def create_access_token(user_id: str, email: str, role: str) -> str:
+def create_access_token(user_id: str, email: str, role: str, token_version: int = 0) -> str:
     payload = {
         "sub": user_id,
         "email": email,
         "role": role,
+        "tv": int(token_version or 0),
         "exp": datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TTL_MINUTES),
         "type": "access",
     }
     return jwt.encode(payload, _secret(), algorithm=JWT_ALGORITHM)
 
 
-def create_refresh_token(user_id: str) -> str:
+def create_refresh_token(user_id: str, token_version: int = 0) -> str:
+    import uuid as _uuid
     payload = {
         "sub": user_id,
+        "tv": int(token_version or 0),
+        "jti": _uuid.uuid4().hex,
         "exp": datetime.now(timezone.utc) + timedelta(days=REFRESH_TTL_DAYS),
         "type": "refresh",
     }
     return jwt.encode(payload, _secret(), algorithm=JWT_ALGORITHM)
 
 
-def verify_refresh_token(token: Optional[str]) -> Optional[str]:
-    """Return the user_id for a valid refresh token, else None."""
+def verify_refresh_payload(token: Optional[str]) -> Optional[dict]:
+    """Return the full payload for a valid refresh token, else None."""
     if not token:
         return None
     try:
@@ -58,7 +62,13 @@ def verify_refresh_token(token: Optional[str]) -> Optional[str]:
         return None
     if payload.get("type") != "refresh":
         return None
-    return payload.get("sub")
+    return payload
+
+
+def verify_refresh_token(token: Optional[str]) -> Optional[str]:
+    """Return the user_id for a valid refresh token, else None."""
+    payload = verify_refresh_payload(token)
+    return payload.get("sub") if payload else None
 
 
 def set_auth_cookies(response, access_token: str, refresh_token: str, request: Optional[Request] = None) -> None:
@@ -116,6 +126,11 @@ async def get_current_user(request: Request):
     user = await db.users.find_one({"id": payload["sub"]}, {"_id": 0, "password_hash": 0})
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
+    # Token-version check: bumping user.token_version (password reset,
+    # sign-out-everywhere) revokes every outstanding access token at once.
+    # Legacy tokens without a tv claim count as version 0.
+    if int(payload.get("tv", 0) or 0) != int(user.get("token_version", 0) or 0):
+        raise HTTPException(status_code=401, detail="Session revoked. Sign in again.")
     return user
 
 

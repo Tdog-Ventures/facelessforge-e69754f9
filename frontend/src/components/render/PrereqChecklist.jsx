@@ -22,8 +22,8 @@ export default function PrereqChecklist({ preflight, onRefresh }) {
             key={c.key}
             data-testid={`pre-${c.key}`}
             className={`flex items-start gap-3 p-3 border rounded-sm ${
-              c.ok ? "border-[#00FF66]/25 bg-[#00FF66]/5"
-                   : "border-[#FF3366]/30 bg-[#FF3366]/5"
+              c.ok ? "border-[#10B981]/25 bg-[#10B981]/5"
+                   : "border-[#F46E7A]/30 bg-[#F46E7A]/5"
             }`}
           >
             {c.ok ? (

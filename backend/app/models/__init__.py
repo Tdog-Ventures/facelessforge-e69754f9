@@ -2,12 +2,18 @@
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Literal
 from pydantic import field_validator, BaseModel, EmailStr, Field, ConfigDict, model_validator
+from ..password_policy import validate_password_strength
 # ---------- Auth ----------
 class RegisterRequest(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     email: EmailStr
-    password: str = Field(min_length=6, max_length=200)
+    password: str = Field(min_length=12, max_length=200)
     role: Literal["creator", "editor", "viewer"] = "creator"
+
+    @model_validator(mode="after")
+    def _password_strength(self):
+        validate_password_strength(self.password, self.email)
+        return self
 
 
 class LoginRequest(BaseModel):
@@ -21,7 +27,12 @@ class ForgotPasswordRequest(BaseModel):
 
 class ResetPasswordRequest(BaseModel):
     token: str = Field(min_length=16, max_length=200)
-    new_password: str = Field(min_length=6, max_length=200)
+    new_password: str = Field(min_length=12, max_length=200)
+
+    @field_validator("new_password")
+    @classmethod
+    def _new_password_strength(cls, v: str) -> str:
+        return validate_password_strength(v)
 
 
 class UserPublic(BaseModel):
@@ -299,6 +310,11 @@ class StockAttachRequest(BaseModel):
     duration: Optional[int] = None
     tags: List[str] = []
     query: Optional[str] = None
+    # Web-archive candidates carry their open licence from find-assets;
+    # the attach guardrail rejects archive assets without it. The server
+    # re-verifies archive licences against the source API at attach time.
+    license: Optional[str] = Field(default=None, max_length=500)
+    license_url: Optional[str] = Field(default=None, max_length=1000)
 
 
 class FindAssetsRequest(BaseModel):

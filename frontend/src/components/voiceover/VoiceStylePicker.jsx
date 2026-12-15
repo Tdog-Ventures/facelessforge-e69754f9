@@ -24,8 +24,8 @@ export default function VoiceStylePicker({ value, onChange }) {
             onClick={() => onChange(s.id)}
             className={`px-3 py-1.5 font-mono text-[10px] uppercase tracking-widest rounded-sm border transition-colors ${
               value === s.id
-                ? "bg-[#7B61FF] text-white border-[#7B61FF]"
-                : "border-[var(--ff-input-border)] text-[var(--ff-text-muted)] hover:text-[var(--ff-text)] hover:border-zinc-500"
+                ? "bg-[#D4AF37] text-white border-[#D4AF37]"
+                : "border-[var(--ff-input-border)] text-[var(--ff-text-muted)] hover:text-[var(--ff-text)] hover:border-stone-500"
             }`}
             title={s.hint}
           >

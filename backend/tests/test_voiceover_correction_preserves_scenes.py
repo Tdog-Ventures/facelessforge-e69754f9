@@ -234,17 +234,20 @@ async def test_48s_voiceover_against_57s_budget_keeps_scenes(monkeypatch):
     assert _plan_saved(db), "director plan must survive"
     assert len(db.assets.docs) == 3  # stock + thumbnail + new voiceover, nothing deleted
     project = db.projects.docs[0]
-    assert project["target_duration"] == 51  # 48.38s + 2.5s intro -> 51s fits
+    # Troy's duration rule: the selected target never moves silently.
+    # The take is kept and the fitted duration is a recorded suggestion.
+    assert project["target_duration"] == 57.5
     fit = project.get("voice_fit") or {}
     assert fit.get("attempts") == 1
     assert fit.get("measured_seconds") == 48.38
+    assert fit.get("autofit_suggestion") == 51  # 48.38s + 2.5s intro -> 51s fits
     stored = db.scripts.docs[0]
     assert stored["full_script"] == "narration text " * 23
 
 
 @pytest.mark.asyncio
 async def test_duration_fallback_reanchors_timeline_and_passes_preflight(monkeypatch):
-    """The fitted target re-anchors scene frames; preflight timing passes."""
+    """No silent retarget: target stays, explicit fit suggested, preflight flags it."""
     db = _build_project_with_scenes()
     monkeypatch.setattr(api_routes, "get_db", lambda: db)
     tts_calls = []
@@ -260,24 +263,23 @@ async def test_duration_fallback_reanchors_timeline_and_passes_preflight(monkeyp
     assert view["stub"] is True
     assert len(tts_calls) == 1 and gen_calls == []
     project = db.projects.docs[0]
-    assert project["target_duration"] == 51
+    # No silent retarget: target stays; the fit is an explicit suggestion.
+    assert project["target_duration"] == 57.5
+    fit = project.get("voice_fit") or {}
+    assert fit.get("autofit_suggestion") == 51
 
-    # Frames re-anchored to the 48.5s narration budget; scene count intact.
+    # Scene work intact and untouched.
     assert len(db.scenes.docs) == 2
-    total_frames = sum(int(s.get("duration_frames") or 0) for s in db.scenes.docs)
-    assert total_frames == int(round(48.5 * 30)), db.scenes.docs
-    for scene in db.scenes.docs:
-        assert scene["end_frame"] - scene["start_frame"] == int(scene.get("duration_frames") or 0)
 
-    # Preflight on the fitted project passes timing.
+    # Preflight honestly flags the mismatch and offers the explicit fit.
     check = render.validate_prerequisites(
         project, _script("narration text " * 23), db.scenes.docs,
         db.metadata_packages.docs[0], db.assets.docs)
     timing_ok = [c for c in check["checklist"] if c["key"] == "timing"][0]
-    assert timing_ok["ok"], timing_ok
-    assert render.suggest_duration_autofit(
-        project, {"duration": project.get("voice_fit", {}).get("measured_seconds", 48.38)}
-    ) is None, "already fitting -> no further suggestion"
+    assert not timing_ok["ok"], timing_ok
+    suggestion = render.suggest_duration_autofit(
+        project, {"duration": project.get("voice_fit", {}).get("measured_seconds", 48.38)})
+    assert suggestion is not None and suggestion["to"] == 51
 
 
 @pytest.mark.asyncio

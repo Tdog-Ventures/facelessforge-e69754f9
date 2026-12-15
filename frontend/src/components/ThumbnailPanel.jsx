@@ -185,7 +185,7 @@ export default function ThumbnailPanel({
 
   if (metaError) {
     return (
-      <div className="border border-[#FF3366]/30 bg-[#FF3366]/5 p-6 rounded-sm text-center space-y-3">
+      <div className="border border-[#F46E7A]/30 bg-[#F46E7A]/5 p-6 rounded-sm text-center space-y-3">
         <p className="text-sm text-[var(--ff-error)]">Could not load thumbnail settings: {metaError}</p>
         <button
           onClick={loadMeta}
@@ -225,12 +225,12 @@ export default function ThumbnailPanel({
                 type="checkbox"
                 checked={autoSelectFirst}
                 onChange={(e) => setAutoSelectFirst(e.target.checked)}
-                className="h-3 w-3 accent-[#00E5FF] bg-[var(--ff-surface)] border-[var(--ff-input-border)] rounded"
+                className="h-3 w-3 accent-[#B08D57] bg-[var(--ff-surface)] border-[var(--ff-input-border)] rounded"
               />
               Auto-select first concept
             </label>
           )}
-          <span className={`font-mono text-[10px] uppercase tracking-widest px-2 py-0.5 rounded-sm border ${meta.configured === false ? "text-[var(--ff-warning)] border-[#FFB020]/30 bg-[#FFB020]/10" : "text-[var(--ff-success)] border-[#00FF66]/30 bg-[#00FF66]/10"}`}>
+          <span className={`font-mono text-[10px] uppercase tracking-widest px-2 py-0.5 rounded-sm border ${meta.configured === false ? "text-[var(--ff-warning)] border-[#D4AF37]/30 bg-[#D4AF37]/10" : "text-[var(--ff-success)] border-[#10B981]/30 bg-[#10B981]/10"}`}>
             {meta.mock ? "Mock thumbnails" : meta.configured === false ? "Image provider · Setup required" : meta.provider === "pexels_stock" ? "Pexels + local layout · Live" : "Gemini · Live"}
           </span>
         </div>
@@ -279,9 +279,9 @@ export default function ThumbnailPanel({
                           data-testid={`thumb-gen-${g.id}`}
                           className={`relative border rounded-sm overflow-hidden group ${
                             isSelected
-                              ? "border-[#00FF66] shadow-[0_0_0_1px_#00FF66]"
+                              ? "border-[#10B981] shadow-[0_0_0_1px_#10B981]"
                               : isRejected
-                              ? "border-[#FF3366]/40 opacity-50"
+                              ? "border-[#F46E7A]/40 opacity-50"
                               : "border-[var(--ff-border)]"
                           }`}
                         >
@@ -299,14 +299,14 @@ export default function ThumbnailPanel({
                               />
                             ) : null}
                             {!g.preview_url && (
-                              <div className="w-full h-full flex flex-col items-center justify-center gap-2 bg-zinc-900">
+                              <div className="w-full h-full flex flex-col items-center justify-center gap-2 bg-stone-900">
                                 <Loader2 size={16} className="animate-spin text-[var(--ff-accent)]" />
                                 <span className="font-mono text-[9px] text-[var(--ff-text-dim)]">Generating 512×288…</span>
                               </div>
                             )}
-                            <div className="hidden w-full h-full absolute inset-0 flex flex-col items-center justify-center gap-2 bg-zinc-900">
+                            <div className="hidden w-full h-full absolute inset-0 flex flex-col items-center justify-center gap-2 bg-stone-900">
                               <span className="font-mono text-[10px] text-[var(--ff-error)]">Failed</span>
-                              <button onClick={() => generate(a.id, 1)} className="font-mono text-[9px] border border-[#FF3366] text-[var(--ff-error)] px-2 py-1 rounded-sm">Retry</button>
+                              <button onClick={() => generate(a.id, 1)} className="font-mono text-[9px] border border-[#F46E7A] text-[var(--ff-error)] px-2 py-1 rounded-sm">Retry</button>
                             </div>
                             {/* Hover preview for stock video: real frame at 1.5s will be generated via backend canvas */}
                           </div>
@@ -314,10 +314,10 @@ export default function ThumbnailPanel({
                             className="absolute top-1.5 left-1.5 font-mono text-[9px] uppercase tracking-widest px-1.5 py-0.5 rounded-sm border"
                             style={
                               isSelected
-                                ? { color: "#00FF66", background: "rgba(0,255,102,0.12)", borderColor: "#00FF66" }
+                                ? { color: "#10B981", background: "rgba(0,255,102,0.12)", borderColor: "#10B981" }
                                 : isRejected
-                                ? { color: "#FF3366", background: "rgba(255,51,102,0.1)", borderColor: "#FF3366" }
-                                : { color: "#00E5FF", background: "rgba(0,229,255,0.1)", borderColor: "#00E5FF" }
+                                ? { color: "#F46E7A", background: "rgba(255,51,102,0.1)", borderColor: "#F46E7A" }
+                                : { color: "#B08D57", background: "rgba(0,229,255,0.1)", borderColor: "#B08D57" }
                             }
                           >
                             {isSelected ? "Selected" : isRejected ? "Rejected" : "Generated"}
@@ -329,7 +329,7 @@ export default function ThumbnailPanel({
                                   data-testid={`thumb-select-${g.id}`}
                                   onClick={() => select(g.id)}
                                   disabled={isWorking}
-                                  className="flex items-center gap-1 font-mono text-[9px] uppercase tracking-widest bg-[#00FF66] text-black px-2 py-1 rounded-sm hover:bg-[#33FF80] disabled:opacity-50"
+                                  className="flex items-center gap-1 font-mono text-[9px] uppercase tracking-widest bg-[#10B981] text-black px-2 py-1 rounded-sm hover:bg-[#10B981] disabled:opacity-50"
                                 >
                                   {isWorking ? <Loader2 size={10} className="animate-spin" /> : <Star size={10} strokeWidth={2} />}
                                   Select
@@ -340,7 +340,7 @@ export default function ThumbnailPanel({
                                   data-testid={`thumb-reject-${g.id}`}
                                   onClick={() => reject(g.id)}
                                   disabled={isWorking}
-                                  className="flex items-center gap-1 font-mono text-[9px] uppercase tracking-widest border border-[#FF3366]/40 text-[var(--ff-error)] hover:bg-[#FF3366]/10 px-2 py-1 rounded-sm disabled:opacity-50"
+                                  className="flex items-center gap-1 font-mono text-[9px] uppercase tracking-widest border border-[#F46E7A]/40 text-[var(--ff-error)] hover:bg-[#F46E7A]/10 px-2 py-1 rounded-sm disabled:opacity-50"
                                 >
                                   <XIcon size={10} strokeWidth={2} />
                                   Reject
@@ -351,14 +351,14 @@ export default function ThumbnailPanel({
                                 href={g.preview_url}
                                 target="_blank"
                                 rel="noreferrer"
-                                className="flex items-center gap-1 font-mono text-[9px] uppercase tracking-widest border border-zinc-600 text-[var(--ff-text)] hover:border-[var(--ff-accent)] hover:text-[var(--ff-accent)] px-2 py-1 rounded-sm"
+                                className="flex items-center gap-1 font-mono text-[9px] uppercase tracking-widest border border-stone-600 text-[var(--ff-text)] hover:border-[var(--ff-accent)] hover:text-[var(--ff-accent)] px-2 py-1 rounded-sm"
                               >
                                 <ExternalLink size={10} strokeWidth={1.8} /> Open
                               </a>
                               <button
                                 data-testid={`thumb-copy-prompt-${g.id}`}
                                 onClick={() => copyPrompt(g.prompt)}
-                                className="flex items-center gap-1 font-mono text-[9px] uppercase tracking-widest border border-zinc-600 text-[var(--ff-text)] hover:border-[var(--ff-accent)] hover:text-[var(--ff-accent)] px-2 py-1 rounded-sm"
+                                className="flex items-center gap-1 font-mono text-[9px] uppercase tracking-widest border border-stone-600 text-[var(--ff-text)] hover:border-[var(--ff-accent)] hover:text-[var(--ff-accent)] px-2 py-1 rounded-sm"
                               >
                                 <Copy size={10} strokeWidth={1.5} /> Prompt
                               </button>
@@ -366,7 +366,7 @@ export default function ThumbnailPanel({
                                 data-testid={`thumb-delete-${g.id}`}
                                 onClick={() => remove(g.id)}
                                 disabled={isWorking}
-                                className="flex items-center gap-1 font-mono text-[9px] uppercase tracking-widest border border-zinc-600 text-[var(--ff-text-muted)] hover:border-[#FF3366] hover:text-[var(--ff-error)] px-2 py-1 rounded-sm disabled:opacity-50"
+                                className="flex items-center gap-1 font-mono text-[9px] uppercase tracking-widest border border-stone-600 text-[var(--ff-text-muted)] hover:border-[#F46E7A] hover:text-[var(--ff-error)] px-2 py-1 rounded-sm disabled:opacity-50"
                               >
                                 Delete
                               </button>
@@ -385,7 +385,7 @@ export default function ThumbnailPanel({
                     data-testid={`generate-image-btn-${a.id}`}
                     onClick={() => generate(a.id, 1)}
                     disabled={isGen}
-                    className="flex-1 flex items-center justify-center gap-1.5 font-mono text-[10px] uppercase tracking-widest bg-[#00E5FF] text-black hover:bg-[#33EFFF] px-2 py-2 rounded-sm disabled:opacity-60 transition-colors"
+                    className="flex-1 flex items-center justify-center gap-1.5 font-mono text-[10px] uppercase tracking-widest bg-[#B08D57] text-black hover:bg-[#D4AF37] px-2 py-2 rounded-sm disabled:opacity-60 transition-colors"
                   >
                     {isGen ? <Loader2 size={11} className="animate-spin" /> : <ImageIcon size={11} strokeWidth={1.8} />}
                     {gens.length > 0 ? "Generate Another" : "Generate Image"}
@@ -394,7 +394,7 @@ export default function ThumbnailPanel({
                     data-testid={`generate-variants-btn-${a.id}`}
                     onClick={() => generate(a.id, 3)}
                     disabled={isGen}
-                    className="flex items-center justify-center gap-1.5 font-mono text-[10px] uppercase tracking-widest border border-[#7B61FF]/40 text-[#7B61FF] hover:bg-[#7B61FF]/10 px-2 py-2 rounded-sm disabled:opacity-60 transition-colors"
+                    className="flex items-center justify-center gap-1.5 font-mono text-[10px] uppercase tracking-widest border border-[#D4AF37]/40 text-[#D4AF37] hover:bg-[#D4AF37]/10 px-2 py-2 rounded-sm disabled:opacity-60 transition-colors"
                   >
                     {isGen ? <Loader2 size={11} className="animate-spin" /> : <Wand2 size={11} strokeWidth={1.8} />}
                     3 Variants
@@ -405,7 +405,7 @@ export default function ThumbnailPanel({
               {/* Brief image-prompt display */}
               <div className="border-t border-[var(--ff-border)] px-5 py-3">
                 <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)] mb-1">Base image prompt</div>
-                <div className="font-mono text-xs text-[#7B61FF] leading-relaxed line-clamp-2">{b?.image_prompt || "No prompt available"}</div>
+                <div className="font-mono text-xs text-[#D4AF37] leading-relaxed line-clamp-2">{b?.image_prompt || "No prompt available"}</div>
               </div>
             </div>
           );

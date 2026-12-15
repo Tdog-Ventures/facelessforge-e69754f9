@@ -167,12 +167,14 @@ Respond with strict JSON in this exact shape:
   "hook_option_two": "second hook option",
   "hook_option_three": "third hook option",
   "selected_hook": "the best hook from the three",
+  "answer_sentence": "one sentence stating the core answer to the topic question",
   "full_script": "THE FULL SCRIPT AS ONE SINGLE STRING. Do NOT use a list or array here.",
   "retention_beats": ["beat 1", "beat 2", "beat 3"],
   "cta_block": "call to action"
 }}
 
-CRITICAL: full_script must be ONE continuous string of ~{target_words} words, not a list or object. Count words before responding."""
+CRITICAL: full_script must be ONE continuous string of ~{target_words} words, not a list or object. Count words before responding.
+PAYOFF RULE: the first two sentences of full_script must state the core answer to the topic plainly — the viewer gets the payoff within the first five seconds, then the script explains and expands. Put that answer in answer_sentence exactly as it appears in full_script. Do not bury the answer later in the script."""
 
 
 def _llm_available() -> bool:
@@ -600,6 +602,14 @@ async def _llm_json(system: str, user: str, cache_key: str = "") -> Optional[dic
                         parsed = _extract_json(text)
                         if parsed:
                             logger.info("Ollama (%s) returned valid JSON for %s", ollama_model, cache_key)
+                            try:
+                                from .cost_telemetry import record_model_call as _rmc
+                                _data = resp.json()
+                                await _rmc(call_kind="llm_json", model=ollama_model, provider="ollama",
+                                           input_tokens=_data.get("prompt_eval_count"),
+                                           output_tokens=_data.get("eval_count"))
+                            except Exception:
+                                pass
                             return parsed
                         logger.warning("Ollama (%s) returned non-JSON for %s: %s", ollama_model, cache_key, text[:500])
                         last_error = "Ollama non-JSON response"
@@ -623,6 +633,14 @@ async def _llm_json(system: str, user: str, cache_key: str = "") -> Optional[dic
                         parsed = _extract_json(text)
                         if parsed:
                             logger.info("Ollama (%s) returned valid JSON for %s", ollama_model, cache_key)
+                            try:
+                                from .cost_telemetry import record_model_call as _rmc
+                                _data = resp.json()
+                                await _rmc(call_kind="llm_json", model=ollama_model, provider="ollama",
+                                           input_tokens=_data.get("prompt_eval_count"),
+                                           output_tokens=_data.get("eval_count"))
+                            except Exception:
+                                pass
                             return parsed
                         logger.warning("Ollama (%s) returned non-JSON for %s: %s", ollama_model, cache_key, text[:500])
                         last_error = "Ollama non-JSON response"
@@ -693,6 +711,7 @@ def _coerce_script(result: dict) -> dict:
         "hook_option_two": strip_beat_markers(str(result.get("hook_option_two") or "")),
         "hook_option_three": strip_beat_markers(str(result.get("hook_option_three") or "")),
         "selected_hook": strip_beat_markers(str(result.get("selected_hook") or "")),
+        "answer_sentence": strip_beat_markers(str(result.get("answer_sentence") or "")),
         "full_script": fs_text,
         "retention_beats": [],
         "cta_block": strip_beat_markers(str(result.get("cta_block") or "")),
@@ -872,6 +891,34 @@ def _norm_sentence(sentence: str) -> str:
     return " ".join(re.sub(r"[^a-z0-9 ]", " ", (sentence or "").lower()).split())
 
 
+def estimate_payoff_seconds(script_text: str, answer_sentence: str, duration: float) -> float:
+    """Pride2/Astra#2: when does the viewer get the answer?
+
+    Estimates the narration second at which the answer sentence starts,
+    from its word position in the script. Returns duration (worst case)
+    when the answer sentence cannot be located.
+    """
+    words = str(script_text or "").split()
+    if not words or duration <= 0:
+        return float(duration or 0)
+    answer_words = str(answer_sentence or "").split()
+    if not answer_words:
+        return float(duration)
+    norm = lambda ws: " ".join(w.strip(".,!?;:").lower() for w in ws)
+    hay = norm(words)
+    needle = norm(answer_words[:6])
+    pos = hay.find(needle)
+    if pos < 0:
+        return float(duration)
+    words_before = len(hay[:pos].split()) if pos else 0
+    return round(words_before / len(words) * float(duration), 2)
+
+
+def payoff_limit_seconds(duration: float) -> float:
+    """The answer must land within 5s or the first 10% (Astra #2)."""
+    return min(5.0, float(duration or 0) * 0.10)
+
+
 def _dedupe_opening_hook(text: str, hook: str = "") -> str:
     """Drop a duplicated opening hook line (13 Dec 2026: the 180s test
     script opened with the same hook sentence twice)."""
@@ -896,7 +943,7 @@ def _dedupe_opening_hook(text: str, hook: str = "") -> str:
     return text
 
 
-def _finalize_script(out: dict, narration_duration: float = None) -> dict:
+def _finalize_script(out: dict, narration_duration: float = None, voice=None) -> dict:
     """Attach derived stats so API consumers never see missing fields. Enforce target duration if given."""
     full = out.get("full_script") or ""
     # Narration must be speakable AND alignable: strip phone numbers and
@@ -911,7 +958,7 @@ def _finalize_script(out: dict, narration_duration: float = None) -> dict:
     if narration_duration is not None:
         try:
             target_dur = float(narration_duration)
-            target_words = target_word_count(target_dur)
+            target_words = target_word_count(target_dur, voice=voice)
             # Voiceover rejects speech outside 5% of this budget. A draft only
             # 7% over used to be stored, so the page showed 2:23 against a 2:16 target.
             words_list = re.findall(r"\b\w+\b", full)
@@ -937,7 +984,7 @@ def _finalize_script(out: dict, narration_duration: float = None) -> dict:
     # shortfalls are visible early instead of surfacing later as a render
     # "rebuild" (e.g. a 48-word script against a 30s target).
     try:
-        budget = target_word_count(float(narration_duration)) if narration_duration else None
+        budget = target_word_count(float(narration_duration), voice=voice) if narration_duration else None
     except Exception:
         budget = None
     out["word_budget"] = budget
@@ -957,7 +1004,7 @@ def _word_window(target_words: int) -> tuple[int, int]:
     return low, high
 
 
-async def _rewrite_to_word_budget(coerced: dict, target_words: int, cache_key: str) -> dict:
+async def _rewrite_to_word_budget(coerced: dict, target_words: int, cache_key: str, voice=None) -> dict:
     """Retry when a draft is too short or too long for the narration budget.
 
     The voiceover fit loop speaks whatever this returns. A short draft burns
@@ -975,7 +1022,7 @@ async def _rewrite_to_word_budget(coerced: dict, target_words: int, cache_key: s
     best_gap = abs(best_words - target_words)
     if low <= best_words <= high:
         return best
-    for attempt in range(4):
+    for attempt in range(8):  # Troy's duration rule: rewrite past the old 4-try cap until inside +-5%
         words = _script_words(best.get("full_script"))
         if words < low:
             direction = (
@@ -1024,11 +1071,123 @@ async def _rewrite_to_word_budget(coerced: dict, target_words: int, cache_key: s
 
 
 async def _accept_script(coerced: dict, project: dict, target_words: int, narration_dur: float, cache_key: str) -> dict:
-    rewritten = await _rewrite_to_word_budget(coerced, target_words, cache_key)
+    rewritten = await _rewrite_to_word_budget(coerced, target_words, cache_key, voice=(project.get('voice_id') or project.get('voice_style')))
     if find_unsupported_tool_claims(rewritten, project):
         logger.warning("Keeping the pre-rewrite script; the length rewrite named an unsupported tool")
         rewritten = coerced
-    return _finalize_script(rewritten, narration_dur)
+    # Pride2/Astra#2: the word-budget rewrite returns a fresh dict; carry
+    # the payoff fields over and re-estimate against the final text.
+    if coerced.get("answer_sentence") and not rewritten.get("answer_sentence"):
+        rewritten["answer_sentence"] = coerced["answer_sentence"]
+    rewritten["payoff_start_seconds"] = estimate_payoff_seconds(
+        rewritten.get("full_script") or "",
+        rewritten.get("answer_sentence") or "", narration_dur)
+    return _finalize_script(rewritten, narration_dur, voice=(project.get('voice_id') or project.get('voice_style')))
+
+
+
+SECTIONED_SCRIPT_THRESHOLD_WORDS = 1200
+SECTION_TARGET_WORDS = 800
+
+
+async def _generate_script_sectioned(project: dict, target_words: int, target_dur: int):
+    """Long-form script generation in sections.
+
+    A single LLM call cannot reliably emit a ~6,000-word JSON script
+    (output truncation -> non-JSON -> total failure, 13 Dec 2026
+    1800s proof). Outline first, then one call per ~800-word section
+    with continuity context; assemble and let the normal accept path
+    (word-window rewrite + finalize) judge the whole.
+    """
+    cache_key = f"script-{project.get('id') or 'x'}"
+    n_sections = max(2, round(target_words / SECTION_TARGET_WORDS))
+    per_section = max(300, round(target_words / n_sections))
+    outline_user = f"""Plan a long faceless YouTube narration as strict JSON with this exact shape:
+{{
+  "hook_option_one": "short curiosity hook under 15 words",
+  "hook_option_two": "second hook option",
+  "hook_option_three": "third hook option",
+  "selected_hook": "the best hook from the three",
+  "sections": [{{"title": "section title", "beats": "what this section covers, in order", "words": {per_section}}}]
+}}
+
+Topic: {project.get('topic', project.get('title', 'business success story'))}
+Niche: {project.get('niche', 'business')}
+Target duration: {target_dur}s (~{target_words} words total)
+Tone: {project.get('tone', 'documentary')}
+
+Give exactly {n_sections} sections whose words sum to about {target_words}. Sections must flow as one continuous story with no repeated ground. Write specifically about the Topic. Never invent software, tools, integrations, brands, or product names the user did not provide.
+""" + _source_material_block(project)
+    outline = await _llm_json(SCRIPT_SYSTEM, outline_user, f"{cache_key}-outline")
+    if not outline or not isinstance(outline.get("sections"), list) or not outline["sections"]:
+        return None
+    sections = [sec for sec in outline["sections"] if isinstance(sec, dict)][:n_sections + 2]
+    if not sections:
+        return None
+    # Normalise allocations to the exact budget.
+    raw_alloc = []
+    for sec in sections:
+        try:
+            raw_alloc.append(max(200, int(sec.get("words") or per_section)))
+        except (TypeError, ValueError):
+            raw_alloc.append(per_section)
+    scale = target_words / max(1, sum(raw_alloc))
+    allocs = [max(200, round(a * scale)) for a in raw_alloc]
+    allocs[-1] += target_words - sum(allocs)
+
+    texts: list[str] = []
+    for idx, (sec, alloc) in enumerate(zip(sections, allocs)):
+        prev_tail = ""
+        if texts:
+            prev_words = texts[-1].split()
+            prev_tail = " ".join(prev_words[-40:])
+        last = idx == len(sections) - 1
+        cta_line = ("End the narration with a speakable call to action that contains no digits." if last else "Do not end with a call to action; the story continues.")
+        section_user = f"""Write section {idx + 1} of {len(sections)} of a faceless YouTube narration as strict JSON: {{"section_text": "..."}}
+
+Topic: {project.get('topic', project.get('title', 'business success story'))}
+Tone: {project.get('tone', 'documentary')}
+This section covers: {sec.get('title', '')} — {sec.get('beats', '')}
+Write about {alloc} words of continuous voiceover for THIS section only. Count words before responding.
+{"Begin with the hook, spoken naturally: " + str(outline.get('selected_hook') or '') if idx == 0 else "Continue seamlessly from the previous section; do not repeat its closing line."}
+{f'Previous section ended: "...{prev_tail}"' if prev_tail else ''}
+{cta_line}
+Never put a phone number, email address, website URL, or any number written as digits in section_text. If you mention a year, write it out in words. No BEAT markers, section headers, or structural labels.
+""" + (_source_material_block(project) if idx == 0 else "")
+        result = await _llm_json(SCRIPT_SYSTEM, section_user, f"{cache_key}-sec{idx + 1}")
+        text = ""
+        if result:
+            text = str(result.get("section_text") or result.get("full_script") or "").strip()
+        if not text:
+            logger.warning("Sectioned script: section %s empty; aborting sectioned path", idx + 1)
+            return None
+        # One corrective pass if the section lands far off its allocation.
+        got = _script_words(text)
+        if not (alloc * 0.8 <= got <= alloc * 1.2):
+            direction = (f"expand by about {alloc - got} words with more concrete detail"
+                         if got < alloc else f"cut about {got - alloc} words")
+            retry = await _llm_json(
+                SCRIPT_SYSTEM,
+                f"Rewrite this narration section to about {alloc} words ({direction}). "
+                "Reply as strict JSON with one key named section_text. No digits; years in words." + chr(10) + chr(10) + text,
+
+
+                f"{cache_key}-sec{idx + 1}-fix")
+            retry_text = str((retry or {}).get("section_text") or "").strip()
+            if retry_text and abs(_script_words(retry_text) - alloc) < abs(got - alloc):
+                text = retry_text
+        texts.append(text)
+        logger.info("Sectioned script %s: section %s/%s %s words (alloc %s)",
+                    cache_key, idx + 1, len(sections), _script_words(text), alloc)
+    return {
+        "hook_option_one": outline.get("hook_option_one") or "",
+        "hook_option_two": outline.get("hook_option_two") or "",
+        "hook_option_three": outline.get("hook_option_three") or "",
+        "selected_hook": outline.get("selected_hook") or "",
+        "full_script": " ".join(texts),
+        "retention_beats": [str(sec.get("title") or f"Section {i + 1}") for i, sec in enumerate(sections)],
+        "cta_block": "Follow for more videos like this.",
+    }
 
 
 async def generate_script(project: dict) -> dict:
@@ -1044,7 +1203,8 @@ async def generate_script(project: dict) -> dict:
     target_dur = int(project.get("target_duration", 300))
     timing = TimingContract.from_project(project)
     narration_dur = timing.narration_seconds
-    target_words = max(5, target_word_count(narration_dur))
+    _voice_key = project.get('voice_id') or project.get('voice_style')
+    target_words = max(5, target_word_count(narration_dur, voice=_voice_key))
 
     if _is_edu:
         logger.info(f"EDUCATIONAL topic detected: {project.get('topic')} -> using educational_script.txt (Ollama primary)")
@@ -1087,7 +1247,11 @@ Do not include BEAT markers, section headers, or structural labels (such as "BEA
 Never put a phone number, email address, website URL, or any number written as digits in full_script. Contact details belong in cta_block only. If you mention a year, write it out in words. End the narration with a speakable call to action that contains no digits, for example "Call us today or visit our website."
 """ + _source_material_block(project)
 
-        result = await _llm_json(SCRIPT_SYSTEM, user, f"script-{project.get('id', uuid.uuid4())}")
+        result = None
+        if target_words > SECTIONED_SCRIPT_THRESHOLD_WORDS:
+            result = await _generate_script_sectioned(project, target_words, target_dur)
+        if not result:
+            result = await _llm_json(SCRIPT_SYSTEM, user, f"script-{project.get('id', uuid.uuid4())}")
         if result:
             coerced = _coerce_script(result)
             if coerced and coerced.get("full_script", "").strip():
@@ -1095,6 +1259,31 @@ Never put a phone number, email address, website URL, or any number written as d
                 if unsupported:
                     logger.warning("Discarding generated script with unsupported tool claims: %s", unsupported)
                 else:
+                    # Pride2/Astra#2: enforce payoff timing — one bounded
+                    # regeneration when the answer lands late.
+                    _payoff = estimate_payoff_seconds(
+                        coerced.get("full_script") or "",
+                        coerced.get("answer_sentence") or "", narration_dur)
+                    _limit = payoff_limit_seconds(narration_dur)
+                    coerced["payoff_start_seconds"] = _payoff
+                    if _payoff > _limit:
+                        logger.info("Payoff at %.2fs exceeds %.2fs limit; regenerating opening once",
+                                    _payoff, _limit)
+                        _retry_user = user + (
+                            f"\n\nCORRECTION: the previous draft buried the answer at about "
+                            f"{_payoff:.0f} seconds. Rewrite so the first two sentences state "
+                            f"the core answer plainly (payoff within {_limit:.0f} seconds), "
+                            f"then expand. Keep the same total length.")
+                        _retry = await _llm_json(SCRIPT_SYSTEM, _retry_user,
+                                                 f"script-{project.get('id', 'x')}-payoff")
+                        _retry_coerced = _coerce_script(_retry) if _retry else None
+                        if _retry_coerced and _retry_coerced.get("full_script", "").strip():
+                            _payoff2 = estimate_payoff_seconds(
+                                _retry_coerced.get("full_script") or "",
+                                _retry_coerced.get("answer_sentence") or "", narration_dur)
+                            _retry_coerced["payoff_start_seconds"] = _payoff2
+                            if _payoff2 < _payoff and not find_unsupported_tool_claims(_retry_coerced, project):
+                                coerced = _retry_coerced
                     accepted = await _accept_script(coerced, project, target_words, narration_dur, f"script-{project.get('id') or 'x'}")
                     return accepted
 
@@ -1129,7 +1318,7 @@ Never put a phone number, email address, website URL, or any number written as d
                 "full_script": narration,
                 "retention_beats": [f"The evidence on {topic}"],
                 "cta_block": f"Follow for more evidence on {topic}.",
-            }, narration_dur)
+            }, narration_dur, voice=_voice_key)
             res["template_fallback"] = True
             res["monetization_eligible"] = False
             return res
@@ -1159,7 +1348,7 @@ Never put a phone number, email address, website URL, or any number written as d
                 "Practical takeaways you can use today",
             ],
             "cta_block": "If this was useful, subscribe. New evidence-based videos every week.",
-        }, narration_dur)
+        }, narration_dur, voice=_voice_key)
         res["template_fallback"] = True
         res["monetization_eligible"] = False
         return res
@@ -1191,7 +1380,7 @@ Never put a phone number, email address, website URL, or any number written as d
             "The distribution mistake that kills good work",
         ],
         "cta_block": "If this was useful, subscribe. New videos like this every week.",
-    }, narration_dur)
+    }, narration_dur, voice=_voice_key)
     res["template_fallback"] = True
     res["monetization_eligible"] = False
     return res
@@ -1429,6 +1618,54 @@ def goal_cta_directive(project):
     c = CTA_DIRECTIVES.get(str(project.get("cta_goal") or "").strip().lower())
     if c: parts.append(c)
     return " ".join(parts)
+
+
+async def recovery_search_terms(scene: dict, project: dict, tried_terms) -> list[str]:
+    """LLM alternate search queries for a scene left short of footage.
+
+    Deterministic recovery terms (topic + "crowd celebration") miss
+    scenes whose narration is abstract ("plans started to take shape"):
+    the footage that exists is concrete — era street photographs,
+    blueprint drawings, construction stills. One cheap LLM call reads
+    the narration + visual direction and proposes concrete,
+    archive-friendly queries. Returns [] on any failure so callers
+    fall back to the deterministic tiers.
+    """
+    tried = {str(t).strip().casefold() for t in (tried_terms or []) if t}
+    narration = str(scene.get("narration_text") or "")[:400]
+    visual = str(scene.get("visual_direction") or "")[:400]
+    topic = str((project or {}).get("topic") or "")[:160]
+    if not narration and not visual:
+        return []
+    system = (
+        "You write stock-photo and public-archive search queries. "
+        "Reply with JSON only: {\"terms\": [\"...\"]}. "
+        "Give 6 queries of 3-6 words each. Every query must name concrete "
+        "visible things (places, objects, activities, eras) that a photo "
+        "or film archive could actually hold — prefer terms like "
+        "photograph, drawing, blueprint, construction, street scene "
+        "when the era is historical. No abstract words (growth, plans, "
+        "future, change). Do not repeat any excluded query."
+    )
+    user = (
+        f"Topic: {topic}\nNarration: {narration}\nVisual direction: {visual}\n"
+        f"Excluded queries: {sorted(tried)[:12]}"
+    )
+    try:
+        parsed = await _llm_json(system, user, cache_key=f"recovery-terms-{scene.get('id') or ''}")
+    except Exception:
+        return []
+    raw = (parsed or {}).get("terms") or []
+    out: list[str] = []
+    for term in raw:
+        cleaned = " ".join(str(term or "").split()).strip()
+        if 2 <= len(cleaned.split()) <= 7 and cleaned.casefold() not in tried:
+            tried.add(cleaned.casefold())
+            out.append(cleaned)
+        if len(out) >= 6:
+            break
+    return out
+
 
 def _scene_visual_prompt(
     exact_chunks: list[str],

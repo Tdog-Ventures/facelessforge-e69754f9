@@ -35,10 +35,10 @@ export default function JobStatusCard({
       data-testid={`render-job-${status}`}
       className="border p-5 rounded-sm space-y-3"
       style={{
-        borderColor: failed ? "#FF336666"
-                     : completed ? "#00FF6666"
-                     : status === "cancelled" ? "#52525B"
-                     : "#00E5FF66",
+        borderColor: failed ? "#F46E7A66"
+                     : completed ? "#10B98166"
+                     : status === "cancelled" ? "#949DA8"
+                     : "#B08D5766",
         background: failed ? "rgba(255,51,102,0.05)"
                      : completed ? "rgba(0,255,102,0.04)"
                      : "rgba(0,229,255,0.04)",
@@ -52,7 +52,7 @@ export default function JobStatusCard({
           : <Loader2 size={18} className="text-[var(--ff-accent)] mt-0.5 animate-spin" />}
         <div className="flex-1 min-w-0">
           <div className="font-mono text-[11px] uppercase tracking-widest mb-1"
-               style={{ color: failed ? "#FF3366" : completed ? "#00FF66" : "#00E5FF" }}>
+               style={{ color: failed ? "#F46E7A" : completed ? "#10B981" : "#B08D57" }}>
             Render · {qaPending ? "QA pending" : status}
           </div>
           <div className="text-sm text-[var(--ff-text)]">
@@ -70,20 +70,20 @@ export default function JobStatusCard({
             data-testid="render-cancel-btn"
             onClick={onCancel}
             disabled={cancelling}
-            className="flex items-center gap-1 font-mono text-[10px] uppercase tracking-widest border border-[var(--ff-input-border)] text-[var(--ff-text)] hover:text-[var(--ff-error)] hover:border-[#FF3366] px-3 py-1.5 rounded-sm transition-colors disabled:opacity-50"
+            className="flex items-center gap-1 font-mono text-[10px] uppercase tracking-widest border border-[var(--ff-input-border)] text-[var(--ff-text)] hover:text-[var(--ff-error)] hover:border-[#F46E7A] px-3 py-1.5 rounded-sm transition-colors disabled:opacity-50"
           >
             {cancelling ? <Loader2 size={11} className="animate-spin" /> : <StopIcon size={11} />}
             Cancel
           </button>
         )}
       </div>
-      <div className="w-full h-1 bg-[#27272A] rounded-sm overflow-hidden">
+      <div className="w-full h-1 bg-[#232833] rounded-sm overflow-hidden">
         <div
           className="h-full transition-all duration-300"
           style={{
             width: `${job.progress || 0}%`,
-            background: failed ? "#FF3366" : completed ? "#00FF66" : "#00E5FF",
-            boxShadow: completed ? "0 0 12px #00FF66" : "0 0 8px #00E5FF",
+            background: failed ? "#F46E7A" : completed ? "#10B981" : "#B08D57",
+            boxShadow: completed ? "0 0 12px #10B981" : "0 0 8px #B08D57",
           }}
         />
       </div>
@@ -110,7 +110,7 @@ export default function JobStatusCard({
               data-testid="render-download-btn"
               href={deliveryUrl}
               download={`${(project.name || "facelessforge").replace(/[^a-z0-9_-]/gi, "_")}.mp4`}
-              className="inline-flex items-center gap-2 bg-[#00FF66] text-black font-semibold text-sm px-4 py-2 rounded-sm hover:bg-[#33FF80] transition-colors"
+              className="inline-flex items-center gap-2 bg-[#10B981] text-black font-semibold text-sm px-4 py-2 rounded-sm hover:bg-[#10B981] transition-colors"
             >
               <Download size={14} /> Download MP4
             </a>

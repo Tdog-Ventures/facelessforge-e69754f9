@@ -66,7 +66,7 @@ export default function MetadataPanel({ projectId, metadata, canEdit, onChange, 
             data-testid="generate-metadata-btn"
             onClick={generate}
             disabled={generating}
-            className="inline-flex items-center gap-2 bg-[#00E5FF] text-black font-semibold text-sm px-4 py-2 rounded-sm hover:bg-[#33EFFF] disabled:opacity-60 transition-colors"
+            className="inline-flex items-center gap-2 bg-[#B08D57] text-black font-semibold text-sm px-4 py-2 rounded-sm hover:bg-[#D4AF37] disabled:opacity-60 transition-colors"
           >
             {generating ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} strokeWidth={2} />}
             Generate Metadata
@@ -110,7 +110,7 @@ export default function MetadataPanel({ projectId, metadata, canEdit, onChange, 
               data-testid="save-metadata-btn"
               onClick={save}
               disabled={saving}
-              className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-widest text-black bg-[#00E5FF] px-2 py-1 rounded-sm hover:bg-[#33EFFF] transition-colors disabled:opacity-50"
+              className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-widest text-black bg-[#B08D57] px-2 py-1 rounded-sm hover:bg-[#D4AF37] transition-colors disabled:opacity-50"
             >
               {saving ? <Loader2 size={12} className="animate-spin" /> : <Save size={12} strokeWidth={1.8} />}
               Save
@@ -136,7 +136,7 @@ export default function MetadataPanel({ projectId, metadata, canEdit, onChange, 
                 data-testid={`title-option-${i}`}
                 onClick={() => canEdit && setDraft({ ...draft, selected_title: t })}
                 className={`w-full text-left px-5 py-3 transition-colors flex items-start gap-3 ${
-                  selected ? "bg-[#00E5FF]/5 border-l-2 border-[var(--ff-accent)]" : "hover:bg-[var(--ff-surface-2)] border-l-2 border-transparent"
+                  selected ? "bg-[#B08D57]/5 border-l-2 border-[var(--ff-accent)]" : "hover:bg-[var(--ff-surface-2)] border-l-2 border-transparent"
                 }`}
               >
                 <span className="font-mono text-[10px] text-[var(--ff-text-dim)] mt-1">{String(i + 1).padStart(2, "0")}</span>
@@ -186,7 +186,7 @@ export default function MetadataPanel({ projectId, metadata, canEdit, onChange, 
           </div>
           <div className="p-5 flex flex-wrap gap-2">
             {(metadata.hashtags || []).map((h) => (
-              <span key={`hashtag-${h}`} className="font-mono text-xs px-2 py-1 border border-[var(--ff-border)] text-[#7B61FF] rounded-sm">{h}</span>
+              <span key={`hashtag-${h}`} className="font-mono text-xs px-2 py-1 border border-[var(--ff-border)] text-[#D4AF37] rounded-sm">{h}</span>
             ))}
           </div>
           <div className="border-t border-[var(--ff-border)] px-5 py-3">

@@ -18,9 +18,9 @@ export default function JobHistory({ jobs, projectId }) {
           >
             <span className="font-mono text-[10px] uppercase tracking-widest"
                   style={{
-                    color: status === "completed" ? "#00FF66"
-                      : status === "failed" ? "#FF3366"
-                      : status === "cancelled" ? "#71717A" : "#00E5FF",
+                    color: status === "completed" ? "#10B981"
+                      : status === "failed" ? "#F46E7A"
+                      : status === "cancelled" ? "#949DA8" : "#B08D57",
                   }}>
               {status}
             </span>

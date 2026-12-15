@@ -16,8 +16,8 @@ export const VOICES = [
   { id: "warm-friendly-female", label: "Warm & friendly — female", voice_id: "hpp4J3VqNfWAUOO0d1Us", desc: "Professional, bright and warm. Approachable and human — good for explainers people trust.", pairs: ["warm-narrative", "calm-authoritative"] },
   { id: "bright-energetic-female", label: "Bright & energetic — female", voice_id: "cgSgspJ2msm6clMCkdW9", desc: "Playful, bright and warm with pace. Keeps short videos moving and upbeat.", pairs: ["energetic", "curious-expert"] },
   { id: "clear-confident-female", label: "Clear & confident — female", voice_id: "EXAVITQu4vr4xnSDxMaL", desc: "Mature, reassuring and confident. Clear diction that carries facts without sounding cold.", pairs: ["calm-authoritative", "curious-expert"] },
-  { id: "aussie-warm-female", label: "Aussie & warm — female", voice_id: "45QK5CxiD3FlRfGSmrSb", desc: "Australian female, middle-aged and warm. Local and relatable for Australian audiences.", pairs: ["warm-narrative", "energetic"] },
-  { id: "troy-clone", label: "Your voice — Troy clone", voice_id: "kq0Y9X6PiaL98w7VYlV3", desc: "Troy's approved voice clone. Use when the video should sound like Troy himself.", pairs: TONE_VALUES },
+  { id: "aussie-warm-female", label: "Adwewin Bling — Aussie & warm female", voice_id: "45QK5CxiD3FlRfGSmrSb", desc: "Adwewin Bling — a generated Australian female voice, warm and middle-aged. Local and relatable for Australian audiences.", pairs: ["warm-narrative", "energetic"] },
+  { id: "avago-bling", label: "Avago Bling — Aussie male", voice_id: "LMccyvLB3eNj1UYveh6q", desc: "Avago Bling — a generated Australian male voice. Energetic, local and expressive.", pairs: ["energetic", "curious-expert", "warm-narrative", "calm-authoritative"] },
 ];
 export const VISUAL_STYLES = [
   { value: "cinematic b-roll", label: "Cinematic b-roll", desc: "Film-style stock footage with slow, sweeping movement. The classic explainer look." },

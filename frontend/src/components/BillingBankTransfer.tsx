@@ -36,13 +36,13 @@ export default function BillingBankTransfer() {
     });
   }, []);
   if (status?.active) {
-    return (<div className="p-6 rounded-xl bg-green-900/20 border border-green-700/50 text-green-200"><h3 className="font-bold text-lg">Pro Active</h3><p className="text-sm mt-1">Bank transfer matched via Sovereign Loop.</p></div>);
+    return (<div className="p-6 rounded-xl bg-emerald-900/20 border border-emerald-700/50 text-emerald-200"><h3 className="font-bold text-lg">Pro Active</h3><p className="text-sm mt-1">Bank transfer matched via Sovereign Loop.</p></div>);
   }
   return (
     <div className="w-full max-w-2xl mx-auto p-4 md:p-6 rounded-xl bg-[var(--ff-surface)] border border-[var(--ff-border)]">
       <h2 className="text-xl md:text-2xl font-bold text-[var(--ff-text)]">Upgrade to Pro - Bank Transfer</h2>
       <p className="text-sm text-[var(--ff-text-muted)] mt-2">Sovereign Revenue Loop - no Dodo KYC. Adelaide SA.</p>
-      {!data ? (<button onClick={createTransfer} disabled={loading} className="mt-6 w-full md:w-auto px-6 py-3 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-black font-bold">{loading ? 'Creating...' : 'Get Bank Transfer Instructions'}</button>) : (
+      {!data ? (<button onClick={createTransfer} disabled={loading} className="mt-6 w-full md:w-auto px-6 py-3 rounded-lg bg-amber-500 hover:bg-amber-400 text-black font-bold">{loading ? 'Creating...' : 'Get Bank Transfer Instructions'}</button>) : (
         <div className="mt-6 space-y-4">
           <div className="p-4 rounded-lg bg-[var(--ff-surface-2)] border border-[var(--ff-input-border)]">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
@@ -57,7 +57,7 @@ export default function BillingBankTransfer() {
           {status && (<div className="text-sm p-3 rounded bg-[var(--ff-surface-2)] text-[var(--ff-text)]">Status: <span className="font-bold">{status.status || (status.active ? 'active' : 'pending')}</span></div>)}
         </div>
       )}
-      {error && <div className="mt-4 text-sm text-red-400 p-3 rounded bg-red-900/20 border border-red-800">{error}</div>}
+      {error && <div className="mt-4 text-sm text-rose-400 p-3 rounded bg-rose-900/20 border border-rose-800">{error}</div>}
     </div>
   );
 }

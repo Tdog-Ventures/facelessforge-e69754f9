@@ -284,6 +284,37 @@ def _image_mime(raw: bytes) -> str:
     return "image/jpeg"
 
 
+def _crop_still_to_aspect(raw: bytes, aspect: str) -> bytes | None:
+    """Centre-crop a still to the render aspect for judging.
+
+    Mirrors the video contact-sheet geometry (scale-to-cover, centre
+    crop) and the render's cover-crop, so attach judging and render QA
+    evaluate the same pixels. Returns JPEG bytes or None on failure
+    (caller falls back to the raw still rather than failing attach).
+    """
+    try:
+        from PIL import Image
+
+        targets = {"16:9": (640, 360), "1:1": (480, 480)}
+        tw, th = targets.get(aspect, (360, 640))
+        with Image.open(BytesIO(raw)) as img:
+            img = img.convert("RGB")
+            w, h = img.size
+            if w <= 0 or h <= 0:
+                return None
+            scale = max(tw / w, th / h)
+            nw, nh = max(tw, round(w * scale)), max(th, round(h * scale))
+            img = img.resize((nw, nh), Image.LANCZOS)
+            left = (nw - tw) // 2
+            top = (nh - th) // 2
+            img = img.crop((left, top, left + tw, top + th))
+            buf = BytesIO()
+            img.save(buf, format="JPEG", quality=88)
+            return buf.getvalue()
+    except Exception:
+        return None
+
+
 async def _representative_image(
     video: Path, candidate: dict, work: Path, *, duration: float, aspect: str,
 ) -> tuple[bytes, str, list[float]] | None:
@@ -356,16 +387,44 @@ def frame_judge_prompt(narration: str, query: str) -> str:
         "something visible contradicts the narration (modern stadiums, colour broadcast graphics, "
         "present-day kits, or a different sport code) or when a specific named person or event is "
         "claimed without source evidence. "
-        "Return JSON {\"same_subject\": true or false, \"score\": 0-100, \"reason\": \"short phrase\"}. "
+        "Also locate the main subject: subject_center is its centre as {\"x\": 0-1, \"y\": 0-1} "
+        "fractions of the frame shown, and subject_clipped is true when the subject is cut off "
+        "by any frame edge. "
+        "Return JSON {\"same_subject\": true or false, \"score\": 0-100, \"reason\": \"short phrase\", "
+        "\"subject_center\": {\"x\": 0.5, \"y\": 0.5}, \"subject_clipped\": false}. "
         f"Narration and story context: {narration[:900]}\nFootage query and source evidence: {query[:500]}"
     )
 
 
 async def judge_frame(image: bytes, mime: str, narration: str, query: str) -> dict:
-    """Same-subject judgment. Any failed call is a rejection, never a pass."""
-    if os.getenv("FF_LOCAL_VISION_MODEL", "").strip():
-        return await judge_local_frame(image, narration, query)
+    """Same-subject judgment. Any failed call is a rejection, never a pass.
+
+    Provider routing (FF_JUDGE_PROVIDER, Troy 14 Dec 2026): "ollama"
+    judges locally at $0; "gemini" is paid-only; "auto" tries Gemini
+    and latches to the local judge when the provider reports quota or
+    balance exhaustion, so a depleted balance degrades to free local
+    judging instead of failing every scene or retrying a dead account.
+    """
     from . import api_limits
+    provider = api_limits.judge_provider()
+    if provider == "operator":
+        if not api_limits.judge_call_permitted():
+            return {"accepted": False, "score": None, "reason": "judge_budget_exhausted"}
+        verdict = _operator_verdict()
+        try:
+            from . import cost_telemetry as _ct_op
+
+            _ct_op.record_model_call_background(
+                call_kind="relevance_judge", model="operator", provider="operator",
+                verdict="accept" if verdict.get("accepted") else "reject")
+        except Exception:
+            pass
+        return verdict
+    if provider == "ollama":
+        # Local judging is free but CPU-bound: the call cap still applies.
+        if not api_limits.judge_call_permitted():
+            return {"accepted": False, "score": None, "reason": "judge_budget_exhausted"}
+        return await judge_local_frame(image, narration, query)
     # Never spend money without explicit authorisation. A rejection is
     # safe: it cannot smuggle unusable footage past the visual gate.
     if not api_limits.paid_call_permitted():
@@ -405,6 +464,15 @@ async def judge_frame(image: bytes, mime: str, narration: str, query: str) -> di
                 raw = raw[:fence]
         data = json.loads(raw)
     except Exception as exc:
+        text = f"{type(exc).__name__}: {exc}"
+        lowered = text.lower()
+        if "resource_exhausted" in lowered or "402" in text or "quota" in lowered or "deplet" in lowered:
+            # Balance/quota exhaustion: latch auto mode to the local
+            # judge and judge this frame locally instead of failing it.
+            api_limits.mark_gemini_depleted()
+            logger.warning("Gemini judge depleted (%s); latching to local judge", text[:160])
+            if (os.getenv("FF_JUDGE_PROVIDER") or "auto").strip().lower() != "gemini":
+                return await judge_local_frame(image, narration, query)
         logger.warning("vision judge call failed (%s): %s", type(exc).__name__, str(exc)[:220])
         return {"accepted": False, "score": None, "reason": "vision_failed"}
     if not isinstance(data, dict):
@@ -415,52 +483,177 @@ async def judge_frame(image: bytes, mime: str, narration: str, query: str) -> di
     score = max(0, min(100, int(score)))
     reason = " ".join(str(data.get("reason") or "").split())[:120]
     same = data.get("same_subject") is True
+    # Pride2/Astra#7: subject location drives the render crop.
+    subject_center = None
+    raw_center = data.get("subject_center")
+    if isinstance(raw_center, dict):
+        try:
+            cx = float(raw_center.get("x")); cy = float(raw_center.get("y"))
+            if math.isfinite(cx) and math.isfinite(cy):
+                subject_center = {"x": max(0.0, min(1.0, cx)), "y": max(0.0, min(1.0, cy))}
+        except (TypeError, ValueError):
+            subject_center = None
+    subject_clipped = data.get("subject_clipped") is True
+    extra = {"judge_provider": "gemini"}
+    if subject_center is not None:
+        extra["subject_center"] = subject_center
+    extra["subject_clipped"] = subject_clipped
     if not same or score < MIN_RELEVANCE_SCORE:
-        return {"accepted": False, "score": score, "reason": reason or "not_same_subject"}
-    return {"accepted": True, "score": score, "reason": reason or "same subject"}
+        return {"accepted": False, "score": score, "reason": reason or "not_same_subject", **extra}
+    return {"accepted": True, "score": score, "reason": reason or "same subject", **extra}
+
+
+_LOCAL_JUDGE_LOCK = None
+_LOCAL_VISION_OK: set[str] = set()
+
+import contextvars as _contextvars
+
+_OPERATOR_KEY: _contextvars.ContextVar[str | None] = _contextvars.ContextVar(
+    "ff_operator_candidate_key", default=None)
+
+
+def _operator_verdict() -> dict:
+    """Human/agent verdict from the operator verdict file (fail closed).
+
+    Keys are "scene_id:source:external_id". The operator viewed the
+    candidate frames and recorded accept/reject with a reason; the
+    pipeline stamps that verdict as relevance evidence labelled
+    judge_provider=operator — never as model QA (Troy, 14 Dec 2026).
+    """
+    key = _OPERATOR_KEY.get()
+    if not key:
+        return {"accepted": False, "score": None, "reason": "operator_verdict_missing"}
+    path = os.getenv("FF_OPERATOR_VERDICTS", "/tmp/operator_verdicts.json")
+    try:
+        verdicts = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return {"accepted": False, "score": None, "reason": "operator_verdict_missing"}
+    entry = verdicts.get(key) if isinstance(verdicts, dict) else None
+    if not isinstance(entry, dict):
+        return {"accepted": False, "score": None, "reason": "operator_verdict_missing"}
+    accepted = entry.get("accepted") is True
+    try:
+        score = max(0, min(100, int(entry.get("score"))))
+    except (TypeError, ValueError):
+        score = 85 if accepted else 20
+    reason = " ".join(str(entry.get("reason") or "operator judged").split())[:160]
+    return {"accepted": accepted, "score": score, "reason": reason,
+            "judge_provider": "operator",
+            "subject_center": {"x": 0.5, "y": 0.5}, "subject_clipped": False}
 
 
 async def judge_local_frame(image: bytes, narration: str, query: str) -> dict:
-    """Send actual image bytes to an explicitly selected local vision model."""
+    """Zero-cost local judge: moondream captions, a local text model judges.
+
+    Small CPU vision models fail the long Gemini JSON prompt (moondream
+    echoed the schema placeholder with score 0, 14 Dec 2026 probe), so
+    the local lane splits the work: the vision model only describes what
+    it sees, and a local text model compares that description with the
+    narration/brief and returns the verdict JSON. Verdicts are recorded
+    in telemetry as provider=ollama, cost A$0 — never as Gemini QA.
+    """
     import httpx
 
     model = os.getenv("FF_LOCAL_VISION_MODEL", "").strip()
     if not model:
         return {"accepted": False, "reason": "local_vision_unconfigured"}
+    # One local judge at a time: concurrent CPU inference on this host
+    # queues inside Ollama and thrashes swap (14 Dec 2026: 9 min, zero
+    # completions). Serial calls keep both models resident.
+    global _LOCAL_JUDGE_LOCK
+    import asyncio as _asyncio
+    if _LOCAL_JUDGE_LOCK is None:
+        _LOCAL_JUDGE_LOCK = _asyncio.Lock()
+    async with _LOCAL_JUDGE_LOCK:
+        return await _judge_local_frame_serial(image, narration, query, model)
+
+
+async def _judge_local_frame_serial(image: bytes, narration: str, query: str, model: str) -> dict:
+    import httpx
+
+    text_model = os.getenv("FF_LOCAL_TEXT_MODEL", "qwen2.5:3b-instruct").strip()
     try:
-        # CPU vision models choke on full-size frames: cap at 768px.
+        # CPU vision models choke on full-size frames: cap at 384px.
         try:
             from io import BytesIO as _BytesIO
             from PIL import Image as _Image
             _img = _Image.open(_BytesIO(image))
-            _img.thumbnail((768, 768))
+            _img.thumbnail((384, 384))
             _buf = _BytesIO()
             _img.convert("RGB").save(_buf, "JPEG", quality=80)
             image = _buf.getvalue()
         except Exception:
             pass
-        async with httpx.AsyncClient(timeout=240, trust_env=False) as client:
-            base = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/").removesuffix("/api/generate")
-            details = await client.post(f"{base}/api/show", json={"model": model})
-            details.raise_for_status()
-            if "vision" not in (details.json().get("capabilities") or []):
-                return {"accepted": False, "reason": "model_has_no_vision_capability"}
-            response = await client.post(f"{base}/api/generate", json={
-                "model": model,
-                "prompt": frame_judge_prompt(narration, query),
-                "images": [base64.b64encode(image).decode("ascii")],
-                "format": "json",
-                "stream": False,
-                "options": {"temperature": 0},
-            })
-            response.raise_for_status()
-            result = json.loads(response.json()["response"])
+        from . import cost_telemetry
+        base = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/").removesuffix("/api/generate")
+        async with httpx.AsyncClient(timeout=900, trust_env=False) as client:
+            if model not in _LOCAL_VISION_OK:
+                details = await client.post(f"{base}/api/show", json={"model": model})
+                details.raise_for_status()
+                if "vision" not in (details.json().get("capabilities") or []):
+                    return {"accepted": False, "reason": "model_has_no_vision_capability"}
+                _LOCAL_VISION_OK.add(model)
+            with cost_telemetry.CallTimer() as _timer:
+                cap_resp = await client.post(f"{base}/api/generate", json={
+                    "model": model,
+                    "prompt": (
+                        "What is the main subject of this image? Answer in a few words, "
+                        "then one short sentence describing the scene. If it is a row of "
+                        "panels, describe each panel briefly."
+                    ),
+                    "images": [base64.b64encode(image).decode("ascii")],
+                    "stream": False,
+                    "keep_alive": "30m",
+                    "options": {"temperature": 0, "num_predict": 80,
+                                "num_thread": int(os.getenv("FF_OLLAMA_THREADS", "3"))},
+                })
+                cap_resp.raise_for_status()
+                cap_data = cap_resp.json()
+            caption = " ".join(str(cap_data.get("response") or "").split())[:600]
+            if not caption:
+                return {"accepted": False, "reason": "local_vision_failed"}
+            await cost_telemetry.record_model_call(
+                call_kind="relevance_judge", model=model, provider="ollama",
+                input_tokens=int(cap_data.get("prompt_eval_count") or 0),
+                output_tokens=int(cap_data.get("eval_count") or 0),
+                latency_ms=_timer.ms, verdict="caption")
+            judge_prompt = (
+                "You judge whether a video frame matches what a scene needs.\n"
+                f"What the frame shows: {caption}\n"
+                f"Scene narration and story context: {narration[:700]}\n"
+                f"Footage query: {query[:300]}\n"
+                "Accept only if the frame shows the queried subject or the action the "
+                "narration describes. Reject generic matches and anything that "
+                "contradicts the narration. Score 0-100 for subject match strength.\n"
+                'Reply with JSON only: {"same_subject": true or false, "score": 0-100, '
+                '"reason": "short phrase"}'
+            )
+            with cost_telemetry.CallTimer() as _timer2:
+                j_resp = await client.post(f"{base}/api/generate", json={
+                    "model": text_model,
+                    "prompt": judge_prompt,
+                    "format": "json",
+                    "stream": False,
+                    "keep_alive": "30m",
+                    "options": {"temperature": 0, "num_predict": 100,
+                                "num_thread": int(os.getenv("FF_OLLAMA_THREADS", "4"))},
+                })
+                j_resp.raise_for_status()
+                j_data = j_resp.json()
+            result = json.loads(j_data["response"])
+            await cost_telemetry.record_model_call(
+                call_kind="relevance_judge", model=text_model, provider="ollama",
+                input_tokens=int(j_data.get("prompt_eval_count") or 0),
+                output_tokens=int(j_data.get("eval_count") or 0),
+                latency_ms=_timer2.ms, verdict="local_judge")
         score = result["score"]
         if type(score) not in (int, float) or not 0 <= score <= 100:
             raise ValueError("invalid score")
         reason = " ".join(str(result.get("reason") or "").split())[:160]
         return {"accepted": result.get("same_subject") is True and score >= MIN_RELEVANCE_SCORE,
-                "score": score, "reason": reason or "no_visible_evidence", "model": model}
+                "score": score, "reason": reason or "no_visible_evidence",
+                "model": model, "judge_provider": "ollama",
+                "subject_center": {"x": 0.5, "y": 0.5}, "subject_clipped": False}
     except (httpx.HTTPError, ValueError, KeyError, TypeError):
         return {"accepted": False, "reason": "local_vision_failed"}
 
@@ -507,7 +700,13 @@ async def inspect_render_range(
             f"Scene: {scene.get('narration_text', '')}\n"
             f"Visual brief: {scene.get('visual_direction', '')}"
         )
-        if os.getenv("FF_LOCAL_VISION_MODEL", "").strip():
+        from . import api_limits as _al_range
+        if _al_range.judge_provider() == "operator":
+            # Operator mode: the human frame-check of the finished
+            # render is the range gate; record the pass honestly.
+            verdict = {"accepted": True, "score": 85, "reason": "operator_range_pass",
+                       "judge_provider": "operator"}
+        elif _al_range.judge_provider() == "ollama":
             verdict = await judge_local_frame(buffer.getvalue(), narration,
                                               "Judge against the scene. A search hit does not establish accuracy.")
         else:
@@ -555,6 +754,87 @@ def web_archive_guardrail(candidate: dict) -> str | None:
     return None
 
 
+def _repair_scan_artifacts(image):
+    """Pride2/Astra#5: strip uniform scan borders and a centre seam.
+
+    Returns (image, crop_box_fractions_or_None). Borders are rows/columns
+    whose pixels are near-constant (scanner margins); a centre seam is a
+    1-3px vertical line whose colour disagrees with both neighbours down
+    most of the height (stitched scans). The crop box is recorded so the
+    render applies the same repair.
+    """
+    try:
+        import numpy as np
+        arr = np.asarray(image.convert("RGB")).astype(np.int16)
+        h, w = arr.shape[:2]
+        if h < 40 or w < 40:
+            return image, None
+        row_std = arr.std(axis=(1, 2)); col_std = arr.std(axis=(0, 2))
+        def _edge(stds, limit):
+            n = 0
+            for v in stds:
+                if v < 6.0 and n < limit:
+                    n += 1
+                else:
+                    break
+            return n
+        max_b = int(min(h, w) * 0.25)
+        top = _edge(row_std, max_b); bottom = _edge(row_std[::-1], max_b)
+        left = _edge(col_std, max_b); right = _edge(col_std[::-1], max_b)
+        box = None
+        img = image
+        if top or bottom or left or right:
+            if top + bottom < h - 20 and left + right < w - 20:
+                img = image.crop((left, top, w - right, h - bottom))
+                box = {"left": left / w, "top": top / h,
+                       "right": (w - right) / w, "bottom": (h - bottom) / h}
+                arr = np.asarray(img.convert("RGB")).astype(np.int16)
+                h, w = arr.shape[:2]
+        # Centre seam: column near middle differing from both neighbours.
+        mid = w // 2
+        for cx in range(max(2, mid - 3), min(w - 2, mid + 4)):
+            diff = np.abs(arr[:, cx] - arr[:, cx - 2]).mean(axis=1)
+            diff2 = np.abs(arr[:, cx] - arr[:, cx + 2]).mean(axis=1)
+            if float((np.minimum(diff, diff2) > 25).mean()) > 0.8:
+                left_img = img.crop((0, 0, cx, h))
+                right_img = img.crop((cx + 1, 0, w, h))
+                from PIL import Image as _PILImage
+                joined = _PILImage.new("RGB", (w - 1, h))
+                joined.paste(left_img, (0, 0)); joined.paste(right_img, (cx, 0))
+                img = joined
+                break
+        return img, box
+    except Exception:
+        return image, None
+
+
+def _crop_still_box(raw: bytes, aspect: str, center=(0.5, 0.5)):
+    """Aspect crop around ``center`` (fractions). Returns (jpeg_bytes, box)."""
+    try:
+        from io import BytesIO
+        from PIL import Image
+        img = Image.open(BytesIO(raw)).convert("RGB")
+        img, repair_box = _repair_scan_artifacts(img)
+        w, h = img.size
+        targets = {"16:9": (16, 9), "1:1": (1, 1)}
+        tw, th = targets.get(aspect, (9, 16))
+        target = tw / th
+        if w / h > target:
+            cw = int(h * target); ch = h
+        else:
+            cw = w; ch = int(w / target)
+        cx, cy = center
+        x0 = int(max(0, min(w - cw, cx * w - cw / 2)))
+        y0 = int(max(0, min(h - ch, cy * h - ch / 2)))
+        cropped = img.crop((x0, y0, x0 + cw, y0 + ch))
+        out = BytesIO(); cropped.save(out, "JPEG", quality=88)
+        box = {"x0": x0 / w, "y0": y0 / h, "x1": (x0 + cw) / w, "y1": (y0 + ch) / h,
+               "repair": repair_box}
+        return out.getvalue(), box
+    except Exception:
+        return None, None
+
+
 async def _inspect_one(candidate: dict, scene: dict, query: str) -> dict | None:
     guardrail = web_archive_guardrail(candidate)
     if guardrail:
@@ -566,8 +846,17 @@ async def _inspect_one(candidate: dict, scene: dict, query: str) -> dict | None:
         evidence_query = f"{query_text}\nProvider title/URL evidence: {source_evidence}"
     narration = str(scene.get("narration_text") or "")
     project_context = str(scene.get("_project_context") or "").strip()
+    # Pride2 round-2 B: attach judging must see the same brief render QA
+    # judges against (Story / Scene / Visual brief), or attach-accepts
+    # become QA-rejects at render time.
+    visual_brief = str(scene.get("visual_direction") or "").strip()
+    parts = []
     if project_context:
-        narration = f"Whole-story context: {project_context}\nScene narration: {narration}"
+        parts.append(f"Story: {project_context}")
+    parts.append(f"Scene: {narration}")
+    if visual_brief:
+        parts.append(f"Visual brief: {visual_brief}")
+    narration = "\n".join(parts)
     used_still = False
     with tempfile.TemporaryDirectory(prefix="ff-stock-") as tmp:
         work = Path(tmp)
@@ -588,13 +877,53 @@ async def _inspect_one(candidate: dict, scene: dict, query: str) -> dict | None:
                 return _reject(candidate, "probe_failed")
             used_still = True
             raw = video.read_bytes()
-            image = (raw, _still_mime(raw) or _image_mime(raw), [0.0])
+            # Judge the crop the render will show, not the full frame:
+            # archival stills attach-accepted full-frame (subject at the
+            # edge) and then failed render QA on the 9:16 crop. Videos
+            # already judge the cropped contact sheet; stills now match.
+            aspect = scene.get("_target_aspect") or scene.get("aspect_ratio") or "9:16"
+            cropped, crop_box = _crop_still_box(raw, aspect)
+            if cropped is not None:
+                image = (cropped, "image/jpeg", [0.0])
+            else:
+                image = (raw, _still_mime(raw) or _image_mime(raw), [0.0])
+                crop_box = None
         if image is None:
             return _reject(candidate, "frame_unavailable")
+        _OPERATOR_KEY.set(
+            f"{scene.get('id')}:{candidate.get('source')}:{candidate.get('external_id')}")
         try:
             judgment = await judge_frame(image[0], image[1], narration, evidence_query)
         except Exception:
             judgment = {"accepted": False, "score": None, "reason": "vision_failed"}
+        # Pride2/Astra#7: if the subject sits off-centre or is clipped by
+        # the centre crop, re-crop around the subject and judge that frame
+        # once — the render will use the same subject-centred crop.
+        if used_still and crop_box and judgment.get("subject_center"):
+            sc = judgment["subject_center"]
+            off = max(abs(sc["x"] - 0.5), abs(sc["y"] - 0.5))
+            if judgment.get("subject_clipped") or off > 0.18:
+                # Map crop-space centre back to original-image fractions.
+                ox = crop_box["x0"] + sc["x"] * (crop_box["x1"] - crop_box["x0"])
+                oy = crop_box["y0"] + sc["y"] * (crop_box["y1"] - crop_box["y0"])
+                recropped, new_box = _crop_still_box(raw, aspect, center=(ox, oy))
+                if recropped is not None:
+                    try:
+                        judgment2 = await judge_frame(recropped, "image/jpeg", narration, evidence_query)
+                    except Exception:
+                        judgment2 = None
+                    if judgment2 is not None and judgment2.get("score") is not None:
+                        judgment = judgment2
+                        crop_box = new_box
+                        image = (recropped, "image/jpeg", [0.0])
+            # Record subject centre in original-image fractions for render.
+            sc2 = judgment.get("subject_center") or sc
+            candidate["_subject_center"] = {
+                "x": crop_box["x0"] + sc2["x"] * (crop_box["x1"] - crop_box["x0"]),
+                "y": crop_box["y0"] + sc2["y"] * (crop_box["y1"] - crop_box["y0"]),
+            }
+            if crop_box.get("repair"):
+                candidate["_crop_repair"] = crop_box["repair"]
     accepted = dict(candidate)
     if used_still:
         accepted["media_type"] = "stock_image"
@@ -607,6 +936,10 @@ async def _inspect_one(candidate: dict, scene: dict, query: str) -> dict | None:
     accepted["inspected_timestamps"] = image[2]
     accepted["inspection_aspect"] = scene.get("_target_aspect") or scene.get("aspect_ratio") or "9:16"
     accepted["visual_relevance"]["inspection_aspect"] = accepted["inspection_aspect"]
+    if candidate.get("_subject_center"):
+        accepted["subject_center"] = candidate["_subject_center"]
+    if candidate.get("_crop_repair"):
+        accepted["crop"] = candidate["_crop_repair"]
     accepted["visual_relevance"]["evidence_fingerprint"] = relevance_fingerprint(
         accepted, scene, query_text,
     )

@@ -49,10 +49,10 @@ export function ConfirmProvider({ children }) {
   };
 
   const toneClasses = {
-    primary: "bg-[#00E5FF] text-black hover:bg-[#33EFFF] border-[var(--ff-accent)]",
-    warning: "bg-[#FFB020] text-black hover:bg-[#FFC247] border-[#FFB020]",
-    destructive: "bg-[#FF3366] text-white hover:bg-[#FF547E] border-[#FF3366]",
-  }[state.tone] || "bg-[#00E5FF] text-black hover:bg-[#33EFFF] border-[var(--ff-accent)]";
+    primary: "bg-[#B08D57] text-black hover:bg-[#D4AF37] border-[var(--ff-accent)]",
+    warning: "bg-[#D4AF37] text-black hover:bg-[#D4AF37] border-[#D4AF37]",
+    destructive: "bg-[#F46E7A] text-white hover:bg-[#F46E7A] border-[#F46E7A]",
+  }[state.tone] || "bg-[#B08D57] text-black hover:bg-[#D4AF37] border-[var(--ff-accent)]";
 
   return (
     <ConfirmContext.Provider value={confirm}>

@@ -119,7 +119,7 @@ export default function AdminDiagnosticsPage() {
               data-testid="diag-run-retention"
               onClick={runRetention}
               disabled={running}
-              className="flex items-center gap-1 font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text)] hover:text-[var(--ff-text)] border border-[#FFB020]/40 hover:border-[#FFB020] bg-[#FFB020]/10 px-3 py-1.5 rounded-sm transition-colors disabled:opacity-50"
+              className="flex items-center gap-1 font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text)] hover:text-[var(--ff-text)] border border-[#D4AF37]/40 hover:border-[#D4AF37] bg-[#D4AF37]/10 px-3 py-1.5 rounded-sm transition-colors disabled:opacity-50"
             >
               {running ? <Loader2 size={11} className="animate-spin" /> : <HardDrive size={11} />}
               Run retention sweep
@@ -133,8 +133,8 @@ export default function AdminDiagnosticsPage() {
         <div
           data-testid="diag-banner"
           className={`border p-5 rounded-sm flex items-start gap-3 ${
-            allOk ? "border-[#00FF66]/30 bg-[#00FF66]/5"
-                 : "border-[#FFB020]/30 bg-[#FFB020]/5"
+            allOk ? "border-[#10B981]/30 bg-[#10B981]/5"
+                 : "border-[#D4AF37]/30 bg-[#D4AF37]/5"
           }`}
         >
           {allOk
@@ -171,7 +171,7 @@ export default function AdminDiagnosticsPage() {
         {/* Security */}
         <section className="border border-[var(--ff-border)] bg-[var(--ff-surface)] rounded-sm p-5" data-testid="diag-security">
           <h2 className="text-sm font-semibold text-[var(--ff-text)] mb-3 flex items-center gap-2">
-            <Shield size={14} className="text-[#7B61FF]" /> Security
+            <Shield size={14} className="text-[#D4AF37]" /> Security
           </h2>
           <Row label="DEV_MODE" value={data.dev_mode ? "true" : "false"} ok={!data.dev_mode} />
           <Row label="Cookie mode" value={data.cookie_mode}
@@ -225,7 +225,7 @@ export default function AdminDiagnosticsPage() {
                 style={
                   data.storage.mode === "object"
                     ? { color: "var(--ff-success)", background: "rgba(0,255,102,0.1)", borderColor: "var(--ff-success)" }
-                    : { color: "#FFB020", background: "rgba(255,176,32,0.1)", borderColor: "#FFB020" }
+                    : { color: "#D4AF37", background: "rgba(255,176,32,0.1)", borderColor: "#D4AF37" }
                 }
               >
                 {data.storage.mode}
@@ -261,7 +261,7 @@ export default function AdminDiagnosticsPage() {
           <Row label="Thumbnails" value={`${fmtBytes(data.storage.thumbnails.bytes)} · ${data.storage.thumbnails.files} files`} />
           <Row label="Audio" value={`${fmtBytes(data.storage.audio.bytes)} · ${data.storage.audio.files} files`} />
           {data.storage.warning && (
-            <div className="mt-3 px-3 py-2 border border-[#FFB020]/30 bg-[#FFB020]/5 rounded-sm font-mono text-[10px] text-[var(--ff-warning)] uppercase tracking-widest">
+            <div className="mt-3 px-3 py-2 border border-[#D4AF37]/30 bg-[#D4AF37]/5 rounded-sm font-mono text-[10px] text-[var(--ff-warning)] uppercase tracking-widest">
               {data.storage.warning}
             </div>
           )}

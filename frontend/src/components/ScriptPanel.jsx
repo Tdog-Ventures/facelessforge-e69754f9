@@ -1,12 +1,14 @@
 import React, { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { Sparkles, Save, Loader2, PenLine } from "lucide-react";
-import { api, formatApiError } from "../lib/api";
+import { api, formatApiError, runGenerationJob, resumeGenerationJob } from "../lib/api";
 import { invalidationNotice } from "../lib/scriptUtils";
 import CopyButton from "./CopyButton";
 import ManualScriptForm from "./ManualScriptForm";
+import DurationEditor from "./DurationEditor";
+import { formatDuration } from "../lib/format";
 
-export default function ScriptPanel({ projectId, script, canEdit, onChange }) {
+export default function ScriptPanel({ projectId, project, script, canEdit, onChange }) {
   const [generating, setGenerating] = useState(false);
   const [saving, setSaving] = useState(false);
   const [manualMode, setManualMode] = useState(false);
@@ -61,11 +63,27 @@ export default function ScriptPanel({ projectId, script, canEdit, onChange }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [script?.id, autoSelectFirst, canEdit]);
 
+  const [stageText, setStageText] = useState("");
+  useEffect(() => {
+    let alive = true;
+    resumeGenerationJob(projectId, "script", { onStage: (j) => alive && setStageText(j.stage_text || "") })
+      .then(async (job) => {
+        if (!alive || !job) return;
+        const { data } = await api.get(`/projects/${projectId}`);
+        if (alive) { onChange(data); toast.success("Script generated", { id: "gen-script" }); }
+      })
+      .catch((err) => { if (alive && err?.job) toast.error("Generation failed", { id: "gen-script", description: err.message }); })
+      .finally(() => { if (alive) setGenerating(false); });
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId]);
+
   const generate = async () => {
     setGenerating(true);
-    toast.loading("Generating with DeepSeek…", { id: "gen-script" });
+    toast.loading("Writing your script…", { id: "gen-script" });
     try {
-      const { data } = await api.post(`/projects/${projectId}/generate-script`);
+      await runGenerationJob(projectId, "script", {}, { onStage: (j) => setStageText(j.stage_text || "") });
+      const { data } = await api.get(`/projects/${projectId}`);
       // Persist immediately to store + backend + localStorage
       const newScript = data?.script || data;
       if (newScript?.full_script) {
@@ -81,7 +99,7 @@ export default function ScriptPanel({ projectId, script, canEdit, onChange }) {
       onChange(data);
       toast.success("Script generated", { id: "gen-script" });
     } catch (err) {
-      toast.error("Generation failed", { id: "gen-script", description: formatApiError(err.response?.data?.detail) || err.message });
+      toast.error("Generation failed", { id: "gen-script", description: err.job ? err.message : (formatApiError(err.response?.data?.detail) || err.message) });
     } finally {
       setGenerating(false);
     }
@@ -143,6 +161,20 @@ export default function ScriptPanel({ projectId, script, canEdit, onChange }) {
       );
     }
     return (
+      <div className="space-y-4">
+      <div
+        data-testid="script-duration-bar"
+        className="border border-[rgba(59,130,246,0.15)] bg-[var(--ff-surface)] rounded-sm px-4 py-3 flex items-center gap-4 flex-wrap"
+      >
+        <DurationEditor
+          projectId={projectId}
+          targetDuration={project?.target_duration}
+          narrationSeconds={project?.narration_seconds}
+          canEdit={canEdit}
+          hasScript={false}
+          onSaved={(data) => (data?.project ? onChange(data) : onChange())}
+        />
+      </div>
       <div className="border border-[var(--ff-border)] border-dashed p-10 text-center rounded-sm space-y-4">
         <p className="text-sm text-[var(--ff-text-muted)]">No script yet. Generate one to get started.</p>
         {canEdit && !manualMode && (
@@ -151,7 +183,7 @@ export default function ScriptPanel({ projectId, script, canEdit, onChange }) {
               data-testid="generate-script-btn"
               onClick={generate}
               disabled={generating}
-              className="inline-flex items-center gap-2 bg-[#00E5FF] text-black font-semibold text-sm px-4 py-2 rounded-sm hover:bg-[#33EFFF] disabled:opacity-60 transition-colors"
+              className="inline-flex items-center gap-2 bg-[#B08D57] text-black font-semibold text-sm px-4 py-2 rounded-sm hover:bg-[#D4AF37] disabled:opacity-60 transition-colors"
             >
               <Loader2 size={14} className={generating ? "animate-spin" : "hidden"} />
               <Sparkles size={14} strokeWidth={2} className={generating ? "hidden" : "block"} />
@@ -181,6 +213,7 @@ export default function ScriptPanel({ projectId, script, canEdit, onChange }) {
           </div>
         )}
       </div>
+      </div>
     );
   }
 
@@ -188,6 +221,26 @@ export default function ScriptPanel({ projectId, script, canEdit, onChange }) {
 
   return (
     <div className="space-y-6">
+      <div
+        data-testid="script-duration-bar"
+        className="border border-[rgba(59,130,246,0.15)] bg-[var(--ff-surface)] rounded-sm px-4 py-3 flex items-center gap-4 flex-wrap"
+      >
+        <DurationEditor
+          projectId={projectId}
+          targetDuration={project?.target_duration}
+          narrationSeconds={project?.narration_seconds}
+          canEdit={canEdit}
+          hasScript
+          onSaved={(data) => (data?.project ? onChange(data) : onChange())}
+          onRegenerate={generate}
+        />
+        {script?.word_budget ? (
+          <span className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)]">
+            Script {script.word_count ?? 0}/{script.word_budget} words
+            {script.budget_coverage != null ? ` · ${Math.round(script.budget_coverage * 100)}% of budget` : ""}
+          </span>
+        ) : null}
+      </div>
       {confirmOverwrite && (
         <div
           data-testid="regenerate-confirm"
@@ -248,7 +301,7 @@ export default function ScriptPanel({ projectId, script, canEdit, onChange }) {
               data-testid="save-script-btn"
               onClick={save}
               disabled={saving}
-              className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-widest text-black bg-[#00E5FF] px-2 py-1 rounded-sm hover:bg-[#33EFFF] transition-colors disabled:opacity-50"
+              className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-widest text-black bg-[#B08D57] px-2 py-1 rounded-sm hover:bg-[#D4AF37] transition-colors disabled:opacity-50"
             >
               {saving ? <Loader2 size={12} className="animate-spin" /> : <Save size={12} strokeWidth={1.8} />}
               Save
@@ -267,7 +320,7 @@ export default function ScriptPanel({ projectId, script, canEdit, onChange }) {
                 type="checkbox"
                 checked={autoSelectFirst}
                 onChange={(e) => setAutoSelectFirst(e.target.checked)}
-                className="h-3 w-3 accent-[#00E5FF] bg-[var(--ff-surface)] border-[var(--ff-input-border)] rounded"
+                className="h-3 w-3 accent-[#B08D57] bg-[var(--ff-surface)] border-[var(--ff-input-border)] rounded"
               />
               Auto-select first hook
             </label>
@@ -284,7 +337,7 @@ export default function ScriptPanel({ projectId, script, canEdit, onChange }) {
                 data-testid={`hook-option-${i}`}
                 onClick={() => canEdit && pickHook(h)}
                 className={`w-full text-left p-5 transition-colors ${
-                  selected ? "bg-[#00E5FF]/5 border-l-2 border-[var(--ff-accent)]" : "hover:bg-[var(--ff-surface-2)] border-l-2 border-transparent"
+                  selected ? "bg-[#B08D57]/5 border-l-2 border-[var(--ff-accent)]" : "hover:bg-[var(--ff-surface-2)] border-l-2 border-transparent"
                 }`}
               >
                 <div className="flex items-start gap-3">
@@ -323,7 +376,7 @@ export default function ScriptPanel({ projectId, script, canEdit, onChange }) {
           <ul className="space-y-2">
             {script.retention_beats.map((b, i) => (
               <li key={`beat-${i}-${String(b).slice(0, 32)}`} className="flex items-start gap-3 text-sm text-[var(--ff-text)]">
-                <span className="font-mono text-[10px] text-[#7B61FF] mt-1">{String(i + 1).padStart(2, "0")}</span>
+                <span className="font-mono text-[10px] text-[#D4AF37] mt-1">{String(i + 1).padStart(2, "0")}</span>
                 <span>{b}</span>
               </li>
             ))}

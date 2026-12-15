@@ -90,21 +90,47 @@ def schedule_reuse(own_count: int, borrowed_count: int, slots: int) -> list[tupl
         remaining -= 1
         s += 1
 
-    order: list[tuple[int, int]] = []
-    uses = [0] * total
+    # Editorial arc order: sources play in attach order so the scene's
+    # opening visual meets its opening words and its closing visual meets
+    # its closing words. One use of the last own source is reserved for
+    # the final slot; the middle fills greedily in source order without
+    # consecutive repeats, so a repeat never reopens the scene at its
+    # tail (a noon harbour shot must not return under a sunset line).
+    last_own = max((s for s in range(own) if quota[s] > 0), default=total - 1)
     left = list(quota)
+    sequence: list[int] = []
+    if slots >= 1 and left[last_own] > 0:
+        left[last_own] -= 1  # reserved for the closing slot
     prev = None
-    for _ in range(slots):
-        candidates = [i for i in range(total) if left[i] > 0 and i != prev]
+    for _ in range(slots - 1):
+        candidates = [s for s in range(total) if left[s] > 0 and s != prev]
         if not candidates:
-            candidates = [i for i in range(total) if left[i] > 0]
-        # Most remaining first keeps a valid no-repeat arrangement possible;
-        # ties prefer own sources (lower index).
-        pick = max(candidates, key=lambda i: (left[i], -i))
-        order.append((pick, uses[pick]))
-        uses[pick] += 1
+            candidates = [s for s in range(total) if left[s] > 0]
+        # Most remaining first keeps a no-repeat arrangement possible;
+        # ties prefer the earlier source, preserving attach order.
+        pick = max(candidates, key=lambda s: (left[s], -s)) if candidates else last_own
+        sequence.append(pick)
         left[pick] -= 1
         prev = pick
+    if slots >= 1:
+        sequence.append(last_own)
+    # If the closing source also landed in the slot before last, swap it
+    # with the slot before that so the scene does not end on a repeat.
+    if len(sequence) >= 3 and sequence[-1] == sequence[-2]:
+        for j in range(len(sequence) - 3, -1, -1):
+            cand = sequence[j]
+            if cand == last_own:
+                continue
+            left_ok = j == 0 or sequence[j - 1] != last_own
+            right_ok = sequence[j + 1] != last_own
+            if left_ok and right_ok:
+                sequence[j], sequence[-2] = last_own, cand
+                break
+    order: list[tuple[int, int]] = []
+    uses = [0] * total
+    for pick in sequence:
+        order.append((pick, uses[pick]))
+        uses[pick] += 1
     return order
 
 

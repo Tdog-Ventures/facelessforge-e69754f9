@@ -805,6 +805,49 @@ async def _search_wikimedia_commons(query: str, media_type: MediaType, per_page:
     return _dedupe_and_filter_items(out)
 
 
+async def resolve_archive_license(source: str, external_id: str) -> tuple[str, str] | None:
+    """Re-fetch an archive asset's licence from the source API.
+
+    Returns (license, license_url) or None when the source cannot be
+    verified. Manual attach must not trust a client-supplied licence:
+    Commons is checked by pageid extmetadata, Internet Archive by the
+    item metadata licenseurl. Callers fall back to the guardrail.
+    """
+    headers = {"User-Agent": "FacelessForge/1.0 (https://facelessforge.ethinx.solutions)"}
+    timeout = httpx.Timeout(12.0, connect=5.0)
+    try:
+        async with httpx.AsyncClient(timeout=timeout, headers=headers) as client:
+            if source == "wikimedia_commons":
+                params = {
+                    "action": "query", "format": "json", "pageids": str(external_id),
+                    "prop": "imageinfo", "iiprop": "extmetadata",
+                }
+                r = await client.get("https://commons.wikimedia.org/w/api.php", params=params)
+                r.raise_for_status()
+                pages = ((r.json().get("query") or {}).get("pages") or {}).values()
+                for page in pages:
+                    infos = page.get("imageinfo") or []
+                    if not infos:
+                        continue
+                    meta = infos[0].get("extmetadata") or {}
+                    license_text = _commons_license(meta)
+                    license_url = ((meta.get("LicenseUrl") or {}).get("value") or "")
+                    if license_text:
+                        return license_text, license_url
+                return None
+            if source == "internet_archive":
+                r = await client.get(f"https://archive.org/metadata/{external_id}")
+                r.raise_for_status()
+                meta = r.json().get("metadata") or {}
+                license_url = str(meta.get("licenseurl") or "")
+                if license_url:
+                    return license_url, license_url
+                return None
+    except Exception:
+        return None
+    return None
+
+
 def _archive_license_ok(licenseurl: str) -> bool:
     url = (licenseurl or "").lower()
     if "publicdomain" in url or "cc0" in url:

@@ -183,3 +183,9 @@ yarn.lock
 # local data / captures (not source)
 /data/
 /backend/HTTP
+
+# Sale-readiness snapshot 15 Dec 2026: exclude editor/backup artefacts
+*.bak-*
+*.bak
+*.save
+*.orig

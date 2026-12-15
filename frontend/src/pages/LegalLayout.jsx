@@ -4,7 +4,7 @@ import { Link } from "react-router-dom";
 export default function LegalLayout({ title, updated, sections }) {
   const serif = { fontFamily: "Georgia, 'Iowan Old Style', 'Times New Roman', serif" };
   return (
-    <div style={{ background: "#EDEFF2", color: "#12161C", minHeight: "100vh", fontFamily: "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" }}>
+    <div style={{ background: "#EDEFF2", color: "#0A0C10", minHeight: "100vh", fontFamily: "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" }}>
       <header className="max-w-3xl mx-auto px-6 py-5 flex items-center justify-between">
         <Link to="/" className="font-semibold text-lg" style={serif}>FacelessForge</Link>
         <Link to="/login" className="text-sm underline" style={{ color: "#4A5361" }}>Log in</Link>
@@ -15,7 +15,7 @@ export default function LegalLayout({ title, updated, sections }) {
         {sections.map(([h, body]) => (
           <section key={h} className="mt-8">
             <h2 className="text-xl font-semibold" style={serif}>{h}</h2>
-            <p className="mt-2 leading-relaxed" style={{ color: "#2B323C" }}>{body}</p>
+            <p className="mt-2 leading-relaxed" style={{ color: "#374151" }}>{body}</p>
           </section>
         ))}
       </main>

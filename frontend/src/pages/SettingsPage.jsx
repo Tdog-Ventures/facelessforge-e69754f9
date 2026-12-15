@@ -6,6 +6,7 @@ import AppShell from "../components/AppShell";
 import TopBar from "../components/TopBar";
 import { api, formatApiError } from "../lib/api";
 import { TONES, VOICES, VISUAL_STYLES, ASPECTS, DURATIONS, fmtDur } from "../lib/createOptions";
+import InfoTip, { USD_TIP, VOICE_COST_LINE, AFFILIATE_DISCLOSURE } from "../components/InfoTip";
 
 const PROVIDERS = [
   { id: "deepseek", label: "DeepSeek", needsKey: true },
@@ -34,6 +35,10 @@ export default function SettingsPage() {
   const [keyBusy, setKeyBusy] = useState({});
   const [keyResults, setKeyResults] = useState({});
   const [ollamaModels, setOllamaModels] = useState(null); // null=loading, {reachable, models, message}
+  const [voiceSettings, setVoiceSettings] = useState(null);
+  const [cloneBusy, setCloneBusy] = useState(null);
+  const [cloneConsent, setCloneConsent] = useState(false);
+  const [cloneTest, setCloneTest] = useState(null);
 
   useEffect(() => {
     (async () => {
@@ -46,6 +51,10 @@ export default function SettingsPage() {
         const { data } = await api.get("/billing/balance");
         setBilling(data);
       } catch {/* billing card degrades to link only */}
+      try {
+        const { data } = await api.get("/settings/voices");
+        setVoiceSettings(data);
+      } catch { /* voices section degrades */ }
       try {
         const { data } = await api.get("/providers/ollama/models");
         setOllamaModels(data);
@@ -117,6 +126,64 @@ export default function SettingsPage() {
     } finally { setKeyBusy((b) => ({ ...b, [pid]: null })); }
   };
 
+  const refreshVoices = async () => {
+    try {
+      const { data } = await api.get("/settings/voices");
+      setVoiceSettings(data);
+    } catch { /* keep current view */ }
+    await refreshKeys();
+  };
+
+  const cloneVoice = async (file) => {
+    if (!file) return;
+    if (!cloneConsent) { toast.error("Tick the consent box first"); return; }
+    const form = new FormData();
+    form.append("file", file);
+    form.append("consent", "true");
+    form.append("name", "My FacelessForge voice");
+    setCloneBusy("clone");
+    const tid = toast.loading("Cloning your voice in your ElevenLabs account…");
+    try {
+      const { data } = await api.post("/settings/voices/clone", form, { headers: { "Content-Type": "multipart/form-data" } });
+      toast.success(data.message || "Voice cloned", { id: tid });
+      await refreshVoices();
+    } catch (err) {
+      toast.error("Cloning failed", { id: tid, description: formatApiError(err.response?.data?.detail) || err.message });
+    } finally { setCloneBusy(null); }
+  };
+
+  const deleteClone = async () => {
+    setCloneBusy("delete");
+    try {
+      await api.delete("/settings/voices/clone");
+      toast.success("Clone deleted — the voice slot in your ElevenLabs account is free again");
+      await refreshVoices();
+    } catch (err) {
+      toast.error("Delete failed", { description: formatApiError(err.response?.data?.detail) || err.message });
+    } finally { setCloneBusy(null); }
+  };
+
+  const testClone = async () => {
+    setCloneBusy("test");
+    try {
+      const { data } = await api.post("/settings/voices/clone/test-line", {});
+      setCloneTest(data);
+      toast.success("Test line recorded");
+    } catch (err) {
+      toast.error("Test failed", { description: formatApiError(err.response?.data?.detail) || err.message });
+    } finally { setCloneBusy(null); }
+  };
+
+  const setVoiceSource = async (source) => {
+    try {
+      await api.post("/settings/voices/key-source", { source });
+      await refreshVoices();
+      toast.success(source === "byok" ? "All voiceover now runs on your ElevenLabs key" : "Standard voices included again");
+    } catch (err) {
+      toast.error("Could not change", { description: formatApiError(err.response?.data?.detail) || err.message });
+    }
+  };
+
   const testKey = async (pid) => {
     setKeyBusy((b) => ({ ...b, [pid]: "test" }));
     try {
@@ -170,7 +237,7 @@ export default function SettingsPage() {
             <div className="text-sm font-semibold text-[var(--ff-text)] flex items-center gap-2"><CreditCard size={14} className="text-[var(--ff-accent)]" /> Billing</div>
             <div className="font-mono text-[10px] text-[var(--ff-text-dim)] mt-1" data-testid="settings-billing-summary">{planLabel} — Dodo Payments</div>
           </div>
-          <Link to="/pricing" data-testid="settings-go-billing" className="font-mono text-[11px] tracking-widest uppercase bg-[#00E5FF] text-black px-3 py-1.5 rounded-sm hover:bg-[#33EFFF]">Go to Billing →</Link>
+          <Link to="/pricing" data-testid="settings-go-billing" className="font-mono text-[11px] tracking-widest uppercase bg-[#B08D57] text-black px-3 py-1.5 rounded-sm hover:bg-[#D4AF37]">Go to Billing →</Link>
         </div>
         <div className="border border-[var(--ff-border)] bg-[var(--ff-surface)] p-6 rounded-sm space-y-5">
           <h3 className="text-sm font-semibold text-[var(--ff-text)] mb-2">AI provider</h3>
@@ -193,11 +260,11 @@ export default function SettingsPage() {
                 {ollamaModels === null ? (
                   <p className="font-mono text-[10px] text-[var(--ff-text-dim)]">Checking the local model server…</p>
                 ) : !ollamaModels.reachable ? (
-                  <p className="font-mono text-[10px] text-red-400" data-testid="ollama-unreachable">
+                  <p className="font-mono text-[10px] text-rose-400" data-testid="ollama-unreachable">
                     Local model unreachable — the Ollama server did not answer. Generation will fall back to the cloud providers.
                   </p>
                 ) : ollamaModels.models.length === 0 ? (
-                  <p className="font-mono text-[10px] text-red-400">No generation models installed on the local model server.</p>
+                  <p className="font-mono text-[10px] text-rose-400">No generation models installed on the local model server.</p>
                 ) : (
                   <select
                     data-testid="setting-ollama-model"
@@ -262,7 +329,7 @@ export default function SettingsPage() {
                       )}
                     </div>
                     {result && (
-                      <p className={`font-mono text-[10px] mt-2 ${result.ok ? "text-[var(--ff-accent)]" : "text-red-400"}`} data-testid={`key-result-${p.id}`}>{result.message}</p>
+                      <p className={`font-mono text-[10px] mt-2 ${result.ok ? "text-[var(--ff-accent)]" : "text-rose-400"}`} data-testid={`key-result-${p.id}`}>{result.message}</p>
                     )}
                   </div>
                 );
@@ -282,6 +349,99 @@ export default function SettingsPage() {
             <p className="font-mono text-[10px] text-[var(--ff-text-dim)] mt-2" data-testid="cost-spend">
               Spent this month: ${spend.toFixed(2)} of ${limit.toFixed(2)} · resets {resetLabel}. At the limit, new generation pauses until the reset or until you raise the limit.
             </p>
+          </div>
+        </div>
+
+
+        <div className="border border-[var(--ff-border)] bg-[var(--ff-surface)] p-6 rounded-sm space-y-5" data-testid="voices-section">
+          <h3 className="text-sm font-semibold text-[var(--ff-text)] mb-2">Voices</h3>
+          <p className="text-xs text-[var(--ff-text-muted)]">
+            {VOICE_COST_LINE}<InfoTip text={USD_TIP} label="About US dollar pricing" />
+          </p>
+          <p className="text-xs text-[var(--ff-text-muted)]">
+            <a href={voiceSettings?.affiliate_url || "https://try.elevenlabs.io/xxsv7adtmcgq"} target="_blank" rel="noreferrer" className="underline">Get an ElevenLabs account</a>
+            {" "}· {AFFILIATE_DISCLOSURE}
+          </p>
+          <div className="border border-[var(--ff-border)] rounded-sm p-3" data-testid="elevenlabs-key-card">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="text-sm text-[var(--ff-text)]">Your ElevenLabs API key</span>
+              {settings.provider_keys?.elevenlabs?.saved && (
+                <span className="font-mono text-[10px] text-[var(--ff-accent)]">Your key saved ····{settings.provider_keys.elevenlabs.suffix}</span>
+              )}
+            </div>
+            <p className="font-mono text-[10px] text-[var(--ff-text-dim)] mt-1">
+              Find it in ElevenLabs under Profile → API keys. For cloning, edit the key and turn on Voices Write. Your clone lives in your account — FacelessForge never stores your voice.
+            </p>
+            <input type="password" autoComplete="off" data-testid="key-input-elevenlabs"
+              placeholder={settings.provider_keys?.elevenlabs?.saved ? "Paste a new key to replace" : "Paste your ElevenLabs API key"}
+              value={keyDrafts.elevenlabs || ""} onChange={(e) => setKeyDrafts((d) => ({ ...d, elevenlabs: e.target.value }))}
+              className={inp + " font-mono mt-2"} />
+            <div className="flex gap-2 mt-2 flex-wrap">
+              <button type="button" data-testid="key-save-elevenlabs" disabled={!!keyBusy.elevenlabs} onClick={() => saveKey("elevenlabs").then(refreshVoices)}
+                className="font-mono text-[10px] px-2 py-1 rounded-sm uppercase tracking-widest ff-pill disabled:opacity-60">
+                {keyBusy.elevenlabs === "save" ? "Saving…" : settings.provider_keys?.elevenlabs?.saved ? "Replace key" : "Save key"}
+              </button>
+              <button type="button" data-testid="key-test-elevenlabs" disabled={!!keyBusy.elevenlabs} onClick={() => testKey("elevenlabs")}
+                className="font-mono text-[10px] px-2 py-1 rounded-sm uppercase tracking-widest ff-pill disabled:opacity-60">
+                {keyBusy.elevenlabs === "test" ? "Testing…" : "Test key"}
+              </button>
+              {settings.provider_keys?.elevenlabs?.saved && (
+                <button type="button" data-testid="key-remove-elevenlabs" disabled={!!keyBusy.elevenlabs} onClick={() => removeKey("elevenlabs").then(refreshVoices)}
+                  className="font-mono text-[10px] px-2 py-1 rounded-sm uppercase tracking-widest ff-pill disabled:opacity-60">Remove</button>
+              )}
+            </div>
+            {keyResults.elevenlabs && (
+              <p className={`font-mono text-[10px] mt-2 ${keyResults.elevenlabs.ok ? "text-[var(--ff-accent)]" : "text-rose-400"}`} data-testid="key-result-elevenlabs">{keyResults.elevenlabs.message}</p>
+            )}
+          </div>
+          <div>
+            <L>Standard voices run on</L>
+            <div className="flex gap-2 flex-wrap">
+              <button type="button" data-testid="voice-source-server" onClick={() => setVoiceSource("server")}
+                className={`font-mono text-[10px] px-3 py-2 rounded-sm uppercase tracking-widest ${(voiceSettings?.voice_key_source || "server") === "server" ? "ff-pill-active" : "ff-pill"}`}>
+                Included with your plan
+              </button>
+              <button type="button" data-testid="voice-source-byok" onClick={() => setVoiceSource("byok")}
+                className={`font-mono text-[10px] px-3 py-2 rounded-sm uppercase tracking-widest ${voiceSettings?.voice_key_source === "byok" ? "ff-pill-active" : "ff-pill"}`}>
+                My ElevenLabs key
+              </button>
+            </div>
+          </div>
+          <div className="border border-[var(--ff-border)] rounded-sm p-3 space-y-3" data-testid="clone-card">
+            <div className="text-sm text-[var(--ff-text)]">Clone your voice</div>
+            {voiceSettings?.voice_clone?.status === "ready" ? (
+              <div className="space-y-2">
+                <p className="text-xs text-[var(--ff-accent)]">Your clone is ready — pick “Your voice — personal clone” when you create a video.</p>
+                <div className="flex gap-2 flex-wrap">
+                  <button type="button" data-testid="clone-test-btn" disabled={!!cloneBusy} onClick={testClone}
+                    className="font-mono text-[10px] px-2 py-1 rounded-sm uppercase tracking-widest ff-pill disabled:opacity-60">
+                    {cloneBusy === "test" ? "Recording…" : "Hear my clone"}
+                  </button>
+                  <button type="button" data-testid="clone-delete-btn" disabled={!!cloneBusy} onClick={deleteClone}
+                    className="font-mono text-[10px] px-2 py-1 rounded-sm uppercase tracking-widest ff-pill disabled:opacity-60">
+                    {cloneBusy === "delete" ? "Deleting…" : "Delete clone"}
+                  </button>
+                </div>
+                {cloneTest?.audio_url && (
+                  <audio controls src={cloneTest.audio_url} className="w-full" data-testid="clone-test-audio" />
+                )}
+                <p className="text-xs text-[var(--ff-text-muted)]">To replace it, tick consent and upload a new sample below — the old clone is deleted from your ElevenLabs account.</p>
+              </div>
+            ) : (
+              <p className="text-xs text-[var(--ff-text-muted)]">Upload 1–5 minutes of clear speech from a quiet room (mp3, wav or m4a). The clone is created in your ElevenLabs account, on your plan.</p>
+            )}
+            <label className="flex items-start gap-2 text-xs text-[var(--ff-text-muted)]">
+              <input type="checkbox" data-testid="clone-consent" checked={cloneConsent} onChange={(e) => setCloneConsent(e.target.checked)} className="mt-0.5" />
+              This is my own voice, or I have permission to clone it.
+            </label>
+            <label className={`inline-block font-mono text-[10px] uppercase tracking-widest px-3 py-2 rounded-md ${cloneConsent && settings.provider_keys?.elevenlabs?.saved ? "bg-[#B08D57] text-black cursor-pointer" : "bg-[var(--ff-track)] text-[var(--ff-text-dim)] cursor-not-allowed"}`}>
+              {cloneBusy === "clone" ? "Cloning…" : "Upload voice sample"}
+              <input data-testid="clone-upload" type="file" accept="audio/*" className="hidden" disabled={!cloneConsent || !settings.provider_keys?.elevenlabs?.saved}
+                onChange={(e) => cloneVoice(e.target.files?.[0])} />
+            </label>
+            {!settings.provider_keys?.elevenlabs?.saved && (
+              <p className="text-xs text-amber-400">Add your ElevenLabs API key above first — cloning uses your own account.</p>
+            )}
           </div>
         </div>
 
@@ -319,7 +479,7 @@ export default function SettingsPage() {
                 onChange={(e) => setSettings({ ...settings, default_duration: e.target.value })} className={inp + " font-mono"} />
               <p className="font-mono text-[10px] text-[var(--ff-text-dim)] mt-1">Pick a preset or type your own, in seconds (30–1800).</p>
               {Number(settings.default_duration) > 1800 && (
-                <p className="font-mono text-[10px] text-red-400 mt-1">Videos are capped at 30 minutes for now.</p>
+                <p className="font-mono text-[10px] text-rose-400 mt-1">Videos are capped at 30 minutes for now.</p>
               )}
               <div className="flex flex-wrap gap-2 mt-2">
                 {DURATIONS.map((d) => (
@@ -338,7 +498,7 @@ export default function SettingsPage() {
           data-testid="save-settings-btn"
           onClick={save}
           disabled={saving}
-          className="flex items-center gap-2 bg-[#00E5FF] text-black font-semibold text-sm px-5 py-2.5 rounded-sm hover:bg-[#33EFFF] disabled:opacity-60 transition-colors"
+          className="flex items-center gap-2 bg-[#B08D57] text-black font-semibold text-sm px-5 py-2.5 rounded-sm hover:bg-[#D4AF37] disabled:opacity-60 transition-colors"
         >
           {saving ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} strokeWidth={2} />}
           Save settings

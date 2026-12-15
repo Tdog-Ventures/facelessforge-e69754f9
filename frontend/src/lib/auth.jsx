@@ -47,11 +47,19 @@ export function AuthProvider({ children }) {
     (async () => {
       try {
         const token = localStorage.getItem("access_token");
+        const inApp = window.location.pathname.startsWith("/app");
+        if (!token && !readCachedUser() && !inApp) {
+          // Public page with no session hints: probing /users/me only
+          // produces a 401 console error. App routes still probe, and
+          // login sets the user directly.
+          if (!cancelled) setUser(false);
+          return;
+        }
         const headers = { Accept: "application/json" };
         if (token) headers.Authorization = `Bearer ${token}`;
         const res = await fetch(`${API}/users/me`, { headers, credentials: "include" });
         if (!res.ok) {
-          console.warn("/api/users/me returned", res.status, "- clearing auth state");
+          if (res.status !== 401) console.warn("/api/users/me returned", res.status, "- clearing auth state");
           if (!cancelled) setUser(false);
           return;
         }

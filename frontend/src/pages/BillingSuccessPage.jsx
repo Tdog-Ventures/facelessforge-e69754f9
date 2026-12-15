@@ -71,7 +71,7 @@ export default function BillingSuccessPage() {
           </div>
         )}
         <div className="pt-2">
-          <Link to="/pricing" className="text-xs font-mono uppercase tracking-widest px-4 py-2 rounded-sm bg-[#00E5FF] text-black inline-block">
+          <Link to="/pricing" className="text-xs font-mono uppercase tracking-widest px-4 py-2 rounded-sm bg-[#B08D57] text-black inline-block">
             Back to pricing
           </Link>
         </div>

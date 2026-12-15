@@ -281,7 +281,7 @@ async def test_manual_drift_fails_with_numbers_never_rewritten(monkeypatch):
     stored = await db.scripts.find_one({"project_id": "p1"})
     assert stored["full_script"] == text  # manual text untouched
     project = await db.projects.find_one({"id": "p1"})
-    assert project["target_duration"] != 30  # voice kept, target moved to fit it
+    assert project["target_duration"] == 30  # voice kept, target never moves silently
     assert db.assets.docs[0]["duration"] == 18.0
     fit = project["voice_fit"]
     assert fit["attempts"] == 1 and fit["measured_seconds"] == 18.0
@@ -342,7 +342,7 @@ async def test_ai_exhaustion_stops_after_two_corrections(monkeypatch):
     assert view["stub"] is True
     assert len(tts_calls) == 3 and len(llm_calls) == 2  # initial + 2, never more
     project = await db.projects.find_one({"id": "p1"})
-    assert project["target_duration"] != 30  # last take kept, target moved
+    assert project["target_duration"] == 30  # last take kept, target never moves silently
     assert db.assets.docs[0]["duration"] == 18.2
     fit = project["voice_fit"]
     assert fit["attempts"] == 3

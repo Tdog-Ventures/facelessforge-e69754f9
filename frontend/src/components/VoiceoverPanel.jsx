@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useMemo } from "react";
 import { toast } from "sonner";
 import { AudioLines, Loader2, Mic2 } from "lucide-react";
-import { api, formatApiError } from "../lib/api";
+import { api, formatApiError, runGenerationJob, resumeGenerationJob } from "../lib/api";
 import { useConfirm } from "./ConfirmDialog";
 import VoiceStylePicker from "./voiceover/VoiceStylePicker";
 import VoiceoverCard from "./voiceover/VoiceoverCard";
@@ -28,6 +28,20 @@ export default function VoiceoverPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  useEffect(() => {
+    let alive = true;
+    resumeGenerationJob(projectId, "voiceover")
+      .then(async (job) => {
+        if (!alive || !job) return;
+        const { data } = await api.get(`/projects/${projectId}`);
+        if (alive) onChange(data);
+      })
+      .catch(() => {})
+      .finally(() => { if (alive) setGeneratingFull(false); });
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId]);
+
   const voiceovers = useMemo(
     () => (assets || []).filter((a) => a.asset_type === "voiceover_audio"),
     [assets],
@@ -52,18 +66,18 @@ export default function VoiceoverPanel({
       return;
     }
     setGeneratingFull(true);
-    const tid = toast.loading("Generating full-script voiceover…");
+    const tid = toast.loading("Recording the voiceover…");
     try {
-      const { data } = await api.post(
-        `/projects/${projectId}/voiceover/generate-script`,
-        { voice_style: voiceStyle },
-      );
+      await runGenerationJob(projectId, "voiceover", { voice_style: voiceStyle }, {
+        onStage: (j) => toast.loading(j.stage_text || "Recording the voiceover…", { id: tid }),
+      });
+      const { data } = await api.get(`/projects/${projectId}`);
       onChange(data);
       toast.success(meta.mock ? "Mock voiceover ready" : "Voiceover generated", { id: tid });
     } catch (err) {
       toast.error("Voiceover failed", {
         id: tid,
-        description: formatApiError(err.response?.data?.detail) || err.message,
+        description: err.job ? err.message : (formatApiError(err.response?.data?.detail) || err.message),
       });
     } finally {
       setGeneratingFull(false);
@@ -149,21 +163,21 @@ export default function VoiceoverPanel({
             {meta.provider} · {meta.model}
           </div>
           <h2 className="text-lg font-semibold text-[var(--ff-text)] mt-1 flex items-center gap-2">
-            <Mic2 size={16} className="text-[#7B61FF]" /> Voiceover
+            <Mic2 size={16} className="text-[#D4AF37]" /> Voiceover
           </h2>
         </div>
         <div className="flex items-center gap-2">
           {meta.mock ? (
             <span
               data-testid="vo-mock-badge"
-              className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-warning)] border border-[#FFB020]/30 bg-[#FFB020]/10 px-2 py-0.5 rounded-sm"
+              className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-warning)] border border-[#D4AF37]/30 bg-[#D4AF37]/10 px-2 py-0.5 rounded-sm"
             >
               Mock TTS
             </span>
           ) : (
             <span
               data-testid="vo-live-badge"
-              className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-success)] border border-[#00FF66]/30 bg-[#00FF66]/10 px-2 py-0.5 rounded-sm"
+              className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-success)] border border-[#10B981]/30 bg-[#10B981]/10 px-2 py-0.5 rounded-sm"
             >
               {meta.configured === false
                 ? `${meta.provider || "Voice provider"} · Setup required`
@@ -196,7 +210,7 @@ export default function VoiceoverPanel({
               data-testid="vo-generate-full-btn"
               onClick={generateFull}
               disabled={generatingFull || !hasScript}
-              className="flex items-center gap-2 font-mono text-[11px] uppercase tracking-widest bg-[#00E5FF] text-black hover:bg-[#33EFFF] disabled:opacity-50 px-4 py-2 rounded-sm transition-colors"
+              className="flex items-center gap-2 font-mono text-[11px] uppercase tracking-widest bg-[#B08D57] text-black hover:bg-[#D4AF37] disabled:opacity-50 px-4 py-2 rounded-sm transition-colors"
             >
               {generatingFull ? <Loader2 size={12} className="animate-spin" /> : <AudioLines size={12} />}
               {fullScriptVOs.length > 0 ? "Regenerate full" : "Generate full script"}

@@ -88,14 +88,20 @@ def _env_float(name: str, default: float) -> float:
 # Real per-provider rates (USD per 1M tokens, input/output). A/B 13 Dec 2026:
 # DeepSeek script measured 2,974 in / 1,072 out ≈ US$0.001 — the old flat
 # US$0.08/script overstated DeepSeek ~80x.
+# Gemini rates re-derived 14 Dec 2026 from Google Cloud Billing actuals
+# (13 Dec: input 1,462,190 tok = A$1.66 → US$0.75/1M; output 381,945 tok
+# = A$2.16 → US$3.72/1M at USD_AUD 1.52). The old 0.30/2.50 undercounted
+# real billed spend by ~2x and hid a balance exhaustion; do not lower
+# these without fresh billing evidence.
 PROVIDER_RATES_USD_PER_1M = {
     "deepseek": (0.14, 0.28),
     "anthropic": (3.00, 15.00),
-    "gemini": (0.30, 2.50),
+    "gemini": (0.75, 3.72),
     "kimi": (0.60, 2.50),
     "openai": (0.15, 0.60),
     "groq": (0.59, 0.79),
     "ollama": (0.0, 0.0),
+    "operator": (0.0, 0.0),  # human/agent verdicts: no API spend
 }
 
 
@@ -118,9 +124,11 @@ def _provider_for_model(model) -> str:
 
 def price_call_usd(input_tokens, output_tokens, provider=None, model=None) -> tuple[float, bool]:
     """Return (usd, estimated) from real token counts and the rate table."""
+    key = (provider or _provider_for_model(model)).lower()
+    if PROVIDER_RATES_USD_PER_1M.get(key) == (0.0, 0.0):
+        return 0.0, False  # local/operator judging spends no API money
     if input_tokens is None and output_tokens is None:
         return _env_float("JUDGE_CALL_ESTIMATE_USD", 0.01), True
-    key = (provider or _provider_for_model(model)).lower()
     inp, out = PROVIDER_RATES_USD_PER_1M.get(key, PROVIDER_RATES_USD_PER_1M["gemini"])
     if key == "gemini":
         inp = _env_float("GEMINI_INPUT_USD_PER_1M", inp)
@@ -201,6 +209,13 @@ async def record_model_call(*, call_kind: str, model: str, response=None,
         ctx["last_provider"] = provider
         ctx["last_model"] = model
         _CTX.set(ctx)
+        # Feed the per-run spend brake with real recorded judge/QA cost.
+        if call_kind in JUDGE_QA_KINDS:
+            try:
+                from . import api_limits as _al
+                _al.record_run_spend(aud, ctx.get("project_id"))
+            except Exception:
+                pass
         from .db import get_db
         await get_db().cost_events.insert_one(doc)
         return doc
@@ -230,7 +245,8 @@ async def judge_qa_spend_today_aud(db, project_id, *, now=None) -> float:
     return round(total, 6)
 
 
-async def build_receipt(project_id: str, *, job_id=None, op_id=None, judge_budget: dict | None = None) -> dict | None:
+async def build_receipt(project_id: str, *, job_id=None, op_id=None, judge_budget: dict | None = None,
+                        preflight: dict | None = None) -> dict | None:
     """Aggregate cost_events into a per-video receipt. Fail-open."""
     try:
         from .db import get_db
@@ -270,6 +286,16 @@ async def build_receipt(project_id: str, *, job_id=None, op_id=None, judge_budge
         }
         if judge_budget is not None:
             receipt["judge_budget"] = dict(judge_budget)
+        # Spend-brake evidence (Troy, 14 Dec 2026): provider balances at
+        # run start + the run ceiling vs real recorded spend.
+        if preflight is not None:
+            receipt["preflight"] = dict(preflight)
+        try:
+            from . import api_limits as _al2
+            receipt["run_budget"] = _al2.run_budget_snapshot(str(project_id))
+            receipt["judge_provider"] = _al2.judge_provider()
+        except Exception:
+            pass
         # Per-project daily judge+QA warn (Troy, 13 Dec 2026): warn only,
         # never a hard stop — the per-attach cap is the hard bound.
         try:

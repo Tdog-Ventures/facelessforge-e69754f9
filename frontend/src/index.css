@@ -2,113 +2,113 @@
 @tailwind components;
 @tailwind utilities;
 
-/* ============ FacelessForge theme — Navy ============ */
+/* ============ FacelessForge theme — EthinX (obsidian/gold/cream) ============ */
 :root {
-    --ff-bg: #0f141f;
-    --ff-surface: #1c2333;
-    --ff-surface-2: #1e293b;
-    --ff-border: rgba(59,130,246,0.15);
-    --ff-border-strong: rgba(59,130,246,0.25);
-    --ff-text: #e2e8f0;
-    --ff-text-muted: #94a3b8;
-    --ff-text-dim: #94a3b8;
-    --ff-primary: #3b82f6;
-    --ff-primary-hover: #60a5fa;
-    --ff-secondary: #fbbf24;
-    --ff-success: #22c55e;
-    --ff-warning: #fbbf24;
-    --ff-error: #f87171;
-    --ff-accent: #00E5FF;
-    --ff-accent-2: #a78bfa;
-    --ff-track: #334155;
-    --ff-glow: rgba(59,130,246,0.05);
-    --ff-input-bg: #0f172a;
-    --ff-input-text: #f8fafc;
-    --ff-input-border: #64748b;
-    --ff-input-border-hover: #94a3b8;
-    --ff-input-placeholder: #94a3b8;
-    --ff-focus-ring: #38bdf8;
-    --ff-btn-primary-bg: #00E5FF;
-    --ff-btn-primary-hover: #33EFFF;
-    --ff-btn-primary-text: #0f141f;
+    --ff-bg: #0B0B0A;
+    --ff-surface: #181B22;
+    --ff-surface-2: #232833;
+    --ff-border: rgba(255,255,255,0.08);
+    --ff-border-strong: rgba(255,255,255,0.16);
+    --ff-text: #F2E8D5;
+    --ff-text-muted: #949DA8;
+    --ff-text-dim: #949DA8;
+    --ff-primary: #B08D57;
+    --ff-primary-hover: #D4AF37;
+    --ff-secondary: #D4AF37;
+    --ff-success: #10B981;
+    --ff-warning: #D4AF37;
+    --ff-error: #F46E7A;
+    --ff-accent: #B08D57;
+    --ff-accent-2: #D4AF37;
+    --ff-track: #232833;
+    --ff-glow: rgba(176,141,87,0.06);
+    --ff-input-bg: #0B0B0A;
+    --ff-input-text: #F2E8D5;
+    --ff-input-border: rgba(255,255,255,0.16);
+    --ff-input-border-hover: #B08D57;
+    --ff-input-placeholder: #949DA8;
+    --ff-focus-ring: #B08D57;
+    --ff-btn-primary-bg: #B08D57;
+    --ff-btn-primary-hover: #D4AF37;
+    --ff-btn-primary-text: #0B0B0A;
     color-scheme: dark;
 }
 
 /* Light theme — overrides dark defaults when <html data-theme="light">. */
 [data-theme="light"] {
-    --ff-bg: #f4f6fb;
-    --ff-surface: #ffffff;
-    --ff-surface-2: #f1f3f9;
-    --ff-border: rgba(59,130,246,0.28);
-    --ff-border-strong: rgba(59,130,246,0.45);
-    --ff-text: #0f141f;
-    --ff-text-muted: #334155;
-    --ff-text-dim: #475569;
-    --ff-primary: #2563eb;
-    --ff-primary-hover: #1d4ed8;
-    --ff-secondary: #b45309;
-    --ff-success: #15803d;
-    --ff-warning: #b45309;
-    --ff-error: #b91c1c;
-    --ff-accent: #0e7490;
-    --ff-accent-2: #6d28d9;
-    --ff-track: #d8e0ec;
-    --ff-glow: rgba(15,20,31,0.04);
-    --ff-input-bg: #ffffff;
-    --ff-input-text: #0f172a;
-    --ff-input-border: #64748b;
-    --ff-input-border-hover: #475569;
-    --ff-input-placeholder: #475569;
-    --ff-focus-ring: #2563eb;
-    --ff-btn-primary-bg: #0e7490;
-    --ff-btn-primary-hover: #0891b2;
-    --ff-btn-primary-text: #ffffff;
+    --ff-bg: #F8F9FA;
+    --ff-surface: #FFFFFF;
+    --ff-surface-2: #F8F9FA;
+    --ff-border: #D1D5DB;
+    --ff-border-strong: rgba(55,65,81,0.45);
+    --ff-text: #0A0C10;
+    --ff-text-muted: #374151;
+    --ff-text-dim: #374151;
+    --ff-primary: #69500C;
+    --ff-primary-hover: #54400A;
+    --ff-secondary: #69500C;
+    --ff-success: #047857;
+    --ff-warning: #92400E;
+    --ff-error: #BE123C;
+    --ff-accent: #69500C;
+    --ff-accent-2: #54400A;
+    --ff-track: #D1D5DB;
+    --ff-glow: rgba(105,80,12,0.06);
+    --ff-input-bg: #FFFFFF;
+    --ff-input-text: #0A0C10;
+    --ff-input-border: #6B7280;
+    --ff-input-border-hover: #374151;
+    --ff-input-placeholder: #374151;
+    --ff-focus-ring: #69500C;
+    --ff-btn-primary-bg: #69500C;
+    --ff-btn-primary-hover: #54400A;
+    --ff-btn-primary-text: #FFFFFF;
     color-scheme: light;
 }
 
 @layer base {
     :root {
-        --background: 222 47% 11%;
-        --foreground: 210 40% 92%;
-        --card: 222 35% 16%;
-        --card-foreground: 210 40% 92%;
-        --popover: 222 35% 16%;
-        --popover-foreground: 210 40% 92%;
-        --primary: 217 91% 60%;
-        --primary-foreground: 222 47% 11%;
-        --secondary: 217 33% 17%;
-        --secondary-foreground: 210 40% 96%;
-        --muted: 217 33% 17%;
-        --muted-foreground: 215 20% 65%;
-        --accent: 217 33% 17%;
-        --accent-foreground: 210 40% 92%;
-        --destructive: 0 84% 60%;
-        --destructive-foreground: 210 40% 98%;
-        --border: 217 33% 22%;
-        --input: 217 33% 22%;
-        --ring: 217 91% 60%;
+        --background: 60 5% 4%;
+        --foreground: 39 53% 89%;
+        --card: 222 17% 11%;
+        --card-foreground: 39 53% 89%;
+        --popover: 222 17% 11%;
+        --popover-foreground: 39 53% 89%;
+        --primary: 36 36% 52%;
+        --primary-foreground: 60 5% 4%;
+        --secondary: 221 19% 17%;
+        --secondary-foreground: 39 53% 89%;
+        --muted: 221 19% 17%;
+        --muted-foreground: 213 10% 62%;
+        --accent: 221 19% 17%;
+        --accent-foreground: 39 53% 89%;
+        --destructive: 355 86% 69%;
+        --destructive-foreground: 60 5% 4%;
+        --border: 221 19% 17%;
+        --input: 221 19% 17%;
+        --ring: 36 36% 52%;
         --radius: 0.375rem;
     }
     [data-theme="light"] {
-        --background: 222 47% 96%;
-        --foreground: 222 47% 11%;
+        --background: 210 17% 98%;
+        --foreground: 220 23% 5%;
         --card: 0 0% 100%;
-        --card-foreground: 222 47% 11%;
+        --card-foreground: 220 23% 5%;
         --popover: 0 0% 100%;
-        --popover-foreground: 222 47% 11%;
-        --primary: 221 83% 53%;
+        --popover-foreground: 220 23% 5%;
+        --primary: 44 79% 23%;
         --primary-foreground: 0 0% 100%;
-        --secondary: 222 33% 95%;
-        --secondary-foreground: 222 47% 11%;
-        --muted: 222 33% 95%;
-        --muted-foreground: 215 25% 32%;
-        --accent: 222 33% 95%;
-        --accent-foreground: 222 47% 11%;
-        --destructive: 0 72% 45%;
+        --secondary: 210 17% 98%;
+        --secondary-foreground: 220 23% 5%;
+        --muted: 210 17% 98%;
+        --muted-foreground: 217 19% 27%;
+        --accent: 210 17% 98%;
+        --accent-foreground: 220 23% 5%;
+        --destructive: 345 83% 41%;
         --destructive-foreground: 0 0% 100%;
-        --border: 222 33% 88%;
-        --input: 222 33% 88%;
-        --ring: 224 91% 60%;
+        --border: 216 12% 84%;
+        --input: 216 12% 84%;
+        --ring: 44 79% 23%;
     }
 }
 
@@ -188,8 +188,8 @@
 /* Quality progress bar */
 .ff-progress {
     height: 6px;
-    background: #1A1A1A;
-    border: 1px solid #27272A;
+    background: #0B0B0A;
+    border: 1px solid #232833;
     overflow: hidden;
 }
 .ff-progress > span {

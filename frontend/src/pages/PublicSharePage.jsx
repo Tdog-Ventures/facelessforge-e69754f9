@@ -116,7 +116,7 @@ export default function PublicSharePage() {
         <div className="text-center space-y-4">
           <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-error)]">404 · Not found</div>
           <h1 className="text-3xl font-bold tracking-tight">{error}</h1>
-          <Link to="/" className="inline-flex items-center gap-2 text-[var(--ff-accent)] hover:text-[#33EFFF]">
+          <Link to="/" className="inline-flex items-center gap-2 text-[var(--ff-accent)] hover:text-[#D4AF37]">
             Go to FacelessForge <ArrowRight size={14} />
           </Link>
         </div>
@@ -141,7 +141,7 @@ export default function PublicSharePage() {
         theme="dark"
         position="top-right"
         toastOptions={{
-          style: { background: "#121212", border: "1px solid #27272A", color: "#fff", borderRadius: 2, fontFamily: "'JetBrains Mono', monospace", fontSize: 12 },
+          style: { background: "#181B22", border: "1px solid #232833", color: "#fff", borderRadius: 2, fontFamily: "'JetBrains Mono', monospace", fontSize: 12 },
         }}
       />
 
@@ -205,7 +205,7 @@ export default function PublicSharePage() {
               className="mt-8 border border-[var(--ff-border)] bg-[var(--ff-surface)] rounded-sm p-4 space-y-2 max-w-2xl"
             >
               <div className="flex items-center gap-2">
-                <span className="font-mono text-[10px] uppercase tracking-widest text-[#FF66CC]">
+                <span className="font-mono text-[10px] uppercase tracking-widest text-[#F46E7A]">
                   Preview voiceover
                 </span>
                 {selected_voiceover.voice_style && (
@@ -275,7 +275,7 @@ export default function PublicSharePage() {
                       </div>
                       <div className="p-5 flex flex-wrap gap-2">
                         {metadata.hashtags.map((h) => (
-                          <span key={`hashtag-${h}`} className="font-mono text-xs px-2 py-1 border border-[var(--ff-border)] text-[#7B61FF] rounded-sm">{h}</span>
+                          <span key={`hashtag-${h}`} className="font-mono text-xs px-2 py-1 border border-[var(--ff-border)] text-[#D4AF37] rounded-sm">{h}</span>
                         ))}
                       </div>
                     </>
@@ -314,14 +314,14 @@ export default function PublicSharePage() {
 
             {/* MP4 Download + GCS Mirror */}
             {data.final_video?.url && (
-              <div className="border border-[#00FF66]/20 bg-[#00FF66]/5 rounded-sm p-5 space-y-3" data-testid="share-download-panel">
+              <div className="border border-[#10B981]/20 bg-[#10B981]/5 rounded-sm p-5 space-y-3" data-testid="share-download-panel">
                 <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-success)]">MP4 Download — Ready</div>
                 <div className="flex flex-wrap gap-2">
                   <a
                     data-testid="share-download-mp4"
                     href={data.final_video.url}
                     download={`${(display_title || "facelessforge").replace(/[^a-z0-9_-]/gi, "_")}.mp4`}
-                    className="inline-flex items-center gap-2 bg-[#00FF66] text-black font-semibold text-sm px-4 py-2 rounded-sm hover:bg-[#33FF80]"
+                    className="inline-flex items-center gap-2 bg-[#10B981] text-black font-semibold text-sm px-4 py-2 rounded-sm hover:bg-[#10B981]"
                   >
                     ⬇ Download MP4
                   </a>
@@ -345,7 +345,7 @@ export default function PublicSharePage() {
             )}
 
             {/* Posting Guidance */}
-            <div className="border border-[var(--ff-accent)]/20 bg-[#00E5FF]/5 rounded-sm p-5 space-y-3" data-testid="share-posting-guidance">
+            <div className="border border-[var(--ff-accent)]/20 bg-[#B08D57]/5 rounded-sm p-5 space-y-3" data-testid="share-posting-guidance">
               <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-accent)]">Posting Guidance — YouTube / TikTok / Reels</div>
               <ol className="list-decimal list-inside space-y-1.5 text-sm text-[var(--ff-text)]">
                 <li>Upload MP4 native — don't re-encode (1080p 30fps H.264/AAC)</li>
@@ -393,8 +393,8 @@ export default function PublicSharePage() {
         <div className="max-w-5xl mx-auto px-6 py-8 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
           <div className="flex items-center gap-3">
             <div
-              className="w-8 h-8 flex items-center justify-center bg-[#00E5FF] text-black font-black font-mono text-lg"
-              style={{ clipPath: "polygon(0 0, 100% 0, 100% 70%, 85% 100%, 0 100%)", background: data.branding?.brand_color || "#00E5FF" }}
+              className="w-8 h-8 flex items-center justify-center bg-[#B08D57] text-black font-black font-mono text-lg"
+              style={{ clipPath: "polygon(0 0, 100% 0, 100% 70%, 85% 100%, 0 100%)", background: data.branding?.brand_color || "#B08D57" }}
             >
               {(data.branding?.white_label_enabled && data.branding?.brand_name ? data.branding.brand_name[0] : "F").toUpperCase()}
             </div>
@@ -411,7 +411,7 @@ export default function PublicSharePage() {
           <Link
             to="/register"
             data-testid="share-cta-register"
-            className="inline-flex items-center gap-2 bg-[#00E5FF] text-black font-semibold text-sm px-4 py-2 rounded-sm hover:bg-[#33EFFF] transition-colors"
+            className="inline-flex items-center gap-2 bg-[#B08D57] text-black font-semibold text-sm px-4 py-2 rounded-sm hover:bg-[#D4AF37] transition-colors"
           >
             Build your own <ArrowRight size={14} strokeWidth={2} />
           </Link>

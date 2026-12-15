@@ -62,7 +62,7 @@ def test_fixed_short_script_is_kept_when_the_model_will_not_expand(monkeypatch):
 
 
 def test_long_script_is_cut_to_the_word_budget():
-    narration = " ".join(["egg"] * 358)
+    narration = " ".join(["egg"] * 500)
     out = generation._finalize_script({
         "full_script": narration,
         "hook_option_one": "Hook",
@@ -72,6 +72,7 @@ def test_long_script_is_cut_to_the_word_budget():
         "retention_beats": [],
         "cta_block": "Subscribe",
     }, 133.5)
-    assert out["word_budget"] == 334
-    assert 317 <= out["word_count"] <= 351
+    # 133.5s at the calibrated 185 wpm (13 Dec 2026) = 412 words.
+    assert out["word_budget"] == 412
+    assert 392 <= out["word_count"] <= 433
     assert out["estimated_duration"] <= 140

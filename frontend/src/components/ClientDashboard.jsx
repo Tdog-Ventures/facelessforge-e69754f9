@@ -75,11 +75,11 @@ function IntakeForm({ onCreated }) {
 function StatusBadge({ status }) {
   const colors = {
     queued: "bg-amber-500/15 text-[var(--ff-warning)]",
-    rendering: "bg-blue-500/15 text-[var(--ff-primary)]",
+    rendering: "bg-amber-500/15 text-[var(--ff-primary)]",
     completed: "bg-emerald-500/15 text-[var(--ff-success)]",
     COMPLETED: "bg-emerald-500/15 text-[var(--ff-success)]",
-    failed: "bg-red-500/15 text-[var(--ff-error)]",
-    FAILED: "bg-red-500/15 text-[var(--ff-error)]",
+    failed: "bg-rose-500/15 text-[var(--ff-error)]",
+    FAILED: "bg-rose-500/15 text-[var(--ff-error)]",
   };
   const cls = colors[status] || "bg-[var(--ff-surface-2)] text-[var(--ff-text-muted)]";
   return <span className={`text-xs px-2 py-1 rounded ${cls}`}>{status || "unknown"}</span>;

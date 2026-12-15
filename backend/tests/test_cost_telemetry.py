@@ -9,7 +9,7 @@ from app import cost_telemetry
 def test_price_call_with_tokens():
     usd, estimated = cost_telemetry.price_call_usd(1_000_000, 1_000_000)
     assert estimated is False
-    assert usd == pytest.approx(0.30 + 2.50)
+    assert usd == pytest.approx(0.75 + 3.72)  # billed rates, Google billing 13 Dec 2026
 
 
 def test_price_call_missing_usage_is_estimated():
@@ -52,7 +52,7 @@ async def test_record_and_receipt(monkeypatch):
     assert doc is not None
     assert doc["project_id"] == "proj-1"
     assert doc["estimated"] is False
-    assert doc["cost_usd"] == pytest.approx(1000 / 1e6 * 0.30 + 50 / 1e6 * 2.50, abs=1e-9)
+    assert doc["cost_usd"] == pytest.approx(1000 / 1e6 * 0.75 + 50 / 1e6 * 3.72, abs=1e-9)
     receipt = await cost_telemetry.build_receipt("proj-1")
     assert receipt["total_calls"] == 1
     assert receipt["total_cost_usd"] == pytest.approx(doc["cost_usd"], abs=1e-9)

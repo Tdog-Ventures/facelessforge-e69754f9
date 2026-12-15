@@ -53,9 +53,25 @@ VOICE_CHOICES = [
     {"id": "warm-friendly-female", "label": "Warm & friendly — female", "voice_id": "hpp4J3VqNfWAUOO0d1Us", "description": "Professional, bright and warm. Approachable and human — good for explainers people trust.", "pairs_with": ["warm-narrative", "calm-authoritative"]},
     {"id": "bright-energetic-female", "label": "Bright & energetic — female", "voice_id": "cgSgspJ2msm6clMCkdW9", "description": "Playful, bright and warm with pace. Keeps short videos moving and upbeat.", "pairs_with": ["energetic", "curious-expert"]},
     {"id": "clear-confident-female", "label": "Clear & confident — female", "voice_id": "EXAVITQu4vr4xnSDxMaL", "description": "Mature, reassuring and confident. Clear diction that carries facts without sounding cold.", "pairs_with": ["calm-authoritative", "curious-expert"]},
-    {"id": "aussie-warm-female", "label": "Aussie & warm — female", "voice_id": "45QK5CxiD3FlRfGSmrSb", "description": "Australian female, middle-aged and warm. Local and relatable for Australian audiences.", "pairs_with": ["warm-narrative", "energetic"]},
-    {"id": "troy-clone", "label": "Your voice — Troy clone", "voice_id": TDOG2_VOICE_ID, "description": "Troy's approved voice clone (Tdog 2). Use when the video should sound like Troy himself.", "pairs_with": ["calm-authoritative", "warm-narrative", "energetic", "curious-expert", "cinematic", "mysterious"]},
+    {"id": "aussie-warm-female", "label": "Adwewin Bling — Aussie & warm female", "voice_id": "45QK5CxiD3FlRfGSmrSb", "description": "Adwewin Bling — a generated Australian female voice, warm and middle-aged. Local and relatable for Australian audiences.", "pairs_with": ["warm-narrative", "energetic"]},
+    {"id": "avago-bling", "label": "Avago Bling — Aussie male", "voice_id": "LMccyvLB3eNj1UYveh6q", "description": "Avago Bling — a generated Australian male voice. Energetic, local and expressive.", "pairs_with": ["energetic", "curious-expert", "warm-narrative", "calm-authoritative"]},
 ]
+# Personal voice clones are per-user (BYOK): the picker entry is built from
+# the signed-in user's own clone, never a hardcoded account voice. The legacy
+# "troy-clone" id still resolves for projects created before this change.
+PERSONAL_CLONE_CHOICE_ID = "personal-clone"
+LEGACY_CLONE_CHOICE_ID = "troy-clone"
+
+
+def personal_clone_choice(voice_id: str) -> dict:
+    return {
+        "id": PERSONAL_CLONE_CHOICE_ID,
+        "label": "Your voice — personal clone",
+        "voice_id": voice_id,
+        "description": "Your own cloned voice — use when the video should sound like you. Runs on your ElevenLabs account.",
+        "pairs_with": ["calm-authoritative", "warm-narrative", "energetic", "curious-expert", "cinematic", "mysterious"],
+        "personal_clone": True,
+    }
 VOICE_CHOICE_BY_ID = {c["id"]: c for c in VOICE_CHOICES}
 LEGACY_VOICE_STYLE_TO_CHOICE = {
     "neutral male narrator": "aussie-expressive-male",
@@ -83,6 +99,8 @@ def resolve_voice_choice(value):
     """Return (elevenlabs_voice_id, choice_id) for a choice id, legacy label or raw voice id."""
     if value:
         v = str(value).strip()
+        if v == LEGACY_CLONE_CHOICE_ID:
+            return TDOG2_VOICE_ID, v
         if v in VOICE_CHOICE_BY_ID:
             return VOICE_CHOICE_BY_ID[v]["voice_id"], v
         legacy = LEGACY_VOICE_STYLE_TO_CHOICE.get(v.lower())
@@ -96,6 +114,72 @@ def voice_settings_for(tone=None, voice_style=None):
         return dict(TONE_VOICE_SETTINGS[str(tone).strip().lower()])
     key = _style_key_for(voice_style, tone)
     return dict(VOICE_STYLE_MAP.get(key, VOICE_STYLE_MAP["narrator"]))
+
+def _choices_with_clone(user_clone_voice_id: str | None = None) -> list:
+    choices = [dict(c) for c in VOICE_CHOICES]
+    if user_clone_voice_id:
+        choices.append(personal_clone_choice(user_clone_voice_id))
+    return choices
+
+
+ELEVENLABS_AFFILIATE_URL_DEFAULT = "https://try.elevenlabs.io/xxsv7adtmcgq"
+
+
+def elevenlabs_affiliate_url() -> str:
+    return (os.environ.get("ELEVENLABS_AFFILIATE_URL") or "").strip() or ELEVENLABS_AFFILIATE_URL_DEFAULT
+
+
+async def test_elevenlabs_key(api_key: str) -> dict:
+    """Prove a user's ElevenLabs key works. Never logs the key."""
+    key = (api_key or "").strip()
+    if not key:
+        return {"ok": False, "message": "No ElevenLabs key saved yet."}
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.get(f"{ELEVENLABS_BASE_URL}/voices", headers={"xi-api-key": key})
+        if resp.status_code == 200:
+            voices = (resp.json() or {}).get("voices") or []
+            return {"ok": True, "message": f"Works — your ElevenLabs key answered ({len(voices)} voices in your account).", "voice_count": len(voices)}
+        if resp.status_code in (401, 403):
+            return {"ok": False, "message": "ElevenLabs rejected that key. Check it was copied in full and has not been deleted."}
+        return {"ok": False, "message": f"ElevenLabs answered with an error ({resp.status_code}). Try again in a minute."}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "message": f"Could not reach ElevenLabs ({type(exc).__name__})."}
+
+
+async def create_voice_clone(api_key: str, name: str, sample: bytes, filename: str) -> dict:
+    """Instant Voice Cloning in the caller's own ElevenLabs account."""
+    key = (api_key or "").strip()
+    if not key:
+        raise ValueError("Add your ElevenLabs API key first.")
+    files = {"files": (filename or "voice-sample.mp3", sample, "application/octet-stream")}
+    data = {"name": (name or "My FacelessForge voice")[:80], "description": "Personal voice clone created with FacelessForge."}
+    async with httpx.AsyncClient(timeout=180.0) as client:
+        resp = await client.post(f"{ELEVENLABS_BASE_URL}/voices/add", headers={"xi-api-key": key}, data=data, files=files)
+    if resp.status_code in (401, 403):
+        raise ValueError("Your ElevenLabs key cannot create voices. In ElevenLabs, edit your key and turn on Voices Write, then try again. Cloning also needs a paid ElevenLabs plan (Starter or above).")
+    if resp.status_code == 422:
+        raise ValueError("ElevenLabs could not use that sample. Use 1–5 minutes of clear speech in a quiet room (mp3, wav or m4a).")
+    if resp.status_code >= 400:
+        raise ValueError(f"ElevenLabs could not create the clone (error {resp.status_code}). Your sample was not stored by FacelessForge.")
+    body = resp.json() or {}
+    voice_id = body.get("voice_id")
+    if not voice_id:
+        raise ValueError("ElevenLabs did not return a voice. Try again.")
+    return {"voice_id": voice_id, "name": data["name"]}
+
+
+async def delete_voice_clone(api_key: str, voice_id: str) -> bool:
+    key = (api_key or "").strip()
+    if not key or not voice_id:
+        return False
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.delete(f"{ELEVENLABS_BASE_URL}/voices/{voice_id}", headers={"xi-api-key": key})
+        return resp.status_code in (200, 204, 404)
+    except Exception:  # noqa: BLE001
+        return False
+
 
 MAX_CHARS_PER_CHUNK = 4500
 ELEVENLABS_BASE_URL = "https://api.elevenlabs.io/v1"
@@ -236,15 +320,15 @@ def _use_mock() -> bool:
     flag = os.environ.get("USE_MOCK_TTS", "false").strip().lower() in ("1", "true", "yes")
     return flag
 def is_mock_mode() -> bool: return _use_mock()
-def provider_info() -> dict:
+def provider_info(user_clone_voice_id: str | None = None) -> dict:
     try:
         mock = _use_mock()
         if _tts_provider() == "kokoro" and not mock:
-            return {"mock": False, "configured": True, "provider": "kokoro", "model": "Kokoro-82M", "voice_id": f"kokoro-{_kokoro_voice()}", "voices": SUPPORTED_STYLES, "styles": [{"id": k, "label": k.title()} for k in VOICE_STYLE_MAP.keys()], "voice_presets": list(VOICE_MAP.keys()), "display_voices": VOICE_CHOICES, "voice_choices": VOICE_CHOICES, "tone_voice_settings": TONE_VOICE_SETTINGS, "voice_map": VOICE_MAP, "style_map": VOICE_STYLE_MAP, "default_voice": os.environ.get("DEFAULT_VOICE", "NEUTRAL_MALE_NARRATOR"), "default_voice_style": os.environ.get("DEFAULT_VOICE_STYLE", "narrator"), "cloned_voice_id": DEFAULT_CLONED_ID}
-        return {"mock": mock, "configured": mock or bool(_elevenlabs_key()), "provider": "mock" if mock else "elevenlabs", "model": "mock" if mock else "eleven_multilingual_v2", "voice_id": _voice_id(), "voices": SUPPORTED_STYLES, "styles": [{"id": k, "label": k.title()} for k in VOICE_STYLE_MAP.keys()], "voice_presets": list(VOICE_MAP.keys()), "display_voices": VOICE_CHOICES, "voice_choices": VOICE_CHOICES, "tone_voice_settings": TONE_VOICE_SETTINGS, "voice_map": VOICE_MAP, "style_map": VOICE_STYLE_MAP, "default_voice": os.environ.get("DEFAULT_VOICE", "NEUTRAL_MALE_NARRATOR"), "default_voice_style": os.environ.get("DEFAULT_VOICE_STYLE", "narrator"), "cloned_voice_id": DEFAULT_CLONED_ID}
+            return {"mock": False, "configured": True, "provider": "kokoro", "model": "Kokoro-82M", "voice_id": f"kokoro-{_kokoro_voice()}", "voices": SUPPORTED_STYLES, "styles": [{"id": k, "label": k.title()} for k in VOICE_STYLE_MAP.keys()], "voice_presets": list(VOICE_MAP.keys()), "display_voices": _choices_with_clone(user_clone_voice_id), "voice_choices": _choices_with_clone(user_clone_voice_id), "tone_voice_settings": TONE_VOICE_SETTINGS, "voice_map": VOICE_MAP, "style_map": VOICE_STYLE_MAP, "default_voice": os.environ.get("DEFAULT_VOICE", "NEUTRAL_MALE_NARRATOR"), "default_voice_style": os.environ.get("DEFAULT_VOICE_STYLE", "narrator"), "cloned_voice_id": DEFAULT_CLONED_ID}
+        return {"mock": mock, "configured": mock or bool(_elevenlabs_key()), "provider": "mock" if mock else "elevenlabs", "model": "mock" if mock else "eleven_multilingual_v2", "voice_id": _voice_id(), "voices": SUPPORTED_STYLES, "styles": [{"id": k, "label": k.title()} for k in VOICE_STYLE_MAP.keys()], "voice_presets": list(VOICE_MAP.keys()), "display_voices": _choices_with_clone(user_clone_voice_id), "voice_choices": _choices_with_clone(user_clone_voice_id), "tone_voice_settings": TONE_VOICE_SETTINGS, "voice_map": VOICE_MAP, "style_map": VOICE_STYLE_MAP, "default_voice": os.environ.get("DEFAULT_VOICE", "NEUTRAL_MALE_NARRATOR"), "default_voice_style": os.environ.get("DEFAULT_VOICE_STYLE", "narrator"), "cloned_voice_id": DEFAULT_CLONED_ID}
     except Exception as e:
         logger.exception(f"provider_info error: {e}")
-        return {"mock": False, "configured": bool(_elevenlabs_key()), "provider": "elevenlabs", "model": "eleven_multilingual_v2", "voice_id": DEFAULT_CLONED_ID, "voices": SUPPORTED_STYLES, "voice_presets": list(VOICE_MAP.keys()), "display_voices": VOICE_CHOICES, "voice_choices": VOICE_CHOICES, "tone_voice_settings": TONE_VOICE_SETTINGS, "voice_map": VOICE_MAP}
+        return {"mock": False, "configured": bool(_elevenlabs_key()), "provider": "elevenlabs", "model": "eleven_multilingual_v2", "voice_id": DEFAULT_CLONED_ID, "voices": SUPPORTED_STYLES, "voice_presets": list(VOICE_MAP.keys()), "display_voices": _choices_with_clone(user_clone_voice_id), "voice_choices": _choices_with_clone(user_clone_voice_id), "tone_voice_settings": TONE_VOICE_SETTINGS, "voice_map": VOICE_MAP}
 def _estimate_duration_seconds(text: str) -> int:
     import re as _re; words = len(_re.findall(r"\b\w+\b", text or "")); return max(2, int(round(words / 2.5)))
 def _write_mock_wav(path: Path, duration_s: int) -> None:
@@ -265,8 +349,8 @@ def _split_text(text: str, max_chars: int = MAX_CHARS_PER_CHUNK) -> list[str]:
         else: current = f"{current} {sentence}".strip() if current else sentence
     if current: chunks.append(current.strip())
     return chunks or [text[:max_chars]]
-async def _elevenlabs_tts(text: str, voice_style: str, voice_id: str | None = None, tone: str | None = None) -> bytes:
-    api_key = _elevenlabs_key(); vid = voice_id or _voice_id_for(voice_style); settings_kw = _style_key_for(voice_style, tone); settings = VOICE_STYLE_MAP.get(settings_kw, VOICE_STYLE_MAP["narrator"])
+async def _elevenlabs_tts(text: str, voice_style: str, voice_id: str | None = None, tone: str | None = None, api_key_override: str | None = None) -> bytes:
+    api_key = (api_key_override or '').strip() or _elevenlabs_key(); vid = voice_id or _voice_id_for(voice_style); settings_kw = _style_key_for(voice_style, tone); settings = VOICE_STYLE_MAP.get(settings_kw, VOICE_STYLE_MAP["narrator"])
     settings = voice_settings_for(tone, voice_style)
     chunks = _split_text(text); audio_parts: list[bytes] = []
     async with httpx.AsyncClient(timeout=120.0) as client:
@@ -335,8 +419,8 @@ async def _synthesize_with_kokoro(text: str, voice_style: str, tone: str | None,
     return result
 
 
-async def _synthesize_with_elevenlabs(text: str, voice_style: str, tone: str | None, project_id: str, asset_id: str, scene_id: str | None, name_suffix: str | None, voice_id: str | None = None) -> dict:
-    if not _elevenlabs_key():
+async def _synthesize_with_elevenlabs(text: str, voice_style: str, tone: str | None, project_id: str, asset_id: str, scene_id: str | None, name_suffix: str | None, voice_id: str | None = None, api_key_override: str | None = None) -> dict:
+    if not ((api_key_override or '').strip() or _elevenlabs_key()):
         raise RuntimeError("ElevenLabs is not configured; add a valid ELEVENLABS_API_KEY before generating voiceover.")
     if voice_id:
         voice_id = _guard_voice_id(voice_id)
@@ -347,7 +431,7 @@ async def _synthesize_with_elevenlabs(text: str, voice_style: str, tone: str | N
             voice_id = _guard_voice_id(VOICE_MAP[_low])
     style_key = _style_key_for(voice_style, tone)
     logger.info("[tts] ElevenLabs: voice=%s preset=%s style=%s tone=%s chars=%d", voice_id, voice_style, style_key, tone or "-", len(text))
-    mp3_bytes = await _elevenlabs_tts(text, voice_style, voice_id=voice_id, tone=tone)
+    mp3_bytes = await _elevenlabs_tts(text, voice_style, voice_id=voice_id, tone=tone, api_key_override=api_key_override)
     fname = f"{asset_id}.mp3"
     local_path = STATIC_ROOT / fname
     local_path.write_bytes(mp3_bytes)
@@ -396,7 +480,7 @@ async def _measure_audio_duration(path: Path, timeout: int = 30) -> Optional[flo
     except Exception as exc:  # noqa: BLE001
         logger.warning("[tts] ffprobe measure failed for %s: %s", path.name, exc)
         return None
-async def generate_voiceover(text: str, voice_style: str = "narrator", tone: str | None = None, project_id: str = "", asset_id: str | None = None, scene_id: str | None = None, name_suffix: str | None = None, voice_id: str | None = None) -> dict:
+async def generate_voiceover(text: str, voice_style: str = "narrator", tone: str | None = None, project_id: str = "", asset_id: str | None = None, scene_id: str | None = None, name_suffix: str | None = None, voice_id: str | None = None, api_key_override: str | None = None) -> dict:
     display_text = text  # keep original for logs/display
     text = sanitize_for_tts(text)
     # Normalize for TTS pronunciation only - display/subtitles keep EthinX
@@ -419,7 +503,7 @@ async def generate_voiceover(text: str, voice_style: str = "narrator", tone: str
             logger.warning("[tts] Kokoro primary failed (%s); checking fallback=%s", type(exc).__name__, fallback)
             if fallback == "elevenlabs" and _elevenlabs_key():
                 try:
-                    res = await _synthesize_with_elevenlabs(text, voice_style, tone, project_id, asset_id, scene_id, name_suffix, voice_id=voice_id)
+                    res = await _synthesize_with_elevenlabs(text, voice_style, tone, project_id, asset_id, scene_id, name_suffix, voice_id=voice_id, api_key_override=api_key_override)
                     res["failover_from"] = "kokoro"
                     return res
                 except Exception as fb_exc:
@@ -432,14 +516,14 @@ async def generate_voiceover(text: str, voice_style: str = "narrator", tone: str
     # "ElevenLabs is not configured" error (test_media_providers_fail_closed
     # asserts it). AUD-08's refactor routed the missing-key error through the
     # generic wrapper below, changing the observable error — restored.
-    if not _elevenlabs_key():
+    if not ((api_key_override or '').strip() or _elevenlabs_key()):
         raise RuntimeError(
             "ElevenLabs is not configured; add a valid ELEVENLABS_API_KEY before generating voiceover."
         )
     try:
-        return await _synthesize_with_elevenlabs(text, voice_style, tone, project_id, asset_id, scene_id, name_suffix)
+        return await _synthesize_with_elevenlabs(text, voice_style, tone, project_id, asset_id, scene_id, name_suffix, voice_id=voice_id, api_key_override=api_key_override)
     except Exception as exc:
-        if fallback == "kokoro" and (_is_elevenlabs_quota_or_auth_error(exc) or os.environ.get("KOKORO_TTS_URL")):
+        if fallback == "kokoro" and not (api_key_override or '').strip() and (_is_elevenlabs_quota_or_auth_error(exc) or os.environ.get("KOKORO_TTS_URL")):
             logger.warning("[tts] ElevenLabs failed (%s); failing over to Kokoro sidecar", type(exc).__name__)
             try:
                 res = await _synthesize_with_kokoro(text, voice_style, tone, project_id, asset_id, scene_id, name_suffix)

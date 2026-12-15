@@ -36,16 +36,16 @@ export default function PHPage() {
   }, []);
 
   return (
-    <div className="min-h-screen bg-[var(--ff-input-bg)] text-slate-100">
+    <div className="min-h-screen bg-[var(--ff-input-bg)] text-stone-100">
       <header className="flex items-center justify-between px-8 py-5 border-b border-[rgba(59,130,246,0.15)] bg-[var(--ff-input-bg)]/80 backdrop-blur">
         <Link to="/" className="flex items-center gap-3">
-          <div className="w-8 h-8 flex items-center justify-center bg-blue-600 text-white font-black font-mono text-lg rounded-md">F</div>
+          <div className="w-8 h-8 flex items-center justify-center bg-[#B08D57] text-[#0B0B0A] font-black font-mono text-lg rounded-md">F</div>
           <span className="font-semibold tracking-tight">FacelessForge</span>
           <span className="ml-2 text-[10px] tracking-[0.2em] text-[var(--ff-warning)] uppercase border border-amber-500/30 px-2 py-0.5 rounded-full">Product Hunt</span>
         </Link>
         <div className="flex items-center gap-3">
           <Link to="/login" className="text-sm text-[var(--ff-text-muted)] hover:text-[var(--ff-text)]">Sign in</Link>
-          <Link to="/app/projects/new" data-testid="ph-cta-header" className="bg-blue-600 text-white font-semibold text-sm px-4 py-2 rounded-md hover:bg-blue-500 transition-colors flex items-center gap-2">
+          <Link to="/app/projects/new" data-testid="ph-cta-header" className="bg-[#B08D57] text-[#0B0B0A] font-semibold text-sm px-4 py-2 rounded-md hover:bg-[#D4AF37] transition-colors flex items-center gap-2">
             Try Live Demo <ArrowRight size={14} strokeWidth={2} />
           </Link>
         </div>
@@ -62,7 +62,7 @@ export default function PHPage() {
           FacelessForge turns one prompt into hook, script, scenes, metadata and thumbnails — scored and exportable. No templates, no upsells. Just your idea to draft.
         </p>
         <div className="mt-8 flex items-center justify-center gap-3">
-          <Link to="/app/projects/new" data-testid="ph-cta-hero" className="bg-blue-600 text-white font-semibold text-sm px-6 py-3 rounded-md hover:bg-blue-500 flex items-center gap-2">
+          <Link to="/app/projects/new" data-testid="ph-cta-hero" className="bg-[#B08D57] text-[#0B0B0A] font-semibold text-sm px-6 py-3 rounded-md hover:bg-[#D4AF37] flex items-center gap-2">
             Try Live Demo <ArrowRight size={14} strokeWidth={2} />
           </Link>
           <span className="text-xs text-[var(--ff-text-muted)] flex items-center gap-2"><Clock size={14} /> 15 min workflow</span>
@@ -89,13 +89,13 @@ export default function PHPage() {
               <span className="text-xs font-mono">Loading golden demo…</span>
             </div>
           )}
-          <div className="absolute inset-0 bg-gradient-to-t from-[#0f141f]/60 to-transparent pointer-events-none" />
+          <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0A]/60 to-transparent pointer-events-none" />
           <div className="absolute bottom-6 left-6 right-6 flex items-center justify-between">
             <div className="flex gap-2">
               <span className="bg-amber-500 text-black text-xs px-3 py-1 rounded-full font-mono flex items-center gap-1"><Play size={12} /> PETS FIX YOUR BRAIN</span>
               <span className="bg-[var(--ff-surface)] text-[var(--ff-text)] text-xs px-3 py-1 rounded-full font-mono border border-[rgba(59,130,246,0.15)]">30s · 2 scenes · auto-captions</span>
             </div>
-            <span className="bg-blue-600 text-white text-xs px-3 py-1 rounded-full font-mono">Golden Demo</span>
+            <span className="bg-[#B08D57] text-[#0B0B0A] text-xs px-3 py-1 rounded-full font-mono">Golden Demo</span>
           </div>
         </div>
 

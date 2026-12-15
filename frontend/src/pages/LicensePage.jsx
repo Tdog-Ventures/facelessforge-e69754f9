@@ -3,10 +3,10 @@ import { Link } from "react-router-dom";
 
 export default function LicensePage() {
   return (
-    <div className="min-h-screen bg-[var(--ff-input-bg)] text-slate-100">
+    <div className="min-h-screen bg-[var(--ff-input-bg)] text-stone-100">
       <header className="flex items-center justify-between px-8 py-5 border-b border-[rgba(59,130,246,0.15)] bg-[var(--ff-input-bg)]/80 backdrop-blur">
         <Link to="/" className="flex items-center gap-3">
-          <div className="w-8 h-8 flex items-center justify-center bg-blue-600 text-white font-black font-mono text-lg rounded-md">F</div>
+          <div className="w-8 h-8 flex items-center justify-center bg-[#B08D57] text-[#0B0B0A] font-black font-mono text-lg rounded-md">F</div>
           <span className="font-semibold tracking-tight">FacelessForge</span>
         </Link>
         <Link to="/app" className="text-sm text-[var(--ff-text-muted)] hover:text-[var(--ff-text)]">Open App</Link>
@@ -30,7 +30,7 @@ export default function LicensePage() {
 
         <section className="space-y-3">
           <h2 className="text-lg font-semibold">2. YouTube Data API v3 — auto-publish compliance</h2>
-          <div className="border border-blue-500/20 bg-blue-500/5 rounded-md p-4 text-sm space-y-2">
+          <div className="border border-amber-500/20 bg-amber-500/5 rounded-md p-4 text-sm space-y-2">
             <p>Auto-publish is optional (`AUTO_POST_ENABLED` env, `YOUTUBE_MOCK=false` by default). When you connect at <code>/app/settings</code>, we request OAuth scopes `https://www.googleapis.com/auth/youtube.upload` + `https://www.googleapis.com/auth/youtube` and store `refresh_token` encrypted (`YOUTUBE_ENCRYPTION_KEY`) in Mongo `youtube_tokens`. No other scopes.</p>
             <p><b>Compliance note:</b> You must comply with <a href="https://developers.google.com/youtube/terms/api-services-terms-of-service" target="_blank" rel="noreferrer" className="text-[var(--ff-primary)] hover:underline">YouTube API Services ToS</a>, handle quota (`quotaExceeded` 100 uploads/day, we throttle to 100/hour at `youtube_oauth.py`), and show YouTube attribution where required. You can disconnect anytime via `POST /api/youtube-oauth/disconnect`. Mock mode (`YOUTUBE_MOCK=true` or missing refresh token) still writes `forge_runs` with `is_mock:true` and `yt_mock_*` so billing is not blocked.</p>
             <p>FacelessForge is not affiliated with YouTube. FacelessForge respects <a href="https://www.youtube.com/t/terms" target="_blank" rel="noreferrer" className="text-[var(--ff-primary)] hover:underline">youtube.com/t/terms</a>.</p>

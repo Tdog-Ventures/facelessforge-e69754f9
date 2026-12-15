@@ -23,7 +23,7 @@ from ..auth import (
     hash_password, verify_password,
     create_access_token, create_refresh_token,
     set_auth_cookies, clear_auth_cookies, get_current_user, require_roles,
-    verify_refresh_token,
+    verify_refresh_token, verify_refresh_payload,
 )
 from ..db import get_db
 from ..publishing_access import ensure_operator, require_publishable_render
@@ -255,13 +255,102 @@ def _ensure_project_access(project: dict, user: dict, *, write: bool = False):
 
 # ============================ AUTH ============================
 
+# ---- Auth rate limiting (secfix2) ----
+LOGIN_FAIL_LIMIT_IP_EMAIL = 5      # failed logins per IP+email
+LOGIN_FAIL_LIMIT_EMAIL = 10        # failed logins per email across IPs
+LOGIN_WINDOW_SECONDS = 900         # per 15 minutes
+REGISTER_LIMIT_IP = 10             # registrations per IP
+REGISTER_WINDOW_SECONDS = 3600     # per hour
+# Precomputed dummy hash so unknown-email logins cost the same bcrypt work
+# as real ones (no timing side-channel for account enumeration).
+_DUMMY_PASSWORD_HASH = hash_password("dummy-" + uuid.uuid4().hex)
+
+
+def _client_ip(request: Request) -> str:
+    # CF-Connecting-IP is the true client IP and is trustworthy here: the
+    # origin firewall only accepts Cloudflare ranges (C2 fix), so the header
+    # cannot be spoofed by a direct-to-origin request. XFF first-hop varies
+    # through proxies and made per-IP counting flaky.
+    cf_ip = request.headers.get("cf-connecting-ip", "").strip()
+    if cf_ip:
+        raw = cf_ip
+    else:
+        fwd = request.headers.get("x-forwarded-for", "")
+        raw = (fwd.split(",")[0].strip() if fwd else "") or (request.client.host if request.client else "unknown")
+    # IPv6 clients rotate addresses inside their /64 (privacy extensions,
+    # rotating egress) — key rate limits on the /64, per OWASP guidance.
+    try:
+        import ipaddress
+        addr = ipaddress.ip_address(raw)
+        if isinstance(addr, ipaddress.IPv6Address):
+            return str(ipaddress.ip_network(f"{raw}/64", strict=False).network_address)
+    except ValueError:
+        pass
+    return raw
+
+
+async def _login_rate_limited(db, ip: str, email: str) -> bool:
+    window_start = _now() - timedelta(seconds=LOGIN_WINDOW_SECONDS)
+    ip_email_fails = await db.login_attempts.count_documents({
+        "identifier": f"{ip}:{email}", "kind": "login", "success": False,
+        "created_at": {"$gte": window_start},
+    })
+    if ip_email_fails >= LOGIN_FAIL_LIMIT_IP_EMAIL:
+        return True
+    email_fails = await db.login_attempts.count_documents({
+        "email": email, "kind": "login", "success": False,
+        "created_at": {"$gte": window_start},
+    })
+    return email_fails >= LOGIN_FAIL_LIMIT_EMAIL
+
+
+async def _record_login_attempt(db, ip: str, email: str, success: bool) -> None:
+    identifier = f"{ip}:{email}"
+    if success:
+        await db.login_attempts.delete_many({"identifier": identifier, "kind": "login", "success": False})
+    await db.login_attempts.insert_one({
+        "identifier": identifier, "email": email, "ip": ip,
+        "kind": "login", "success": success, "created_at": _now(),
+    })
+
+
+async def _register_rate_limited(db, ip: str) -> bool:
+    window_start = _now() - timedelta(seconds=REGISTER_WINDOW_SECONDS)
+    count = await db.login_attempts.count_documents({
+        "ip": ip, "kind": "register", "created_at": {"$gte": window_start},
+    })
+    return count >= REGISTER_LIMIT_IP
+
+
+def _too_many_attempts() -> HTTPException:
+    return HTTPException(
+        status_code=429,
+        detail="Too many attempts. Wait a few minutes and try again.",
+        headers={"Retry-After": str(LOGIN_WINDOW_SECONDS)},
+    )
+
+
 @router.post("/auth/register")
 async def register(body: RegisterRequest, response: Response, request: Request):
     db = get_db()
     email = body.email.lower()
+    ip = _client_ip(request)
+    if await _register_rate_limited(db, ip):
+        raise _too_many_attempts()
+    await db.login_attempts.insert_one({
+        "identifier": f"{ip}:{email}", "email": email, "ip": ip,
+        "kind": "register", "success": True, "created_at": _now(),
+    })
     existing = await db.users.find_one({"email": email})
     if existing:
-        raise HTTPException(status_code=400, detail="Email already registered")
+        # Uniform response (secfix2): never reveal that the email is taken.
+        # Hash anyway so timing matches the create path; no cookies, no write.
+        hash_password(body.password)
+        return _ser({
+            "id": str(uuid.uuid4()), "name": body.name, "email": email,
+            "role": body.role, "created_at": _now(), "updated_at": _now(),
+            "password_hash": None,
+        })
     user_id = str(uuid.uuid4())
     user_doc = {
         "id": user_id,
@@ -269,12 +358,13 @@ async def register(body: RegisterRequest, response: Response, request: Request):
         "email": email,
         "role": body.role,
         "password_hash": hash_password(body.password),
+        "token_version": 0,
         "created_at": _now(),
         "updated_at": _now(),
     }
     await db.users.insert_one(user_doc)
-    access = create_access_token(user_id, email, body.role)
-    refresh = create_refresh_token(user_id)
+    access = create_access_token(user_id, email, body.role, 0)
+    refresh = create_refresh_token(user_id, 0)
     set_auth_cookies(response, access, refresh, request)
     return _ser({**user_doc, "password_hash": None})
 
@@ -283,11 +373,21 @@ async def register(body: RegisterRequest, response: Response, request: Request):
 async def login(body: LoginRequest, response: Response, request: Request):
     db = get_db()
     email = body.email.lower()
+    ip = _client_ip(request)
+    if await _login_rate_limited(db, ip, email):
+        raise _too_many_attempts()
     user = await db.users.find_one({"email": email})
-    if not user or not verify_password(body.password, user.get("password_hash", "")):
+    if not user:
+        verify_password(body.password, _DUMMY_PASSWORD_HASH)  # timing equalisation
+        await _record_login_attempt(db, ip, email, False)
         raise HTTPException(status_code=401, detail="Invalid email or password")
-    access = create_access_token(user["id"], email, user["role"])
-    refresh = create_refresh_token(user["id"])
+    if not verify_password(body.password, user.get("password_hash", "")):
+        await _record_login_attempt(db, ip, email, False)
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    await _record_login_attempt(db, ip, email, True)
+    tv = int(user.get("token_version", 0) or 0)
+    access = create_access_token(user["id"], email, user["role"], tv)
+    refresh = create_refresh_token(user["id"], tv)
     set_auth_cookies(response, access, refresh, request)
     out = dict(user); out.pop("password_hash", None)
     return _ser(out)
@@ -300,24 +400,59 @@ async def refresh_session(response: Response, request: Request):
     Access tokens live 24h; without this, a long session (e.g. waiting on
     auto-attach) died mid-work with 401 and no recovery short of re-login.
     """
-    user_id = verify_refresh_token(request.cookies.get("refresh_token"))
-    if not user_id:
+    payload = verify_refresh_payload(request.cookies.get("refresh_token"))
+    if not payload:
         raise HTTPException(status_code=401, detail="Session expired. Sign in again.")
     db = get_db()
-    user = await db.users.find_one({"id": user_id})
+    jti = payload.get("jti")
+    if jti and await db.revoked_refresh_tokens.find_one({"jti": jti}):
+        raise HTTPException(status_code=401, detail="Session expired. Sign in again.")
+    user = await db.users.find_one({"id": payload["sub"]})
     if not user:
         raise HTTPException(status_code=401, detail="Session expired. Sign in again.")
-    access = create_access_token(user["id"], user["email"], user["role"])
-    refresh = create_refresh_token(user["id"])
+    tv = int(user.get("token_version", 0) or 0)
+    if int(payload.get("tv", 0) or 0) != tv:
+        raise HTTPException(status_code=401, detail="Session expired. Sign in again.")
+    # Rotate: the presented refresh token is single-use from now on.
+    if jti:
+        await db.revoked_refresh_tokens.insert_one({
+            "jti": jti, "user_id": user["id"],
+            "expires_at": datetime.fromtimestamp(payload["exp"], tz=timezone.utc),
+            "created_at": _now(),
+        })
+    access = create_access_token(user["id"], user["email"], user["role"], tv)
+    refresh = create_refresh_token(user["id"], tv)
     set_auth_cookies(response, access, refresh, request)
     out = dict(user); out.pop("password_hash", None)
     return _ser(out)
 
 
 @router.post("/auth/logout")
-async def logout(response: Response, _user=Depends(get_current_user)):
+async def logout(response: Response, request: Request, _user=Depends(get_current_user)):
+    # Revoke the presented refresh token so a stolen copy dies with logout.
+    payload = verify_refresh_payload(request.cookies.get("refresh_token"))
+    if payload and payload.get("jti"):
+        db = get_db()
+        await db.revoked_refresh_tokens.update_one(
+            {"jti": payload["jti"]},
+            {"$setOnInsert": {
+                "jti": payload["jti"], "user_id": _user["id"],
+                "expires_at": datetime.fromtimestamp(payload["exp"], tz=timezone.utc),
+                "created_at": _now(),
+            }},
+            upsert=True,
+        )
     clear_auth_cookies(response)
     return {"ok": True}
+
+
+@router.post("/auth/sign-out-everywhere")
+async def sign_out_everywhere(response: Response, user=Depends(get_current_user)):
+    """Revoke every session for this account (bumps token_version)."""
+    db = get_db()
+    await db.users.update_one({"id": user["id"]}, {"$inc": {"token_version": 1}})
+    clear_auth_cookies(response)
+    return {"ok": True, "message": "Signed out on all devices. Sign in again to continue."}
 
 
 @router.get("/auth/me")
@@ -430,7 +565,8 @@ async def reset_password(body: ResetPasswordRequest):
     new_hash = hash_password(body.new_password)
     await db.users.update_one(
         {"id": user["id"]},
-        {"$set": {"password_hash": new_hash, "updated_at": now}},
+        {"$set": {"password_hash": new_hash, "updated_at": now},
+         "$inc": {"token_version": 1}},
     )
     await db.password_reset_tokens.update_one(
         {"token": body.token},
@@ -2073,7 +2209,18 @@ async def attach_scene_asset(project_id: str, scene_id: str, body: StockAttachRe
         "duration": body.duration,
         "tags": body.tags or [],
         "query": body.query,
+        "license": body.license,
+        "license_url": body.license_url,
     }
+    # Archive licences are re-verified against the source API: a client
+    # value is a claim, not evidence. The guardrail in select_footage_
+    # candidates still rejects anything not on the allowlist.
+    if str(body.source or "") in ("wikimedia_commons", "internet_archive"):
+        from ..stock import resolve_archive_license
+
+        resolved = await resolve_archive_license(str(body.source), str(body.external_id))
+        if resolved:
+            candidate["license"], candidate["license_url"] = resolved
     inspection_scene = {
         **scene,
         "_target_aspect": project.get("aspect_ratio") or "9:16",
@@ -2123,6 +2270,11 @@ async def attach_scene_asset(project_id: str, scene_id: str, body: StockAttachRe
             "height": verified_candidate.get("height"),
             "duration": body.duration,
             "probed_duration": verified_candidate.get("probed_duration"),
+            # The evidence fingerprint binds the crop repair and the
+            # render centres Ken Burns on subject_center: dropping them
+            # here made manual attaches fail the render gate as stale.
+            "crop": verified_candidate.get("crop"),
+            "subject_center": verified_candidate.get("subject_center"),
             "file_size": verified_candidate.get("file_size"),
             "visual_relevance": verified_candidate.get("visual_relevance"),
             "relevance_score": verified_candidate.get("relevance_score"),
@@ -2132,6 +2284,8 @@ async def attach_scene_asset(project_id: str, scene_id: str, body: StockAttachRe
             "inspected_timestamps": verified_candidate.get("inspected_timestamps"),
             "tags": body.tags or [],
             "query": body.query,
+            "license": verified_candidate.get("license") or body.license,
+            "license_url": verified_candidate.get("license_url") or body.license_url,
             "status": "attached",
             "created_at": _now(),
             "updated_at": _now(),
@@ -3530,6 +3684,15 @@ async def _run_auto_attach_safe(db, lease, project_id: str, project: dict, body:
     logger = logging.getLogger("facelessforge.routes")
     op_budget = api_limits.OperationBudget()
     budget_token = api_limits.bind_budget(op_budget)
+    # Spend brake + preflight (Troy, 14 Dec 2026): a fresh run budget
+    # starts here; provider balances are recorded before any judging.
+    api_limits.begin_run(project_id)
+    try:
+        from .. import spend_guard as _sg_attach
+
+        op_budget.preflight = await _sg_attach.preflight_balances()  # type: ignore[attr-defined]
+    except Exception:
+        op_budget.preflight = None  # type: ignore[attr-defined]
     try:
         project = await db.projects.find_one({"id": project_id}, {"_id": 0})
         script = await db.scripts.find_one({"project_id": project_id}, {"_id": 0})
@@ -3799,7 +3962,19 @@ async def _auto_attach_under_lease(db, lease, project_id: str, project: dict, bo
             query_override = None
             if overrides:
                 query_override = overrides[0]
-                scene_for_search = {**scene, "search_terms": overrides, "visual_direction": overrides[0]}
+                # Persist the override onto the scene document BEFORE
+                # attaching: relevance evidence is fingerprinted against
+                # the scene, and the render gate recomputes that
+                # fingerprint from the persisted scene. Stamping against
+                # an in-memory modified copy made legitimately attached
+                # footage read as stale at render time.
+                await db.scenes.update_one(
+                    {"id": scene_id, "project_id": project_id},
+                    {"$set": {"search_terms": overrides, "visual_direction": overrides[0],
+                              "updated_at": _now()}},
+                )
+                scene = {**scene, "search_terms": overrides, "visual_direction": overrides[0]}
+                scene_for_search = scene
             try:
                 outcome = await _attach_scene_stock(
                     db, lease=lease, project=project, scene=scene_for_search, replace_existing=body.replace_existing, user=user,
@@ -3868,7 +4043,13 @@ async def _auto_attach_under_lease(db, lease, project_id: str, project: dict, bo
             )
             try:
                 from .. import cost_telemetry as _ct
-                await _ct.build_receipt(project_id, op_id=op_id, judge_budget=_judge_budget)
+                _budget_for_receipt = api_limits.current_budget()
+                _preflight = getattr(_budget_for_receipt, "preflight", None)
+                if _judge_budget is not None and _preflight is not None:
+                    _judge_budget["preflight"] = _preflight
+                await _ct.build_receipt(
+                    project_id, op_id=op_id, judge_budget=_judge_budget,
+                    preflight=_preflight)
             except Exception:
                 pass
         import logging as _logging
@@ -4336,9 +4517,9 @@ async def generate_full_voiceover(
 
     asset_id = str(uuid.uuid4())
     script_source = (script.get("source") or "ai_generated").lower()
-    narration_budget = float(project.get("target_duration") or 30) - (
-        0.0 if project.get("production_mode") == "commercial_ad" else 2.5
-    )
+    from ..timing import TimingContract as _TimingContract
+    narration_budget = float(project.get("target_duration") or 30) - float(
+        _TimingContract.from_project(project).intro_seconds)  # Pride2/Astra#1: intro is 0s
     fit = project.get("voice_fit") or {}
     script_version = f"{script.get('id')}:{script.get('updated_at')}"
     # Idempotent retries: a valid selected take is reused, never re-charged.

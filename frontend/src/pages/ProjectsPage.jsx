@@ -40,7 +40,7 @@ export default function ProjectsPage() {
           <Link
             to="/app/projects/new"
             data-testid="projects-create"
-            className="flex items-center gap-2 text-xs font-semibold bg-[#00E5FF] text-black px-3 py-2 rounded-sm hover:bg-[#33EFFF] transition-colors"
+            className="flex items-center gap-2 text-xs font-semibold bg-[#B08D57] text-black px-3 py-2 rounded-sm hover:bg-[#D4AF37] transition-colors"
           >
             <Plus size={14} strokeWidth={2} /> New
           </Link>
@@ -79,7 +79,7 @@ export default function ProjectsPage() {
             <p className="text-sm text-[var(--ff-text-muted)] mb-4">No projects match your filter.</p>
             <Link
               to="/app/projects/new"
-              className="inline-flex items-center gap-2 bg-[#00E5FF] text-black px-4 py-2 text-sm font-semibold rounded-sm"
+              className="inline-flex items-center gap-2 bg-[#B08D57] text-black px-4 py-2 text-sm font-semibold rounded-sm"
             >
               <Plus size={14} strokeWidth={2} /> Create new project
             </Link>

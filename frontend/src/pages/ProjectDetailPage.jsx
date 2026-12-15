@@ -8,6 +8,7 @@ import TopBar from "../components/TopBar";
 import StatusBadge from "../components/StatusBadge";
 import QualityScore from "../components/QualityScore";
 import ScriptPanel from "../components/ScriptPanel";
+import DurationEditor from "../components/DurationEditor";
 import ScenePlanner from "../components/ScenePlanner";
 import MetadataPanel from "../components/MetadataPanel";
 import ThumbnailPanel from "../components/ThumbnailPanel";
@@ -157,7 +158,7 @@ export default function ProjectDetailPage() {
                 data-testid="delete-project-btn"
                 onClick={remove}
                 disabled={deleting}
-                className="flex items-center gap-1.5 text-xs text-[var(--ff-error)] hover:bg-[#FF3366]/10 border border-[#FF3366]/20 px-2 py-1.5 rounded-sm transition-colors disabled:opacity-50"
+                className="flex items-center gap-1.5 text-xs text-[var(--ff-error)] hover:bg-[#F46E7A]/10 border border-[#F46E7A]/20 px-2 py-1.5 rounded-sm transition-colors disabled:opacity-50"
               >
                 {deleting ? <Loader2 size={12} className="animate-spin" /> : <Trash2 size={12} />}
                 Delete
@@ -173,9 +174,24 @@ export default function ProjectDetailPage() {
           <div className="lg:col-span-2 border border-[rgba(59,130,246,0.15)] bg-[var(--ff-surface)] p-6 rounded-sm space-y-4">
             <div className="flex items-center gap-3">
               <StatusBadge status={project.status} />
-              <span className="font-mono text-[10px] text-[var(--ff-text-dim)] uppercase tracking-widest">
-                Target · {formatDuration(project.target_duration)}
-              </span>
+              <DurationEditor
+                projectId={project.id}
+                targetDuration={project.target_duration}
+                narrationSeconds={project.narration_seconds ?? timing?.narration_seconds}
+                canEdit={canEdit}
+                hasScript={!!script}
+                onSaved={(data) => (data?.project ? setView(data) : fetchView())}
+                onRegenerate={async () => {
+                  try {
+                    await api.post(`/projects/${project.id}/generate-script`);
+                    toast.success("Script regenerated for the new duration");
+                  } catch (err) {
+                    toast.error("Regeneration failed", { description: formatApiError(err.response?.data?.detail) || err.message });
+                  } finally {
+                    fetchView();
+                  }
+                }}
+              />
               <span className="font-mono text-[10px] text-[var(--ff-text-dim)] uppercase tracking-widest">
                 Est. cost · {formatCurrency(project.estimated_cost)}
               </span>
@@ -192,7 +208,7 @@ export default function ProjectDetailPage() {
               ].map(([k, v, tip]) => (
                 <div key={k} className="relative group">
                   <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-muted)] mb-1 flex items-center gap-1">{k}
-                    {tip && <span className="inline-flex w-3 h-3 rounded-full bg-blue-500/20 border border-blue-400/40 text-[var(--ff-primary)] text-[8px] items-center justify-center">ⓘ</span>}
+                    {tip && <span className="inline-flex w-3 h-3 rounded-full bg-amber-500/20 border border-amber-400/40 text-[var(--ff-primary)] text-[8px] items-center justify-center">ⓘ</span>}
                   </div>
                   {tip && <span className="hidden group-hover:block absolute left-0 bottom-full mb-1 bg-[var(--ff-surface-2)] text-xs text-[var(--ff-text)] px-2 py-1 rounded shadow z-10 whitespace-nowrap">{tip}</span>}
                   <div className="text-sm text-[var(--ff-text)] truncate">{v}</div>
@@ -221,7 +237,7 @@ export default function ProjectDetailPage() {
               <a
                 data-testid="export-package-zip-top"
                 href={`${API}/projects/${project.id}/export/package.zip`}
-                className="flex-1 flex items-center justify-center gap-1.5 bg-[#00E5FF] text-black text-xs font-semibold font-mono uppercase tracking-widest px-2 py-2 rounded-sm hover:bg-[#33EFFF] transition-colors"
+                className="flex-1 flex items-center justify-center gap-1.5 bg-[#B08D57] text-black text-xs font-semibold font-mono uppercase tracking-widest px-2 py-2 rounded-sm hover:bg-[#D4AF37] transition-colors"
               >
                 <Download size={12} /> ZIP
               </a>
@@ -282,7 +298,7 @@ export default function ProjectDetailPage() {
                 />
               </div>
               {String(render_job?.status || "").toLowerCase() === "completed" && (render_job.output_storage_key || render_job.output_url) && (
-                <div data-testid="overview-final-video" className="border border-[#00FF66]/30 bg-[#00FF66]/5 rounded-sm p-4 space-y-3">
+                <div data-testid="overview-final-video" className="border border-[#10B981]/30 bg-[#10B981]/5 rounded-sm p-4 space-y-3">
                   <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-success)]">
                     {render_job.ready_for_delivery === true ? "Final video · ready" : "Private preview · QA pending"}
                   </div>
@@ -305,7 +321,7 @@ export default function ProjectDetailPage() {
             </div>
           )}
           {tab === "script" && (
-            <ScriptPanel projectId={project.id} script={script} canEdit={canEdit} onChange={setView} />
+            <ScriptPanel projectId={project.id} project={project} script={script} canEdit={canEdit} onChange={setView} />
           )}
           {tab === "scenes" && (
             <ScenePlanner projectId={project.id} project={project} scenes={scenes} canEdit={canEdit} onChange={setView} hasScript={!!script} attachedAssets={assets} />

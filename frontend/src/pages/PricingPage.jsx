@@ -7,6 +7,7 @@ import { createDodoCheckout, DODO_PRODUCT_IDS } from "../lib/dodo";
 import { api, BACKEND_URL, formatApiError } from "../lib/api";
 import AppShell from "../components/AppShell";
 import TopBar from "../components/TopBar";
+import InfoTip, { USD_TIP, VOICE_COST_LINE, AFFILIATE_DISCLOSURE } from "../components/InfoTip";
 
 const FALLBACK_PLANS = [
   {
@@ -15,10 +16,10 @@ const FALLBACK_PLANS = [
     priceMonthly: "$29",
     priceYearly: "$290",
     credits: 150,
-    desc: "150 credits, 10 clips/30s scene, 3s each",
+    desc: "150 credits, 10-second scenes, 3+ clips each",
     icon: Zap,
     product_id: DODO_PRODUCT_IDS.basic,
-    features: ["150 credits / mo", "10 clips per 30s scene", "3s each asset", "7d trial · monthly/yearly"],
+    features: ["150 credits / mo", "10-second scenes, 3+ clips each", "7d trial · monthly/yearly"],
   },
   {
     key: "pro",
@@ -130,7 +131,7 @@ export default function PricingPage() {
             <button
               data-testid="billing-toggle"
               onClick={() => setYearly(!yearly)}
-              className={`w-12 h-6 rounded-full p-1 transition-colors ${yearly ? "bg-[#00E5FF]" : "bg-[var(--ff-track)]"}`}
+              className={`w-12 h-6 rounded-full p-1 transition-colors ${yearly ? "bg-[#B08D57]" : "bg-[var(--ff-track)]"}`}
             >
               <div className={`w-4 h-4 bg-white rounded-full transition-transform ${yearly ? "translate-x-6" : ""}`} />
             </button>
@@ -153,7 +154,7 @@ export default function PricingPage() {
               data-testid="cancel-subscription"
               onClick={handleCancel}
               disabled={managing}
-              className="text-xs font-mono uppercase tracking-widest px-3 py-1.5 rounded-sm border border-[var(--ff-border)] text-[var(--ff-text-muted)] hover:border-red-500 hover:text-[var(--ff-error)] disabled:opacity-60"
+              className="text-xs font-mono uppercase tracking-widest px-3 py-1.5 rounded-sm border border-[var(--ff-border)] text-[var(--ff-text-muted)] hover:border-rose-500 hover:text-[var(--ff-error)] disabled:opacity-60"
             >
               Cancel subscription
             </button>
@@ -162,12 +163,12 @@ export default function PricingPage() {
 
         <div className="max-w-5xl mx-auto grid grid-cols-1 md:grid-cols-3 gap-4">
           {plans.map((p) => (
-            <div key={p.key} data-testid={`pricing-card-${p.key}`} className={`border rounded-sm p-6 space-y-4 flex flex-col ${p.hero ? "border-[var(--ff-accent)] bg-[#00E5FF]/5 shadow-lg" : "border-[var(--ff-border)] bg-[var(--ff-surface)]"}`}>
+            <div key={p.key} data-testid={`pricing-card-${p.key}`} className={`border rounded-sm p-6 space-y-4 flex flex-col ${p.hero ? "border-[var(--ff-accent)] bg-[#B08D57]/5 shadow-lg" : "border-[var(--ff-border)] bg-[var(--ff-surface)]"}`}>
               <div className="flex items-center gap-2">
                 <p.icon size={18} className={p.hero ? "text-[var(--ff-accent)]" : "text-[var(--ff-text-muted)]"} strokeWidth={1.5} />
                 <h3 className="font-semibold">{p.name}</h3>
-                {currentPlanKey === p.key && <span className="ml-auto text-[9px] uppercase bg-[#00FF66] text-black px-1.5 py-0.5 rounded-sm">Current plan</span>}
-                {currentPlanKey !== p.key && p.hero && <span className="ml-auto text-[9px] uppercase bg-[#00E5FF] text-black px-1.5 py-0.5 rounded-sm">Most Popular</span>}
+                {currentPlanKey === p.key && <span className="ml-auto text-[9px] uppercase bg-[#10B981] text-black px-1.5 py-0.5 rounded-sm">Current plan</span>}
+                {currentPlanKey !== p.key && p.hero && <span className="ml-auto text-[9px] uppercase bg-[#B08D57] text-black px-1.5 py-0.5 rounded-sm">Most Popular</span>}
               </div>
               <div className="flex items-baseline gap-1">
                 <span className="text-3xl font-bold">{yearly ? p.priceYearly : p.priceMonthly}</span>
@@ -186,13 +187,25 @@ export default function PricingPage() {
                 data-testid={`pricing-choose-${p.key}`}
                 onClick={() => handleCheckout(p)}
                 disabled={!!loading || currentPlanKey === p.key}
-                className={`w-full flex items-center justify-center gap-2 font-mono text-[11px] uppercase tracking-widest px-4 py-2 rounded-sm transition-colors disabled:opacity-60 ${p.hero ? "bg-[#00E5FF] text-black hover:bg-[#33EFFF]" : "border border-[var(--ff-border)] text-[var(--ff-text)] hover:border-[var(--ff-accent)] hover:text-[var(--ff-accent)]"}`}
+                className={`w-full flex items-center justify-center gap-2 font-mono text-[11px] uppercase tracking-widest px-4 py-2 rounded-sm transition-colors disabled:opacity-60 ${p.hero ? "bg-[#B08D57] text-black hover:bg-[#D4AF37]" : "border border-[var(--ff-border)] text-[var(--ff-text)] hover:border-[var(--ff-accent)] hover:text-[var(--ff-accent)]"}`}
               >
                 {loading === p.key ? <Loader2 size={12} className="animate-spin" /> : null}
                 {currentPlanKey === p.key ? "Current plan" : yearly ? `Choose ${p.name} Yearly` : `Choose ${p.name}`}
               </button>
             </div>
           ))}
+        </div>
+
+        <div className="max-w-5xl mx-auto border border-[var(--ff-border)] bg-[var(--ff-surface)] rounded-sm p-4" data-testid="voice-cost-note">
+          <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)] mb-1">Voices &amp; voice cloning</div>
+          <p className="text-xs text-[var(--ff-text-muted)]">
+            {VOICE_COST_LINE}<InfoTip text={USD_TIP} label="About US dollar pricing" />
+          </p>
+          <p className="text-xs text-[var(--ff-text-muted)] mt-1">
+            Your FacelessForge plan covers the video tools; voice cloning and rendering in your own voice use your ElevenLabs credits.{" "}
+            <a href="https://try.elevenlabs.io/xxsv7adtmcgq" target="_blank" rel="noreferrer" className="underline">Get an ElevenLabs account</a>
+            {" "}· {AFFILIATE_DISCLOSURE}
+          </p>
         </div>
 
         <div className="max-w-5xl mx-auto text-center">

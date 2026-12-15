@@ -1,4 +1,5 @@
 from fastapi import FastAPI, Depends
+from fastapi.exceptions import RequestValidationError
 from app.auth import get_current_user
 from app.publishing_access import ensure_operator
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,12 +19,7 @@ scheduler_logger = logging.getLogger("facelessforge.scheduler")
 from app.routes import router as api_router
 from app.billing_secure import router as billing_router
 import os
-# Revenue unblock - Invite bypass for agency sales (FORGE)
-DISABLE_GOOGLE_OAUTH = os.getenv("DISABLE_GOOGLE_OAUTH", "false").lower() == "true"
-ALLOW_INVITE_BYPASS = os.getenv("ALLOW_INVITE_BYPASS", "false").lower() == "true"
-INVITE_CODE = os.getenv("INVITE_CODE", "FORGE")
-if DISABLE_GOOGLE_OAUTH or ALLOW_INVITE_BYPASS:
-    print(f"Invite bypass active: DISABLE_GOOGLE_OAUTH={DISABLE_GOOGLE_OAUTH} INVITE_CODE={INVITE_CODE}")
+# (secfix2: invite-bypass dead code removed — variables were defined but never used)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -59,7 +55,7 @@ async def lifespan(app: FastAPI):
     # recover orphaned render jobs from crashes/restarts
     try:
         from app.render import recover_stale_jobs
-        recovered = await recover_stale_jobs()
+        recovered = await recover_stale_jobs(max_age_seconds=0)
         print(f"render stale-job recovery: {recovered} recovered")
     except Exception as e:
         print(f"render stale-job recovery failed: {e}")
@@ -87,7 +83,40 @@ _static_dir.mkdir(parents=True, exist_ok=True)
 # Locally: /opt/facelessforge/deploy/backend/server.py -> /opt/facelessforge/deploy/frontend/build
 frontend_build = _P2(__file__).parent.parent / "frontend" / "build"
 
-app = FastAPI(title="FacelessForge Production", version="5.0", docs_url="/api/docs", redoc_url="/api/redoc", lifespan=lifespan)
+_FF_DEV_MODE = os.environ.get("DEV_MODE", "false").lower() in ("1", "true", "yes")
+app = FastAPI(
+    title="FacelessForge Production", version="5.0", lifespan=lifespan,
+    # API docs are dev-only; production must not publish its schema (secfix2).
+    docs_url="/api/docs" if _FF_DEV_MODE else None,
+    redoc_url="/api/redoc" if _FF_DEV_MODE else None,
+    openapi_url="/openapi.json" if _FF_DEV_MODE else None,
+)
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error_handler(request, exc):
+    """422 responses must never echo submitted passwords back (secfix2)."""
+    def _redact(value):
+        if isinstance(value, dict):
+            return {k: ("***" if "password" in str(k) else _redact(v)) for k, v in value.items()}
+        if isinstance(value, list):
+            return [_redact(v) for v in value]
+        return value
+
+    errors = []
+    for err in exc.errors():
+        err = dict(err)
+        loc = [str(p) for p in err.get("loc", ())]
+        if any("password" in p for p in loc):
+            err["input"] = "***"
+        elif "input" in err:
+            # Model-level errors carry the whole submitted dict as input.
+            err["input"] = _redact(err["input"])
+        # ctx can hold exception objects (model validators) — not JSON-safe.
+        if "ctx" in err:
+            err["ctx"] = {k: str(v) for k, v in dict(err["ctx"]).items()}
+        errors.append(err)
+    return JSONResponse(status_code=422, content={"detail": errors})
 # Static mount for /api/static/* - must be before routers
 app.mount("/api/static", StaticFiles(directory=str(_static_dir)), name="static")
 
@@ -300,7 +329,7 @@ def health_detailed():
     redis_status = {"reachable": False}
     try:
         import redis
-        r = redis.Redis(host=os.getenv("REDIS_HOST","localhost"), port=int(os.getenv("REDIS_PORT","6379")), db=0, socket_connect_timeout=2, decode_responses=True)
+        r = redis.Redis(host=os.getenv("REDIS_HOST","localhost"), port=int(os.getenv("REDIS_PORT","6379")), password=os.getenv("REDIS_PASSWORD") or None, db=0, socket_connect_timeout=2, decode_responses=True)
         pong = r.ping()
         info = r.info("server") if pong else {}
         redis_status = {"reachable": bool(pong), "version": info.get("redis_version") if isinstance(info, dict) else None}
@@ -361,6 +390,17 @@ if frontend_build.exists():
             return FileResponse(asset)
         index = frontend_build / "index.html"
         if index.exists():
+            # Self-referencing canonical for public routes so Lighthouse and
+            # crawlers see an equivalent-page canonical, not the homepage.
+            public_routes = {"login", "register", "pricing", "privacy", "terms"}
+            if full_path in public_routes:
+                from fastapi.responses import HTMLResponse
+                html = index.read_text(encoding="utf-8")
+                html = html.replace(
+                    '<link rel="canonical" href="https://facelessforge.ethinx.solutions/"/>',
+                    f'<link rel="canonical" href="https://facelessforge.ethinx.solutions/{full_path}"/>',
+                )
+                return HTMLResponse(html)
             return FileResponse(index, media_type="text/html")
         return {"message": "FacelessForge UI not built"}
 else:

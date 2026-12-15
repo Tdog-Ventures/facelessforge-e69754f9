@@ -6,6 +6,8 @@ never silently replace that selection.
 """
 from __future__ import annotations
 
+import os
+
 from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import difflib
@@ -17,7 +19,7 @@ from typing import Any
 logger = logging.getLogger("facelessforge.timing")
 
 
-DEFAULT_INTRO_SECONDS = Decimal("2.5")
+DEFAULT_INTRO_SECONDS = Decimal("0")  # Pride2/Astra#1: no silent title card; narration from frame 1, headline is an overlay
 DEFAULT_FPS = 30
 DEFAULT_SAMPLE_RATE = 48_000
 
@@ -34,7 +36,24 @@ def _units(seconds: Decimal, rate: int) -> int:
     return int((seconds * rate).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
-def target_word_count(narration_seconds: float, *, words_per_minute: int = 150) -> int:
+def _calibrated_wpm() -> int:
+    """Calibrated narration pace. Measured live 13 Dec 2026: the default
+    ElevenLabs voice spoke 142 sanitised words in 43.6s = ~195 wpm, while
+    budgets assumed 150 — scripts landed ~24% short and autofit shrank a
+    60s project to 46s. 185 leaves headroom under the measured pace;
+    env SCRIPT_WORDS_PER_MINUTE overrides (clamped 120-220). Word counts
+    everywhere are post-sanitiser spoken words (see _finalize_script)."""
+    import os
+    try:
+        value = int(os.environ.get("SCRIPT_WORDS_PER_MINUTE", "185"))
+    except (TypeError, ValueError):
+        value = 185
+    return max(120, min(220, value))
+
+
+def target_word_count(narration_seconds: float, *, words_per_minute: int = None, voice=None) -> int:
+    if words_per_minute is None:
+        words_per_minute = voice_wpm(voice)
     if narration_seconds <= 0 or words_per_minute <= 0:
         raise ValueError("Narration duration and speaking rate must be positive")
     words = Decimal(str(narration_seconds)) * Decimal(words_per_minute) / Decimal(60)
@@ -619,7 +638,12 @@ def split_segment_holds(duration_frames: int, *, max_seconds: float, fps: int) -
         raise ValueError("Maximum hold must cover at least one frame")
     if duration_frames <= max_frames:
         return [duration_frames]
-    count = math.ceil(duration_frames / max_frames)
+    # Pride2/Astra#6 pacing profile: aim ~3s holds, never above max_seconds.
+    target_frames = max(1, _units(Decimal("3.0"), fps))
+    count = max(math.ceil(duration_frames / max_frames),
+                math.ceil(duration_frames / target_frames))
+    if duration_frames // count < fps:  # never make sub-second holds
+        count = max(1, duration_frames // fps)
     base, extra = divmod(duration_frames, count)
     pieces = [base + (1 if index < extra else 0) for index in range(count)]
     if any(piece < 1 or piece > max_frames for piece in pieces) or sum(pieces) != duration_frames:
@@ -739,3 +763,30 @@ def alignment_within_frame(records: list[dict[str, Any]], *, fps: int) -> bool:
     if fps <= 0:
         raise SceneAlignmentError("FPS must be positive")
     return all(_within_frame(float(record["deviation_ms"]), fps) for record in records)
+
+
+# Per-voice speaking rates (spoken words per minute, post-sanitiser).
+# Troy's duration rule (13 Dec 2026): hit +-5% of target at per-voice
+# rates. Measured on aussie-expressive-male (Lucas): 142 words -> 43.6s
+# (195 wpm) and 173 words -> 49.6s (209 wpm); table value 200 splits
+# the measurements. Unmeasured voices use the 185 default until a
+# voiceover measurement lands; keys accept voice-choice ids and raw
+# ElevenLabs voice ids.
+VOICE_WPM_RATES = {
+    "aussie-expressive-male": 200,
+    "HhZz3hiP5lrqMIJOxTVX": 200,
+}
+
+
+def voice_wpm(voice=None) -> int:
+    """Speaking rate for a voice choice id / ElevenLabs voice id."""
+    if os.environ.get("SCRIPT_WORDS_PER_MINUTE", "").strip():
+        return _calibrated_wpm()
+    key = str(voice or "").strip()
+    if key in VOICE_WPM_RATES:
+        return VOICE_WPM_RATES[key]
+    return _calibrated_wpm()
+
+
+def words_per_minute(voice=None) -> int:
+    return voice_wpm(voice)

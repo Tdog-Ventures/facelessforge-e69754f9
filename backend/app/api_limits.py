@@ -20,6 +20,12 @@ FF_ALLOW_PAID_API_CALLS             bool  default true (production)
 FF_JUDGE_CAP_FLOOR                  int   default 120 (min judge calls per attach op)
 FF_JUDGE_CAP_PER_SCENE              int   default 3   (judge calls per scene needing footage)
 FF_JUDGE_DAILY_WARN_AUD             float default 0.50 (per-project daily judge+QA warn)
+FF_JUDGE_RUN_BUDGET_AUD             float default 0.50 (per-run judge+QA spend ceiling, AUD;
+                                          0 disables). A run is one attach op plus the
+                                          render QA that follows it for the same project.
+FF_JUDGE_PROVIDER                   str   gemini | ollama | auto (default auto: Gemini
+                                          first, latch to the local Ollama judge when the
+                                          provider reports quota/balance exhaustion)
 
 The judge cap (Troy, 13 Dec 2026) bounds Gemini relevance-judge calls per
 attach operation at max(FF_JUDGE_CAP_FLOOR, scenes_needing_footage *
@@ -43,6 +49,7 @@ _DEFAULTS = {
     "FF_JUDGE_CAP_FLOOR": 120,
     "FF_JUDGE_CAP_PER_SCENE": 3,
     "FF_JUDGE_DAILY_WARN_AUD": 0.50,
+    "FF_JUDGE_RUN_BUDGET_AUD": 0.50,
 }
 
 
@@ -81,6 +88,7 @@ class ApiLimits:
     judge_cap_floor: int
     judge_cap_per_scene: int
     judge_daily_warn_aud: float
+    judge_run_budget_aud: float
 
 
 def current_limits() -> ApiLimits:
@@ -96,6 +104,7 @@ def current_limits() -> ApiLimits:
         judge_cap_floor=_env_int("FF_JUDGE_CAP_FLOOR"),
         judge_cap_per_scene=_env_int("FF_JUDGE_CAP_PER_SCENE"),
         judge_daily_warn_aud=_env_float("FF_JUDGE_DAILY_WARN_AUD"),
+        judge_run_budget_aud=_env_float("FF_JUDGE_RUN_BUDGET_AUD"),
     )
 
 
@@ -162,13 +171,21 @@ class OperationBudget:
         return self.judge_cap
 
     def take_judge_call(self) -> bool:
-        """Reserve one Gemini judge call. False once the cap is reached.
+        """Reserve one judge call against the cap and the run spend ceiling.
 
         The slot is taken before the API call, so attempted calls count:
         a billed-but-failed call still spent money. Judge API failures
         are handled separately by the fast-fail in asset_relevance.
+        The run ceiling (FF_JUDGE_RUN_BUDGET_AUD) is checked against
+        real recorded spend for this project run (attach + render QA),
+        so a run stops judging before the balance does — Troy, 14 Dec
+        2026, after two balance exhaustions in a day.
         """
         if self.judge_cap is not None and self.judge_calls >= self.judge_cap:
+            self.judge_cap_hit = True
+            self.exhausted_reason = "judge_budget_exhausted"
+            return False
+        if run_budget_exhausted():
             self.judge_cap_hit = True
             self.exhausted_reason = "judge_budget_exhausted"
             return False
@@ -188,6 +205,8 @@ class OperationBudget:
             "floor": self.limits.judge_cap_floor,
             "per_scene": self.limits.judge_cap_per_scene,
             "daily_warn_aud": self.limits.judge_daily_warn_aud,
+            "run_budget": run_budget_snapshot(),
+            "judge_provider": judge_provider(),
         }
 
     def snapshot(self) -> dict:
@@ -245,11 +264,14 @@ def record_paid_call(count: int = 1) -> None:
 
 
 def judge_call_permitted() -> bool:
-    """Reserve one Gemini judge call against the operation's judge cap.
+    """Reserve one judge call against the operation cap + run ceiling.
 
-    With no budget bound (e.g. render-time QA paths that bind their own
-    or none) judging is uncapped here; the paid-call gate still applies.
+    With no operation budget bound (render-time QA) the call cap does
+    not apply, but the per-run spend ceiling still does: attach and
+    render QA share one run budget per project.
     """
+    if run_budget_exhausted():
+        return False
     budget = current_budget()
     if budget is None:
         return True
@@ -258,4 +280,101 @@ def judge_call_permitted() -> bool:
 
 def judge_budget_exhausted() -> bool:
     budget = current_budget()
-    return bool(budget is not None and budget.judge_exhausted)
+    return bool(budget is not None and budget.judge_exhausted) or run_budget_exhausted()
+
+
+# ---------------------------------------------------------------------------
+# Judge provider selection + per-run spend brake (Troy, 14 Dec 2026).
+#
+# FF_JUDGE_PROVIDER: "gemini" (paid only), "ollama" (local only, $0), or
+# "auto" (Gemini first; once the provider reports quota/balance exhaustion
+# the process latches to the local judge instead of retrying a dead
+# balance). The run brake accumulates REAL recorded judge+QA spend per
+# project run (attach op + following render QA) and stops judging at
+# FF_JUDGE_RUN_BUDGET_AUD with the existing judge_budget_exhausted reason.
+# Local judging costs A$0 and therefore never trips the ceiling; the call
+# cap still bounds CPU time.
+# ---------------------------------------------------------------------------
+
+_gemini_depleted = False
+_run_spend_aud: dict[str, float] = {}
+_run_project: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "ff_judge_run_project", default=None
+)
+
+
+def judge_provider() -> str:
+    """Effective judge provider: gemini | ollama | operator (auto resolves the latch)."""
+    raw = (os.getenv("FF_JUDGE_PROVIDER") or "auto").strip().lower()
+    if raw in {"ollama", "local"}:
+        return "ollama"
+    if raw == "operator":
+        return "operator"
+    if raw in {"gemini", "google", "paid"}:
+        return "gemini"
+    return "ollama" if _gemini_depleted else "gemini"
+
+
+def mark_gemini_depleted() -> None:
+    """Latch auto mode to the local judge after a quota/balance failure."""
+    global _gemini_depleted
+    _gemini_depleted = True
+
+
+def gemini_depleted() -> bool:
+    return _gemini_depleted
+
+
+def begin_run(project_id: str | None) -> None:
+    """Start a fresh spend run for a project (called at attach start)."""
+    pid = str(project_id or "")
+    if pid:
+        _run_spend_aud[pid] = 0.0
+    _run_project.set(pid or None)
+
+
+def bind_run_project(project_id: str | None):
+    """Bind the run project for render QA without resetting its spend."""
+    pid = str(project_id or "")
+    if pid and pid not in _run_spend_aud:
+        _run_spend_aud[pid] = 0.0
+    return _run_project.set(pid or None)
+
+
+def unbind_run_project(token) -> None:
+    _run_project.reset(token)
+
+
+def record_run_spend(cost_aud: float, project_id: str | None = None) -> None:
+    pid = str(project_id or _run_project.get() or "")
+    if not pid:
+        return
+    try:
+        amount = float(cost_aud or 0.0)
+    except (TypeError, ValueError):
+        return
+    if amount > 0:
+        _run_spend_aud[pid] = round(_run_spend_aud.get(pid, 0.0) + amount, 8)
+
+
+def run_spend_aud(project_id: str | None = None) -> float:
+    pid = str(project_id or _run_project.get() or "")
+    return float(_run_spend_aud.get(pid, 0.0)) if pid else 0.0
+
+
+def run_budget_exhausted(project_id: str | None = None) -> bool:
+    ceiling = current_limits().judge_run_budget_aud
+    if ceiling <= 0:
+        return False
+    return run_spend_aud(project_id) >= ceiling
+
+
+def run_budget_snapshot(project_id: str | None = None) -> dict:
+    ceiling = current_limits().judge_run_budget_aud
+    spent = run_spend_aud(project_id)
+    return {
+        "ceiling_aud": ceiling,
+        "spent_aud": round(spent, 6),
+        "exhausted": bool(ceiling > 0 and spent >= ceiling),
+        "project_id": str(project_id or _run_project.get() or "") or None,
+    }

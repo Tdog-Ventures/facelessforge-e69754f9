@@ -64,7 +64,7 @@ CENTER_BRIGHT_LUM_MIN = 40.0     # check f: a flat dark edge strip is only a bar
                                  # when the frame centre is actually bright.
                                  # Full-frame fades-to-black / black leaders
                                  # have dark centres and must NOT fail.
-LOUDNORM_I_TARGET = -16.0        # check g: target integrated loudness
+LOUDNORM_I_TARGET = -14.0        # check g: target integrated loudness
                                  # (must match the render pipeline's two-pass
                                  # mux target `loudnorm=I=-16:TP=-1.5:LRA=11`;
                                  # constitution §6g drifted to -14.0 vs the

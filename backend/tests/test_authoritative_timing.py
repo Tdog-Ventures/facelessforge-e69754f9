@@ -12,12 +12,13 @@ from app.timing import (
 def test_editorial_214_second_project_has_one_exact_timeline():
     timing = TimingContract.from_project({"target_duration": 214})
 
+    # Pride2/Astra#1: editorial intro is 0s — narration owns the full target.
     assert timing.final_frames == 6420
-    assert timing.intro_frames == 75
-    assert timing.narration_frames == 6345
+    assert timing.intro_frames == 0
+    assert timing.narration_frames == 6420
     assert timing.final_samples == 10_272_000
-    assert timing.narration_seconds == 211.5
-    assert target_word_count(timing.narration_seconds) == 529
+    assert timing.narration_seconds == 214
+    assert target_word_count(timing.narration_seconds) == 660  # 214s at calibrated 185 wpm
 
 
 def test_commercial_project_keeps_its_zero_intro_contract():
@@ -45,8 +46,8 @@ def test_scene_timestamps_from_ai_are_discarded_and_end_on_budget():
     )
 
     assert [(scene["start_frame"], scene["end_frame"]) for scene in normalized] == [
-        (0, 2115),
-        (2115, 6345),
+        (0, 2140),
+        (2140, 6420),
     ]
     assert normalized[-1]["end_time"] == timing.narration_seconds
 
@@ -64,8 +65,10 @@ def test_voiceover_over_five_percent_requires_rebuild():
 
 
 def test_target_must_exceed_editorial_intro():
+    # Intro is 0s now (Pride2/Astra#1); a zero-length target still cannot
+    # produce a timeline.
     with pytest.raises(ValueError, match="longer than the intro"):
-        TimingContract.from_project({"target_duration": 2.5})
+        TimingContract.from_target(0, intro_seconds=0)
 
 
 def test_render_subclips_sum_to_the_selected_narration_budget():

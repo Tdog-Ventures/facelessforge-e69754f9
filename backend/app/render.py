@@ -108,8 +108,8 @@ STATIC_MUSIC_DIR = Path(__file__).parent.parent / "static" / "music"
 DEFAULT_MUSIC_BED = STATIC_MUSIC_DIR / "default_bed.mp3"
 
 # FIX Pacing: Cut every 3-5s max clip duration + Ken Burns scale 1.0->1.15 + pan x+10px
-MAX_SUBCLIP_SECONDS = 5.0
-MIN_SUBCLIP_SECONDS = 3.0
+MAX_SUBCLIP_SECONDS = 4.0  # Pride2/Astra#6 short-form profile: 3s target / 4s max
+MIN_SUBCLIP_SECONDS = 2.0
 
 # A job remains active through QA verification. Keeping this list centralized
 # prevents duplicate renders from being queued while the first job is checking
@@ -363,7 +363,7 @@ def _build_subclip_plan(
             subclips = [target]
         else:
             import math
-            n = max(2, math.ceil(target / MAX_SUBCLIP_SECONDS))
+            n = max(2, math.ceil(target / 3.0))  # Pride2/Astra#6: ~3s holds
             even = target / n
             # Avoid runt clips
             if even < MIN_SUBCLIP_SECONDS:
@@ -522,6 +522,21 @@ def _safe_name(s: str) -> str:
 
 # ============================ VALIDATION ============================
 
+def _scene_is_user_only(assets, scene_id) -> bool:
+    """True when every clip attached to the scene is the user's own footage.
+
+    User footage is explicitly chosen by the user: it skips stock licence
+    and relevance judging (safety/format checks still apply). Stock cuts
+    keep the full relevance gate.
+    """
+    clips = [
+        a for a in (assets or [])
+        if isinstance(a, dict) and str(a.get("scene_id") or "") == str(scene_id or "")
+        and a.get("asset_type") in ("stock_image", "stock_video", "client_video", "client_image", "before_after")
+    ]
+    return bool(clips) and all(a.get("asset_type") in CLIENT_VISUAL_TYPES for a in clips)
+
+
 def validate_prerequisites(project: dict, script: dict | None,
                            scenes: list[dict], metadata: dict | None,
                            assets: list[dict]) -> dict:
@@ -619,7 +634,7 @@ def validate_prerequisites(project: dict, script: dict | None,
     current_scene_ids = {s.get("id") for s in scenes if s.get("id")}
     scene_assets = [
         a for a in assets
-        if a.get("asset_type") in ("stock_image", "stock_video")
+        if a.get("asset_type") in ("stock_image", "stock_video", "client_video", "client_image", "before_after")
         and a.get("scene_id") in current_scene_ids
     ]
     covered_ids = {a["scene_id"] for a in scene_assets}
@@ -727,7 +742,10 @@ def suggest_duration_autofit(
         current = int(project.get("target_duration") or 0)
     except (TypeError, ValueError):
         return None
-    intro = 0.0 if (project or {}).get("production_mode") == "commercial_ad" else 2.5
+    # Intro must match TimingContract (Pride2: narration from frame 1, intro 0).
+    # The stale 2.5s assumption fitted VO into target-2.5 while the timing
+    # check budgets the full target, deadlocking autofit (Episode 0, 14 Dec 2026).
+    intro = TimingContract.from_project(project or {}).intro_seconds
     fitted = suggest_fitted_duration(
         voiceover_seconds=float(measured), intro_seconds=intro
     )
@@ -1053,22 +1071,39 @@ def _smaller_download_url(url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
 
 
-async def _download_once(url: str, out_path: Path, *, max_bytes: int, allow_audio: bool = False) -> bool:
-    """One attempt. Returns True on success, False on any failure."""
+def _retry_delay(status: int, retry_after: str | None, attempt: int) -> float | None:
+    """Pride2 round-2 D: backoff for transient HTTP failures.
+
+    429/5xx are retryable (Wikimedia rate-limits render-time downloads);
+    honour Retry-After when present, capped at 30s. Other statuses are
+    final. Returns seconds to sleep, or None when not retryable.
+    """
+    if status != 429 and not (500 <= status < 600):
+        return None
+    if retry_after:
+        try:
+            return max(0.0, min(30.0, float(retry_after)))
+        except (TypeError, ValueError):
+            pass
+    return (3.0, 8.0, 20.0)[min(attempt, 2)]
+
+
+async def _download_once(url: str, out_path: Path, *, max_bytes: int, allow_audio: bool = False) -> tuple[bool, int, str | None]:
+    """One attempt. Returns (ok, http_status, retry_after_header)."""
     try:
         timeout = httpx.Timeout(20.0, connect=10.0)
         from .public_http import public_stream
         async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
             async with public_stream(client, url) as resp:
                 if resp.status_code != 200:
-                    return False
+                    return False, resp.status_code, resp.headers.get("retry-after")
                 ct = resp.headers.get("content-type", "")
                 # Only accept image/video (or audio when explicitly allowed)
                 allowed = (ct.startswith("image/") or ct.startswith("video/")
                            or ct.startswith("application/octet-stream")
                            or (allow_audio and ct.startswith("audio/")))
                 if not allowed:
-                    return False
+                    return False, resp.status_code, None
                 total = 0
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 with open(out_path, "wb") as f:
@@ -1077,37 +1112,39 @@ async def _download_once(url: str, out_path: Path, *, max_bytes: int, allow_audi
                         if total > max_bytes:
                             f.close()
                             _discard_partial(out_path)
-                            return False
+                            return False, resp.status_code, None
                         f.write(chunk)
-        return out_path.exists() and out_path.stat().st_size > 0
+        ok = out_path.exists() and out_path.stat().st_size > 0
+        return ok, 200, None
     except asyncio.CancelledError:
         _discard_partial(out_path)
         raise
     except Exception as e:  # noqa: BLE001
         logger.info("Download failed for %s: %s", url, e)
         _discard_partial(out_path)
-        return False
+        return False, 0, None
 
 
 async def _download_to(url: str, out_path: Path, *, max_bytes: int,
                        allow_audio: bool = False) -> bool:
-    """Best-effort download. One overall deadline, then one smaller retry."""
+    """Best-effort download with transient-failure backoff, then one
+    smaller retry (Pride2 round-2 D: Wikimedia 429s killed two scenes)."""
     attempts = (
         (url, max_bytes),
         (_smaller_download_url(url), max(256 * 1024, max_bytes // 4)),
     )
     for attempt_url, attempt_cap in attempts:
-        try:
-            ok = await asyncio.wait_for(
-                _download_once(attempt_url, out_path, max_bytes=attempt_cap, allow_audio=allow_audio),
-                timeout=DOWNLOAD_DEADLINE_SECONDS,
-            )
-        except asyncio.TimeoutError:
-            logger.info("Download exceeded %.0fs for %s", DOWNLOAD_DEADLINE_SECONDS, attempt_url)
-            _discard_partial(out_path)
-            ok = False
-        if ok:
-            return True
+        for retry_no in range(3):
+            ok, status, retry_after = await _download_once(
+                attempt_url, out_path, max_bytes=attempt_cap, allow_audio=allow_audio)
+            if ok:
+                return True
+            delay = _retry_delay(status, retry_after, retry_no)
+            if delay is None or retry_no == 2:
+                break
+            logger.info("Download %s got HTTP %s; retrying in %.1fs", attempt_url[:80], status, delay)
+            await asyncio.sleep(delay)
+        continue
     return False
 
 
@@ -1392,6 +1429,21 @@ async def _fetch_stored_visual(asset: dict, out_dir: Path, idx: int) -> Optional
     return None
 
 
+_VISUAL_META: dict[str, dict] = {}
+
+
+def _record_visual_meta(path, asset: dict) -> None:
+    """Pride2/Astra#7/#5: carry attach-time subject centre + scan-repair
+    crop to the render crop builders, keyed by the resolved local path."""
+    meta = {}
+    if isinstance(asset.get("subject_center"), dict):
+        meta["subject_center"] = asset["subject_center"]
+    if isinstance(asset.get("crop"), dict):
+        meta["crop"] = asset["crop"]
+    if meta:
+        _VISUAL_META[str(path)] = meta
+
+
 async def _resolve_scene_visual(scene: dict, attached_assets: list[dict],
                                  project: dict, work_dir: Path, idx: int,
                                  used_ext_ids: Optional[set] = None,
@@ -1447,11 +1499,13 @@ async def _resolve_scene_visual(scene: dict, attached_assets: list[dict],
         if local and ext in (".png", ".jpg", ".jpeg", ".webp"):
             logger.info("scene=%02d FOOTAGE_SELECT type=local_image ext_id=%s path=%s",
                         idx + 1, ext_id, local)
+            _record_visual_meta(local, a)
             return (local, "image", ext_id)
         if local and ext in (".mp4", ".mov", ".webm"):
             if await _video_has_motion(local):
                 logger.info("scene=%02d FOOTAGE_SELECT type=local_video ext_id=%s path=%s",
                             idx + 1, ext_id, local)
+                _record_visual_meta(local, a)
                 return (local, "video", ext_id)
             logger.warning("scene=%02d FOOTAGE_REJECT reason=local_static_video ext_id=%s path=%s",
                            idx + 1, ext_id, local)
@@ -1482,6 +1536,7 @@ async def _resolve_scene_visual(scene: dict, attached_assets: list[dict],
                 size = target.stat().st_size if target.exists() else 0
                 logger.info("scene=%02d FOOTAGE_SELECT type=pexels_image ext_id=%s size=%d url=%s (ken_burns)",
                             idx + 1, ext_id, size, url[:100])
+                _record_visual_meta(target, a)
                 return (target, "image", ext_id)
             logger.info("scene=%02d FOOTAGE_SKIP reason=unknown_type ext_id=%s url=%s",
                         idx + 1, ext_id, url[:100])
@@ -1505,6 +1560,7 @@ async def _resolve_scene_visual(scene: dict, attached_assets: list[dict],
             continue
         logger.info("scene=%02d FOOTAGE_SELECT type=pexels_video ext_id=%s size=%d duration=%ss url=%s",
                     idx + 1, ext_id, size, probe, url[:100])
+        _record_visual_meta(target, a)
         return (target, "video", ext_id)
 
     if not allow_fallback:
@@ -1848,6 +1904,33 @@ async def _fill_scenes_by_reuse(scene_visuals: list, own_counts: list, plan_by_i
             visuals.append((path, kind))
             own = 1
             own_sources[i] = list(visuals)
+        # Pride2/Astra#3: borrowed footage is revalidated against the
+        # borrowing scene before use. A neighbour's clip that does not
+        # show this scene's subject is dropped, never silently shown.
+        if borrowed:
+            from .asset_relevance import judge_frame as _judge_frame
+            _brief = str(scene.get("visual_direction") or "").strip()
+            _narration = f"Scene: {scene.get('narration_text') or ''}"
+            if _brief:
+                _narration += f"\nVisual brief: {_brief}"
+            _kept = []
+            for _bp, _bk in borrowed:
+                _frame = work_dir / f"borrow_check_{i}_{len(_kept)}.jpg"
+                _ok, _err = await _run_ffmpeg([
+                    FFMPEG_BIN, "-y", "-ss", "0.5", "-i", str(_bp),
+                    "-frames:v", "1", "-vf", "scale=640:-2", str(_frame)])
+                if not _ok or not _frame.exists():
+                    logger.info("scene=%02d BORROW_REJECT reason=frame_unavailable path=%s", i + 1, _bp)
+                    continue
+                _verdict = await _judge_frame(
+                    _frame.read_bytes(), "image/jpeg", _narration,
+                    "Judge against the scene. A search hit does not establish accuracy.")
+                if _verdict.get("accepted") is True:
+                    _kept.append((_bp, _bk))
+                else:
+                    logger.info("scene=%02d BORROW_REJECT reason=%s path=%s",
+                                i + 1, _verdict.get("reason"), _bp)
+            borrowed = _kept
         own_counts[i] = own
         visuals.extend(borrowed)
         if own < n_clips:
@@ -2041,7 +2124,7 @@ async def _normalize_vo_track(vo_path: Path, work_dir: Path) -> Optional[Path]:
             "highpass=f=80:p=2,"
             "bandreject=f=60:width_type=h:w=12,"
             "bandreject=f=120:width_type=h:w=12,"
-            "loudnorm=I=-16:TP=-1.5:LRA=11,"
+            "loudnorm=I=-14:TP=-1.5:LRA=11,"
             "dynaudnorm=f=150:g=15"
         ),
         "-ar", "48000", "-ac", "2",
@@ -2056,10 +2139,10 @@ async def _normalize_vo_track(vo_path: Path, work_dir: Path) -> Optional[Path]:
 
 
 async def _loudnorm_two_pass(final: Path, work_dir: Path) -> None:
-    """Measure the muxed file and re-normalise until within ±1 LU of -16 LUFS.
+    """Measure the muxed file and re-normalise until within ±1 LU of -14 LUFS.
 
     Single-pass dynamic loudnorm (used in the mux filtergraph) can land
-    several dB off the -16 LUFS target; a measured linear pass converges.
+    several dB off the -14 LUFS target; a measured linear pass converges.
     When the linear pass is true-peak-capped (input TP leaves no headroom
     for the required gain), subsequent iterations apply a plain ``volume``
     correction followed by a true-peak limiter, which converges where
@@ -2070,7 +2153,7 @@ async def _loudnorm_two_pass(final: Path, work_dir: Path) -> None:
         for attempt in range(3):
             ok, tail = await _run_ffmpeg([
                 FFMPEG_BIN, "-hide_banner", "-i", str(final),
-                "-af", "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json",
+                "-af", "loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json",
                 "-f", "null", "-",
             ])
             m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", tail, re.DOTALL)
@@ -2079,13 +2162,17 @@ async def _loudnorm_two_pass(final: Path, work_dir: Path) -> None:
                 return
             stats = json.loads(m.group(0))
             input_i = float(stats["input_i"])
-            if abs(input_i - (-16.0)) <= 1.0:
+            # Converge to ±0.5 LU, not the ±1.0 verify edge: an external
+            # measurement of the same file read -15.29 LUFS when the
+            # in-pipeline measure accepted the boundary (Episode 0, 14 Dec 2026).
+            logger.info("loudnorm measure attempt %d: I=%s TP=%s", attempt, input_i, stats.get("input_tp"))
+            if abs(input_i - (-14.0)) <= 0.5:
                 if attempt:
                     logger.info("loudnorm converged after %d extra pass(es) (I=%s)", attempt, input_i)
-                return  # already within verify tolerance
+                return  # within half the verify tolerance
             if attempt == 0:
                 af = (
-                    "loudnorm=I=-16:TP=-1.5:LRA=11"
+                    "loudnorm=I=-14:TP=-1.5:LRA=11"
                     f":measured_I={stats['input_i']}"
                     f":measured_TP={stats['input_tp']}"
                     f":measured_LRA={stats['input_lra']}"
@@ -2095,7 +2182,7 @@ async def _loudnorm_two_pass(final: Path, work_dir: Path) -> None:
                 )
             else:
                 # TP-capped: exact dB gain + true-peak limiter at -1.5 dBTP
-                delta = -16.0 - input_i
+                delta = -14.0 - input_i
                 af = f"volume={delta:+.2f}dB,alimiter=limit=0.841:level=false"
             normed = work_dir / f"{final.stem}_loudnorm{attempt + 2}.mp4"
             ok, err = await _run_ffmpeg([
@@ -2114,7 +2201,7 @@ async def _loudnorm_two_pass(final: Path, work_dir: Path) -> None:
                 logger.warning("loudnorm pass %d failed (%s) — keeping previous audio",
                                attempt + 2, err[-300:])
                 return
-        logger.warning("loudnorm did not converge to -16±1 LUFS after 3 passes (last I=%s)",
+        logger.warning("loudnorm did not converge to -14±0.5 LUFS after 3 passes (last I=%s)",
                        stats.get("input_i"))
     except Exception as e:  # noqa: BLE001
         logger.warning("loudnorm two-pass skipped: %s", e)
@@ -2173,7 +2260,8 @@ def style_grade(project) -> str:
         return STYLE_GRADES.get(str((project or {}).get("visual_style") or "").strip().lower(), "")
     except Exception:
         return ""
-def _ken_burns_filter(direction: str, w: int = None, h: int = None, grade: str = "") -> str:
+def _ken_burns_filter(direction: str, w: int = None, h: int = None, grade: str = "",
+                      subject_center: dict | None = None, crop_box: dict | None = None) -> str:
     """Return the -vf filter string for a Ken Burns direction - FIX pacing 1.0->1.15 + pan x+10px.
 
     Handles any input aspect by first crop-filling to WIDTHxHEIGHT,
@@ -2182,21 +2270,36 @@ def _ken_burns_filter(direction: str, w: int = None, h: int = None, grade: str =
     """
     W = w or WIDTH
     H = h or HEIGHT
+    # Pride2/Astra#5: apply the attach-time scan-repair crop first.
+    repair = ""
+    if crop_box:
+        repair = (
+            f"crop=iw*({crop_box['right']:.4f}-{crop_box['left']:.4f})"
+            f":ih*({crop_box['bottom']:.4f}-{crop_box['top']:.4f})"
+            f":iw*{crop_box['left']:.4f}:ih*{crop_box['top']:.4f},"
+        )
+    # Pride2/Astra#7: crop around the judged subject centre, not frame centre.
+    cx = float((subject_center or {}).get("x", 0.5))
+    cy = float((subject_center or {}).get("y", 0.5))
+    cx = max(0.0, min(1.0, cx)); cy = max(0.0, min(1.0, cy))
+    crop_x = f"max(0,min(iw-{W},{cx:.4f}*iw-{W}/2))"
+    crop_y = f"max(0,min(ih-{H},{cy:.4f}*ih-{H}/2))"
     # Crop-fill to WIDTHxHEIGHT so any aspect fills without black bars, then over-scale 1.15x for spec headroom.
     pre = (
+        repair +
         f"scale={W}:{H}:force_original_aspect_ratio=increase:flags=lanczos,"
-        f"crop={W}:{H}:exact=1,"
+        f"crop={W}:{H}:'{crop_x}':'{crop_y}':exact=1,"
         f"scale=iw*1.15:ih*1.15:flags=lanczos"
     )
     if direction == "zoom_in":
         zp = (
             f"zoompan=d=1:s={W}x{H}:"
-            f"z='min(pzoom+0.0008,1.15)':x='iw/2-(iw/zoom/2)+10*on/100':y='ih/2-(ih/zoom/2)'"
+            f"z='min(pzoom+0.0008,1.15)':x='max(0,min(iw-iw/zoom,iw/2-iw/zoom/2+10*on/100))':y='max(0,min(ih-ih/zoom,ih/2-ih/zoom/2))'"
         )
     elif direction == "zoom_out":
         zp = (
             f"zoompan=d=1:s={W}x{H}:"
-            f"z='if(eq(on,1),1.15,max(pzoom-0.0008,1))':x='iw/2-(iw/zoom/2)+10*on/100':y='ih/2-(ih/zoom/2)'"
+            f"z='if(eq(on,1),1.15,max(pzoom-0.0008,1))':x='max(0,min(iw-iw/zoom,iw/2-iw/zoom/2+10*on/100))':y='max(0,min(ih-ih/zoom,ih/2-ih/zoom/2))'"
         )
     elif direction == "pan_left":
         zp = (
@@ -2211,12 +2314,13 @@ def _ken_burns_filter(direction: str, w: int = None, h: int = None, grade: str =
     else:
         zp = (
             f"zoompan=d=1:s={W}x{H}:"
-            f"z='min(pzoom+0.0008,1.15)':x='iw/2-(iw/zoom/2)+10*on/100':y='ih/2-(ih/zoom/2)'"
+            f"z='min(pzoom+0.0008,1.15)':x='max(0,min(iw-iw/zoom,iw/2-iw/zoom/2+10*on/100))':y='max(0,min(ih-ih/zoom,ih/2-ih/zoom/2))'"
         )
     return f"{pre},{zp},setsar=1" + (f",{grade}" if grade else "") + ",format=yuv420p"
 
 
-def _ffmpeg_ken_burns_image(src: Path, duration: float, out: Path, direction: str = "random", w: int = None, h: int = None, grade: str = "") -> list[str]:
+def _ffmpeg_ken_burns_image(src: Path, duration: float, out: Path, direction: str = "random", w: int = None, h: int = None, grade: str = "",
+                            subject_center: dict | None = None, crop_box: dict | None = None) -> list[str]:
     """Build ffmpeg command for Ken Burns effect on a static image — motion 29.5.
 
     Args:
@@ -2229,7 +2333,7 @@ def _ffmpeg_ken_burns_image(src: Path, duration: float, out: Path, direction: st
     """
     if direction == "random":
         direction = random.choice(list(KEN_BURNS_DIRECTIONS))
-    vf = _ken_burns_filter(direction, w, h, grade=grade)
+    vf = _ken_burns_filter(direction, w, h, grade=grade, subject_center=subject_center, crop_box=crop_box)
     # motion 29.5 Ken Burns verified — log for journalctl proof
     logger.debug("_ffmpeg_ken_burns_image motion 29.5 direction=%s duration=%.2f", direction, duration)
     return [
@@ -2862,17 +2966,27 @@ STALE_JOB_TIMEOUT_SECONDS = int(
 )  # active longer than this without a heartbeat update = orphaned worker
 
 
-async def recover_stale_jobs() -> int:
+async def recover_stale_jobs(max_age_seconds: float | None = None) -> int:
     """Mark active-pipeline jobs whose worker vanished (crash/restart) as failed.
 
     Prevents phantom 'rendering/queued/preparing_assets' entries from wedging
     the dashboard counts forever. Returns the number of jobs recovered.
+
+    ``max_age_seconds=0`` recovers every active job regardless of age.
+    Startup passes 0: this process has not started any worker yet, so
+    every active job in the DB is orphaned by definition — waiting out
+    the 60-minute heartbeat window only leaves renders blocked with 409.
     """
     db = get_db()
-    cutoff = _now() - timedelta(seconds=STALE_JOB_TIMEOUT_SECONDS)
+    age = STALE_JOB_TIMEOUT_SECONDS if max_age_seconds is None else max_age_seconds
+    cutoff = _now() - timedelta(seconds=age)
     active = list(ACTIVE_RENDER_STATUS_VALUES)
+    if age <= 0:
+        query = {"status": {"$in": active}}
+    else:
+        query = {"status": {"$in": active}, "updated_at": {"$lt": cutoff}}
     cursor = db.render_jobs.find(
-        {"status": {"$in": active}, "updated_at": {"$lt": cutoff}},
+        query,
         {"_id": 0, "id": 1, "status": 1, "project_id": 1},
     )
     stale = await cursor.to_list(100)
@@ -2967,7 +3081,62 @@ async def _release_side_effects(
 
 
 RENDER_MIN_BUDGET_SECONDS = 180
-RENDER_SECONDS_PER_VIDEO_SECOND = 4
+RENDER_SECONDS_PER_VIDEO_SECOND = 6
+RENDER_BUDGET_OVERHEAD_CAP_SECONDS = 1800
+
+
+def _render_budget_multiplier() -> float:
+    """Budget multiplier, env-tunable without a redeploy.
+
+    FF_RENDER_SECONDS_PER_VIDEO_SECOND overrides the default 6x; values
+    outside 1..30 (or unparseable) fall back to the default so a typo in
+    the env can never produce a zero or runaway budget.
+    """
+    raw = os.environ.get("FF_RENDER_SECONDS_PER_VIDEO_SECOND", "")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return float(RENDER_SECONDS_PER_VIDEO_SECOND)
+    if not (1.0 <= value <= 30.0):
+        return float(RENDER_SECONDS_PER_VIDEO_SECOND)
+    return value
+
+
+def render_budget_seconds(target_seconds: float) -> float:
+    """Total render time budget for a video of ``target_seconds``.
+
+    The multiplier (default 6x) covers downloads + encodes + concat on
+    this host: measured need for a 60s/14-cut render was ~275s against
+    the old 4x budget of 240s. The overhead cap keeps long-form budgets
+    sane — a 30-minute render gets duration + 30 minutes (3600s), not
+    6x duration (3 hours). QA judging time is excluded separately via
+    _budget_pause: it is network-bound and already bounded by the judge
+    budget cap, so it must not eat the encode budget.
+    """
+    duration = max(0.0, float(target_seconds or 0.0))
+    scaled = duration * _render_budget_multiplier()
+    capped = min(scaled, duration + RENDER_BUDGET_OVERHEAD_CAP_SECONDS)
+    return max(float(RENDER_MIN_BUDGET_SECONDS), capped)
+
+
+@asynccontextmanager
+async def _budget_pause(deadline):
+    """Exclude network-bound QA judging from the render time budget.
+
+    The deadline is disarmed for the duration of the block and re-armed
+    with exactly the remaining time it had on entry, so judging can
+    neither consume the encode budget nor extend it.
+    """
+    loop = asyncio.get_running_loop()
+    when = deadline.when()
+    remaining = None if when is None else max(0.0, when - loop.time())
+    if remaining is not None:
+        deadline.reschedule(None)
+    try:
+        yield
+    finally:
+        if remaining is not None:
+            deadline.reschedule(loop.time() + remaining)
 
 
 @asynccontextmanager
@@ -3005,6 +3174,31 @@ async def _run_render(job_id: str, project_id: str):
         # Fetch job for per-render overrides (burn_subtitles, aspect_ratio) — default on for captions, 9:16 default
         job_doc = await db.render_jobs.find_one({"id": job_id}, {"_id": 0}) or {}
         project = await db.projects.find_one({"id": project_id}, {"_id": 0})
+        # Attribute render-QA judge spend to this project/job: without a
+        # cost context, QA events land with project_id=None and vanish
+        # from per-video receipts.
+        try:
+            from . import cost_telemetry as _ct
+
+            _ct.set_context(
+                project_id=project_id,
+                job_id=job_id,
+                user_id=(project or {}).get("owner_id") or (project or {}).get("user_id"),
+            )
+        except Exception:
+            pass
+        # Spend brake + preflight (Troy, 14 Dec 2026): render QA shares
+        # the attach run's spend ceiling; balances are recorded on the
+        # job before any judge call can spend.
+        try:
+            from . import api_limits as _al_render
+            from . import spend_guard as _sg
+
+            _al_render.bind_run_project(project_id)
+            _preflight = await _sg.preflight_balances()
+            await _set_job(job_id, spend_preflight=_preflight)
+        except Exception:
+            logger.warning("render spend preflight failed job=%s", job_id, exc_info=True)
         # The render is validated and released under the mode it was submitted with.
         # Mode switches are refused while the job is active, so a difference here
         # means the submission was not serialized: refuse to run rather than guess.
@@ -3056,7 +3250,7 @@ async def _run_render(job_id: str, project_id: str):
             )
 
         timing = TimingContract.from_project(project)
-        budget_seconds = max(RENDER_MIN_BUDGET_SECONDS, timing.target_seconds * RENDER_SECONDS_PER_VIDEO_SECOND)
+        budget_seconds = render_budget_seconds(timing.target_seconds)
         deadline.reschedule(budget_started + budget_seconds)
         scenes = normalize_scene_timeline(
             scenes,
@@ -3253,7 +3447,13 @@ async def _run_render(job_id: str, project_id: str):
         progress_per_second = 40 / timing.target_seconds
 
         async def verify_range(command, seconds, scene, cut):
-            verdict = await inspect_render_range(command, seconds, scene, project, work_dir)
+            if _scene_is_user_only(assets, scene.get("id")):
+                # The user's own footage: relevance is the user's call.
+                # Motion/format checks already ran during resolution.
+                verdict = {"accepted": True, "score": None, "reason": "user_footage_not_relevance_judged"}
+            else:
+                async with _budget_pause(deadline):
+                    verdict = await inspect_render_range(command, seconds, scene, project, work_dir)
             range_reviews.append({
                 **verdict, "scene_number": scene.get("scene_number"), "cut": cut,
                 "output_start": round(encoded_seconds, 3),
@@ -3262,9 +3462,15 @@ async def _run_render(job_id: str, project_id: str):
                 "duration": seconds,
             })
             if verdict.get("accepted") is not True:
-                await _set_job(job_id, current_step="visual_relevance_blocked", release_eligible=False,
-                               visual_relevance={"status": "BLOCKED", "ranges": range_reviews})
-                raise RuntimeError(f"Scene {scene.get('scene_number')} cut {cut}: {verdict.get('reason')}")
+                reason = str(verdict.get("reason") or "")
+                # Pride2 round-2 C: a content rejection is recoverable
+                # (caller tries an alternate source); a dead judge is not.
+                if reason in ("vision_failed", "vision_unconfigured",
+                              "paid_api_not_authorised", "judge_budget_exhausted"):
+                    await _set_job(job_id, current_step="visual_relevance_blocked", release_eligible=False,
+                                   visual_relevance={"status": "BLOCKED", "ranges": range_reviews})
+                    raise RuntimeError(f"Scene {scene.get('scene_number')} cut {cut}: {reason}")
+            return verdict
 
         # Intro clip — CONSTITUTION §5: uses hook footage + dark overlay + title
         intro_out = work_dir / "clip_000_intro.mp4"
@@ -3276,7 +3482,9 @@ async def _run_render(job_id: str, project_id: str):
                 cmd = _ffmpeg_intro_from_video(hook_path, intro_duration, intro_out, intro_title, work_dir, w=W, h=H)
             else:
                 cmd = _ffmpeg_intro_from_image(intro_fallback_img, intro_duration, intro_out, intro_title, work_dir, w=W, h=H)
-            await verify_range(cmd, intro_duration, scenes[0], "intro")
+            _intro_verdict = await verify_range(cmd, intro_duration, scenes[0], "intro")
+            if _intro_verdict.get("accepted") is not True:
+                raise RuntimeError(f"Scene 1 cut intro: {_intro_verdict.get('reason')}")
             planned_encodes.append((cmd, intro_duration, 45, 45 + intro_duration * progress_per_second, "intro"))
             clips.append(intro_out)
             encoded_seconds += intro_duration
@@ -3289,6 +3497,7 @@ async def _run_render(job_id: str, project_id: str):
             dur_cache: dict[str, Optional[float]] = {}
             use_count: dict[int, int] = {}
             last_used: dict[int, float] = {}
+            rejected_sources: set[int] = set()
             t_cursor = 0.0
             # Reuse schedule: (source, pass) per sub-clip. Own clips first,
             # borrowed neighbours once, never back to back when avoidable.
@@ -3312,62 +3521,118 @@ async def _run_render(job_id: str, project_id: str):
                     chosen = min(j, len(visuals) - 1)
                 if reuse_plan:
                     chosen = reuse_plan[j][0]
-                path, kind = visuals[chosen]
-                # Seek pass advances each time the same source repeats
-                pass_num = use_count.get(chosen, 0)
-                use_count[chosen] = pass_num + 1
+                async def _build_cut_cmd(chosen_idx, pass_num):
+                    path, kind = visuals[chosen_idx]
+                    # ── Image vs video branching with Ken Burns ──
+                    # When media_type == 'image' or 'stock_image' or extension jpg/png,
+                    # we have kind == 'image' (from _resolve_scene_visual). Images get
+                    # a Ken Burns slow zoom/pan via apply_ken_burns_effect / zoompan so
+                    # they are not static holds. Video as-is.
+                    # Detection also covers stock.py source=unsplash or width/height no duration.
+                    is_image = (
+                        kind == "image"
+                        or _is_image_path(path)
+                    )
+                    if not is_image and kind == "video":
+                        if str(path) not in dur_cache:
+                            dur_cache[str(path)] = await _probe_duration_seconds(path)
+                        src_dur = dur_cache[str(path)]
+                        motion = None
+                        if reuse_plan:
+                            # A repeat gets a new in-point and a slow zoom/pan,
+                            # so the boundary is still a visible cut.
+                            offset = reuse_offset(pass_num, dur, src_dur)
+                            motion = video_reuse_motion(pass_num, chosen_idx)
+                        elif src_dur and src_dur > dur:
+                            offset = (pass_num * dur) % max(0.1, src_dur - dur)
+                        else:
+                            offset = 0.0
+                        cmd = _ffmpeg_normalise_video(path, dur, out, start_offset=offset,
+                                                       punch_in=(j % 2 == 1), w=W, h=H,
+                                                       motion=motion, grade=style_grade(project))
+                        if motion:
+                            logger.info("FOOTAGE_REUSE_CLIP scene=%02d clip=%02d source=%d pass=%d offset=%.2f motion=%s",
+                                        i + 1, j + 1, chosen, pass_num, offset, motion)
+                    elif is_image:
+                        # Ken Burns: duration = scene duration chunk, direction random per clip
+                        # Example ffmpeg: -vf "scale=iw*2:ih*2,zoompan=d=1:s=1280x720:z='min(pzoom+0.0015,1.5)'..."
+                        # We use WIDTHxHEIGHT for 1920x1080 output, 30fps, keep aspect.
+                        # Randomize direction: zoom_in, zoom_out, pan_left, pan_right
+                        direction = KEN_BURNS_DIRECTIONS[(i + j) % len(KEN_BURNS_DIRECTIONS)]
+                        if reuse_plan:
+                            # Each use of the same still moves a different way.
+                            direction = ken_burns_direction(KEN_BURNS_DIRECTIONS, i, chosen_idx, pass_num)
+                        # Also support explicit check as per task wiring pseudocode:
+                        # if is_image: clip = apply_ken_burns_effect(downloaded_path, scene_duration)
+                        # Here we call the builder:
+                        _meta = _VISUAL_META.get(str(path), {})
+                        cmd = _ffmpeg_ken_burns_image(path, dur, out, direction=direction, w=W, h=H, grade=style_grade(project),
+                                                      subject_center=_meta.get("subject_center"), crop_box=_meta.get("crop"))
+                        logger.info("KEN_BURNS_APPLIED scene=%02d clip=%02d direction=%s duration=%.2f image=%s motion 29.5",
+                                    i + 1, j + 1, direction, dur, Path(path).name)
+                        print(f"[RENDER] KEN_BURNS motion 29.5 scene={i+1} clip={j+1} direction={direction}", flush=True)
+                    else:
+                        # Fallback static image (should not happen — but keep old path)
+                        cmd = _ffmpeg_normalise_image(path, dur, out, w=W, h=H)
+                    return cmd
+                # Pride2 round-2 C: on a range-QA rejection, swap in the
+                # scene's next source and re-verify (bounded), instead of
+                # failing the whole render after encode spend.
+                _attempt_order = [chosen] + [vi for vi in range(len(visuals)) if vi != chosen]
+                _accepted_cmd = None
+                _last_verdict = None
+                _judged = 0
+                for _attempt_idx in _attempt_order:
+                    if _attempt_idx in rejected_sources or _judged >= 3:
+                        continue
+                    _judged += 1
+                    _cmd_try = await _build_cut_cmd(_attempt_idx, use_count.get(_attempt_idx, 0))
+                    _verdict = await verify_range(_cmd_try, dur, scene, j + 1)
+                    if _verdict.get("accepted") is True:
+                        _accepted_cmd = _cmd_try
+                        chosen = _attempt_idx
+                        break
+                    rejected_sources.add(_attempt_idx)
+                    _last_verdict = _verdict
+                if _accepted_cmd is None:
+                    await _set_job(job_id, current_step="visual_relevance_blocked", release_eligible=False,
+                                   visual_relevance={"status": "BLOCKED", "ranges": range_reviews})
+                    raise RuntimeError(
+                        f"Scene {scene.get('scene_number')} cut {j + 1}: "
+                        f"{(_last_verdict or {}).get('reason') or 'no source passed range QA'}")
+                cmd = _accepted_cmd
+                use_count[chosen] = use_count.get(chosen, 0) + 1
                 last_used[chosen] = t_cursor
                 t_cursor += dur
-                # ── Image vs video branching with Ken Burns ──
-                # When media_type == 'image' or 'stock_image' or extension jpg/png,
-                # we have kind == 'image' (from _resolve_scene_visual). Images get
-                # a Ken Burns slow zoom/pan via apply_ken_burns_effect / zoompan so
-                # they are not static holds. Video as-is.
-                # Detection also covers stock.py source=unsplash or width/height no duration.
-                is_image = (
-                    kind == "image"
-                    or _is_image_path(path)
-                )
-                if not is_image and kind == "video":
-                    if str(path) not in dur_cache:
-                        dur_cache[str(path)] = await _probe_duration_seconds(path)
-                    src_dur = dur_cache[str(path)]
-                    motion = None
-                    if reuse_plan:
-                        # A repeat gets a new in-point and a slow zoom/pan,
-                        # so the boundary is still a visible cut.
-                        offset = reuse_offset(pass_num, dur, src_dur)
-                        motion = video_reuse_motion(pass_num, chosen)
-                    elif src_dur and src_dur > dur:
-                        offset = (pass_num * dur) % max(0.1, src_dur - dur)
-                    else:
-                        offset = 0.0
-                    cmd = _ffmpeg_normalise_video(path, dur, out, start_offset=offset,
-                                                   punch_in=(j % 2 == 1), w=W, h=H,
-                                                   motion=motion, grade=style_grade(project))
-                    if motion:
-                        logger.info("FOOTAGE_REUSE_CLIP scene=%02d clip=%02d source=%d pass=%d offset=%.2f motion=%s",
-                                    i + 1, j + 1, chosen, pass_num, offset, motion)
-                elif is_image:
-                    # Ken Burns: duration = scene duration chunk, direction random per clip
-                    # Example ffmpeg: -vf "scale=iw*2:ih*2,zoompan=d=1:s=1280x720:z='min(pzoom+0.0015,1.5)'..."
-                    # We use WIDTHxHEIGHT for 1920x1080 output, 30fps, keep aspect.
-                    # Randomize direction: zoom_in, zoom_out, pan_left, pan_right
-                    direction = KEN_BURNS_DIRECTIONS[(i + j) % len(KEN_BURNS_DIRECTIONS)]
-                    if reuse_plan:
-                        # Each use of the same still moves a different way.
-                        direction = ken_burns_direction(KEN_BURNS_DIRECTIONS, i, chosen, pass_num)
-                    # Also support explicit check as per task wiring pseudocode:
-                    # if is_image: clip = apply_ken_burns_effect(downloaded_path, scene_duration)
-                    # Here we call the builder:
-                    cmd = _ffmpeg_ken_burns_image(path, dur, out, direction=direction, w=W, h=H, grade=style_grade(project))
-                    logger.info("KEN_BURNS_APPLIED scene=%02d clip=%02d direction=%s duration=%.2f image=%s motion 29.5",
-                                i + 1, j + 1, direction, dur, Path(path).name)
-                    print(f"[RENDER] KEN_BURNS motion 29.5 scene={i+1} clip={j+1} direction={direction}", flush=True)
-                else:
-                    # Fallback static image (should not happen — but keep old path)
-                    cmd = _ffmpeg_normalise_image(path, dur, out, w=W, h=H)
-                await verify_range(cmd, dur, scene, j + 1)
+                # Pride2/Astra#1: headline overlays the opening footage
+                # (no silent title card; narration starts at frame 1).
+                if i == 0 and j == 0 and intro_title and not intro_duration:
+                    # Measured wrap/shrink: a fixed 54pt single line ran
+                    # long titles off both frame edges (14 Dec 2026).
+                    _wrapped, _font_size, _title_y = _intro_title_placement(
+                        intro_title, width=W, height=H)
+                    _title_file = work_dir / "opening_title.txt"
+                    _title_file.write_text(_wrapped, encoding="utf-8")
+                    _vf_i = cmd.index("-vf") + 1
+                    cmd[_vf_i] = cmd[_vf_i] + (
+                        f",drawtext=textfile='{_title_file}':fontsize={_font_size}:fontcolor=white"
+                        f":borderw=3:bordercolor=black@0.85:box=1:boxcolor=black@0.45:boxborderw=18:x=(w-text_w)/2:y={_title_y}"
+                        f":line_spacing=8:enable='lt(t,2.5)'")
+                # Outro card: project.outro_text overlays the final clip's
+                # last seconds (series end card, Episode 0 14 Dec 2026).
+                # Unset outro_text leaves every other render unchanged.
+                _outro = str((project or {}).get("outro_text") or "").strip()
+                if _outro and i == len(scene_visuals) - 1 and j == len(subclips) - 1:
+                    _wrapped, _font_size, _title_y = _intro_title_placement(
+                        _outro.upper(), width=W, height=H)
+                    _title_file = work_dir / "outro_title.txt"
+                    _title_file.write_text(_wrapped, encoding="utf-8")
+                    _vf_i = cmd.index("-vf") + 1
+                    _outro_start = max(0.0, dur - 3.0)
+                    cmd[_vf_i] = cmd[_vf_i] + (
+                        f",drawtext=textfile='{_title_file}':fontsize={_font_size}:fontcolor=white"
+                        f":borderw=3:bordercolor=black@0.85:box=1:boxcolor=black@0.45:boxborderw=18:x=(w-text_w)/2:y={_title_y}"
+                        f":line_spacing=8:enable='gte(t,{_outro_start:.2f})'")
                 planned_encodes.append((cmd, dur, progress_start, progress_end,
                                         f"scene_{i+1:02d}_clip_{j+1:02d}"))
                 clips.append(out)
@@ -3665,15 +3930,25 @@ async def _run_render(job_id: str, project_id: str):
             await _set_job(job_id, video_qa=qa_result)
         else:
             await _set_job(job_id, status="verifying", current_step="video_qa", progress=96)
-            raw_qa = await asyncio.to_thread(
-                run_video_qa,
-                final,
-                job_id,
-                out_dir / "qa_runs",
-                visual_evaluator=configured_vision_evaluator(),
-                policy=QAPolicy(require_audio=True),
-            )
+            qa_evaluator = configured_vision_evaluator()
+            async with _budget_pause(deadline):
+                raw_qa = await asyncio.to_thread(
+                    run_video_qa,
+                    final,
+                    job_id,
+                    out_dir / "qa_runs",
+                    visual_evaluator=qa_evaluator,
+                    policy=QAPolicy(require_audio=True),
+                )
             qa_result = evaluate_release_eligibility(raw_qa, qa_enabled=True)
+            try:
+                from . import api_limits as _al_qa_label
+
+                qa_result = {**qa_result,
+                             "judge_provider": getattr(qa_evaluator, "last_provider", None) or _al_qa_label.judge_provider(),
+                             "run_budget": _al_qa_label.run_budget_snapshot(project_id)}
+            except Exception:
+                pass
             await _set_job(job_id, video_qa=qa_result)
         if not qa_result.get("release_eligible"):
             qa_block_error = RuntimeError(

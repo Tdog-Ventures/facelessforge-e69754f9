@@ -5,6 +5,7 @@ import {
   LogOut, Users, BarChart3, Boxes, ShieldCheck, Video, CreditCard, Zap,
 } from "lucide-react";
 import { useAuth } from "../lib/auth";
+import robotMark from "../assets/robot-mark.png";
 
 const NAV_ITEMS = [
   { to: "/app", icon: LayoutDashboard, label: "Dashboard", end: true, testId: "nav-dashboard" },
@@ -41,15 +42,11 @@ export default function Sidebar({ open = true, onClose }) {
       style={{ boxShadow: "0 0 20px var(--ff-glow)" }}
     >
       <div className="h-16 flex items-center gap-3 px-5 border-b border-[var(--ff-border)]">
-        <div
-          className="w-8 h-8 flex items-center justify-center bg-[var(--ff-primary)] text-white font-black font-mono text-lg rounded-md"
-        >
-          F
-        </div>
+<img src={robotMark} alt="FacelessForge robot" width="36" height="36" className="rounded-full shrink-0" />
         <div className="flex flex-col leading-none">
           <span className="font-semibold tracking-tight text-[var(--ff-text)]">FacelessForge</span>
           <span className="font-mono text-[9px] text-[var(--ff-text-dim)] tracking-widest uppercase mt-1">
-            Creator OS
+            By EthinX Solutions
           </span>
         </div>
       </div>

@@ -20,8 +20,8 @@ export default function VoiceoverCard({
     <div
       data-testid={`vo-card-${asset.id}`}
       className={`border rounded-sm bg-[var(--ff-surface)] p-4 space-y-3 ${
-        isSelected ? "border-[#00FF66] shadow-[0_0_0_1px_#00FF66]" :
-        isRejected ? "border-[#FF3366]/40 opacity-70" :
+        isSelected ? "border-[#10B981] shadow-[0_0_0_1px_#10B981]" :
+        isRejected ? "border-[#F46E7A]/40 opacity-70" :
         "border-[var(--ff-border)]"
       }`}
     >
@@ -35,12 +35,12 @@ export default function VoiceoverCard({
               className="font-mono text-[9px] uppercase tracking-widest px-1.5 py-0.5 rounded-sm border"
               style={
                 isSelected
-                  ? { color: "#00FF66", background: "rgba(0,255,102,0.12)", borderColor: "#00FF66" }
+                  ? { color: "#10B981", background: "rgba(0,255,102,0.12)", borderColor: "#10B981" }
                   : isRejected
-                  ? { color: "#FF3366", background: "rgba(255,51,102,0.1)", borderColor: "#FF3366" }
+                  ? { color: "#F46E7A", background: "rgba(255,51,102,0.1)", borderColor: "#F46E7A" }
                   : asset.mock
-                  ? { color: "#FFB020", background: "rgba(255,176,32,0.1)", borderColor: "#FFB020" }
-                  : { color: "#00E5FF", background: "rgba(0,229,255,0.1)", borderColor: "#00E5FF" }
+                  ? { color: "#D4AF37", background: "rgba(255,176,32,0.1)", borderColor: "#D4AF37" }
+                  : { color: "#B08D57", background: "rgba(0,229,255,0.1)", borderColor: "#B08D57" }
               }
             >
               {isSelected ? "Selected" : isRejected ? "Rejected" : asset.mock ? "Mock" : "Generated"}
@@ -72,7 +72,7 @@ export default function VoiceoverCard({
               data-testid={`vo-select-${asset.id}`}
               onClick={() => onSelect(asset)}
               disabled={isWorking}
-              className="flex items-center gap-1 font-mono text-[10px] uppercase tracking-widest bg-[#00FF66] text-black hover:bg-[#33FF80] px-2 py-1 rounded-sm disabled:opacity-50"
+              className="flex items-center gap-1 font-mono text-[10px] uppercase tracking-widest bg-[#10B981] text-black hover:bg-[#10B981] px-2 py-1 rounded-sm disabled:opacity-50"
             >
               {isWorking ? <Loader2 size={11} className="animate-spin" /> : <Star size={11} strokeWidth={2} />}
               Select
@@ -83,7 +83,7 @@ export default function VoiceoverCard({
               data-testid={`vo-reject-${asset.id}`}
               onClick={() => onReject(asset)}
               disabled={isWorking}
-              className="flex items-center gap-1 font-mono text-[10px] uppercase tracking-widest border border-[#FF3366]/40 text-[var(--ff-error)] hover:bg-[#FF3366]/10 px-2 py-1 rounded-sm disabled:opacity-50"
+              className="flex items-center gap-1 font-mono text-[10px] uppercase tracking-widest border border-[#F46E7A]/40 text-[var(--ff-error)] hover:bg-[#F46E7A]/10 px-2 py-1 rounded-sm disabled:opacity-50"
             >
               <XIcon size={11} strokeWidth={2} />
               Reject
@@ -101,7 +101,7 @@ export default function VoiceoverCard({
             data-testid={`vo-delete-${asset.id}`}
             onClick={() => onDelete(asset)}
             disabled={isWorking}
-            className="flex items-center gap-1 font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)] hover:text-[var(--ff-error)] hover:border-[#FF3366] border border-[var(--ff-border)] px-2 py-1 rounded-sm transition-colors disabled:opacity-50 ml-auto"
+            className="flex items-center gap-1 font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)] hover:text-[var(--ff-error)] hover:border-[#F46E7A] border border-[var(--ff-border)] px-2 py-1 rounded-sm transition-colors disabled:opacity-50 ml-auto"
           >
             {isWorking ? <Loader2 size={11} className="animate-spin" /> : <Trash2 size={11} strokeWidth={1.5} />}
           </button>

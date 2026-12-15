@@ -82,7 +82,7 @@ export default function BillingBar() {
   const pct = monthly > 0 ? Math.round((remaining / monthly) * 100) : 0;
   const exhausted = !credits?.operator_unmetered && remaining <= 0;
   const low = !credits?.operator_unmetered && (exhausted || pct < 20);
-  const barColor = exhausted ? "bg-red-500" : low ? "bg-amber-500" : pct < 50 ? "bg-blue-500" : "bg-emerald-500";
+  const barColor = exhausted ? "bg-rose-500" : low ? "bg-amber-500" : pct < 50 ? "bg-amber-500" : "bg-emerald-500";
   const resetLabel = (() => {
     if (!resetAt) return "";
     try {
@@ -93,7 +93,7 @@ export default function BillingBar() {
 
   return (
     <div className="flex items-center gap-3 font-mono text-[11px] w-full">
-      <div className={`flex items-center gap-2 px-2 py-1 rounded-md border flex-1 max-w-[420px] ${exhausted ? "border-red-500/40 bg-red-500/10 text-[var(--ff-error)]" : low ? "border-amber-500/40 bg-amber-500/10 text-[var(--ff-warning)]" : "border-[var(--ff-border)] bg-[var(--ff-surface)] text-[var(--ff-text)]"}`}>
+      <div className={`flex items-center gap-2 px-2 py-1 rounded-md border flex-1 max-w-[420px] ${exhausted ? "border-rose-500/40 bg-rose-500/10 text-[var(--ff-error)]" : low ? "border-amber-500/40 bg-amber-500/10 text-[var(--ff-warning)]" : "border-[var(--ff-border)] bg-[var(--ff-surface)] text-[var(--ff-text)]"}`}>
         <Coins size={12} strokeWidth={1.5} />
         <span data-testid="billing-credits">{credits?.operator_unmetered ? "Admin production access" : `${remaining}/${monthly} credits`}</span>
         <span className="text-[9px] uppercase tracking-widest px-1 py-0.5 bg-[var(--ff-track)] text-[var(--ff-text-muted)] rounded-sm">{plan}</span>
@@ -104,11 +104,11 @@ export default function BillingBar() {
         {exhausted && resetLabel && <span data-testid="billing-reset" className="text-[9px] text-[var(--ff-error)] ml-1">resets {resetLabel}</span>}
       </div>
       {exhausted ? (
-        <Link to="/pricing" data-testid="billing-upgrade" title={`0 left, resets ${resetLabel}`} className="flex items-center gap-1 text-[var(--ff-error)] hover:text-[var(--ff-text)] border border-red-500/30 hover:border-red-500 px-2 py-1 rounded-md transition-colors">
+        <Link to="/pricing" data-testid="billing-upgrade" title={`0 left, resets ${resetLabel}`} className="flex items-center gap-1 text-[var(--ff-error)] hover:text-[var(--ff-text)] border border-rose-500/30 hover:border-rose-500 px-2 py-1 rounded-md transition-colors">
           <Zap size={12} /> 0 left, resets {resetLabel || "next cycle"} →
         </Link>
       ) : low ? (
-        <Link to="/pricing" data-testid="billing-upgrade" className="flex items-center gap-1 text-[var(--ff-primary)] hover:text-[var(--ff-text)] border border-blue-500/30 hover:border-blue-500 px-2 py-1 rounded-md transition-colors">
+        <Link to="/pricing" data-testid="billing-upgrade" className="flex items-center gap-1 text-[var(--ff-primary)] hover:text-[var(--ff-text)] border border-amber-500/30 hover:border-amber-500 px-2 py-1 rounded-md transition-colors">
           <Zap size={12} /> Upgrade
         </Link>
       ) : (

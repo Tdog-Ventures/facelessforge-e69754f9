@@ -51,8 +51,9 @@ export default function RegisterPage() {
           </div>
           <div className="space-y-2">
             <label className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)]">Password</label>
-            <input data-testid="register-password" type="password" minLength={6} required value={form.password} onChange={update("password")}
+            <input data-testid="register-password" type="password" minLength={12} required value={form.password} onChange={update("password")}
               className="w-full bg-[var(--ff-surface)] border border-[var(--ff-border)] px-3 py-2.5 text-sm rounded-sm focus:border-[var(--ff-accent)]" />
+            <p className="text-[11px] text-[var(--ff-text-muted)]">At least 12 characters — a short phrase works well.</p>
           </div>
           <div className="space-y-2">
             <label className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)]">Role</label>
@@ -70,7 +71,7 @@ export default function RegisterPage() {
             data-testid="register-submit"
             type="submit"
             disabled={loading}
-            className="w-full bg-[#00E5FF] text-black font-semibold text-sm py-2.5 rounded-sm hover:bg-[#33EFFF] disabled:opacity-60 flex items-center justify-center gap-2 transition-colors"
+            className="w-full bg-[#B08D57] text-black font-semibold text-sm py-2.5 rounded-sm hover:bg-[#D4AF37] disabled:opacity-60 flex items-center justify-center gap-2 transition-colors"
           >
             {loading ? <Loader2 size={14} className="animate-spin" /> : <ArrowRight size={14} strokeWidth={2} />}
             {loading ? "Creating" : "Create account"}
@@ -78,7 +79,7 @@ export default function RegisterPage() {
 
           <div className="pt-2 border-t border-[var(--ff-border)] text-center">
             <span className="text-xs text-[var(--ff-text-dim)]">Already have one? </span>
-            <Link to="/login" className="text-xs text-[var(--ff-accent)] hover:text-[#33EFFF]" data-testid="goto-login">
+            <Link to="/login" className="text-xs text-[var(--ff-accent)] hover:text-[#D4AF37]" data-testid="goto-login">
               Sign in
             </Link>
           </div>

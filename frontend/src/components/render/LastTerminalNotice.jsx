@@ -27,7 +27,7 @@ export default function LastTerminalNotice({ job, canEdit, starting, onRetry }) 
 
   const failed = status === "failed";
   const Icon = failed ? AlertCircle : StopIcon;
-  const accent = failed ? "#FF3366" : "#71717A";
+  const accent = failed ? "#F46E7A" : "#949DA8";
   const label = failed ? "Last render failed" : "Last render was cancelled";
 
   return (

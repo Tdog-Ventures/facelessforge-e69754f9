@@ -1,0 +1,11 @@
+{
+  "name": "FacelessForge MCP",
+  "description": "Read-only MCP access to FacelessForge: check connection status and inspect video project state. FacelessForge turns an idea into a YouTube-ready faceless video.",
+  "endpoint": "https://cinematic.ethinx.solutions/facelessforge/mcp/v1",
+  "transport": "streamable-http",
+  "authentication": "oauth2",
+  "documentationUrl": "https://facelessforge.ethinx.solutions/",
+  "tools": [
+    {"name": "connection_status", "description": "Report whether the FacelessForge MCP connection is healthy."}
+  ]
+}

@@ -11,10 +11,10 @@ const PLANS = [
     priceMonthly: "$29",
     priceYearly: "$290",
     credits: 150,
-    desc: "150 credits, 10 clips/30s scene, 3s each",
+    desc: "150 credits, 10-second scenes, 3+ clips each",
     icon: Zap,
     product_id: DODO_PRODUCT_IDS.basic,
-    features: ["150 credits / mo", "10 clips per 30s scene", "3s each asset", "7d trial"],
+    features: ["150 credits / mo", "10-second scenes", "3+ clips per scene", "7d trial"],
   },
   {
     key: "pro",
@@ -70,7 +70,7 @@ export default function PricingPageComponent() {
           <button
             data-testid="billing-toggle"
             onClick={() => setYearly(!yearly)}
-            className={`w-12 h-6 rounded-full p-1 transition-colors ${yearly ? "bg-[#00E5FF]" : "bg-[var(--ff-track)]"}`}
+            className={`w-12 h-6 rounded-full p-1 transition-colors ${yearly ? "bg-[#B08D57]" : "bg-[var(--ff-track)]"}`}
           >
             <div className={`w-4 h-4 bg-white rounded-full transition-transform ${yearly ? "translate-x-6" : ""}`} />
           </button>
@@ -79,11 +79,11 @@ export default function PricingPageComponent() {
       </div>
       <div className="max-w-5xl mx-auto grid grid-cols-1 md:grid-cols-3 gap-4">
         {PLANS.map((p) => (
-          <div key={p.key} data-testid={`pricing-card-${p.key}`} className={`border rounded-sm p-6 space-y-4 flex flex-col ${p.hero ? "border-[var(--ff-accent)] bg-[#00E5FF]/5" : "border-[var(--ff-border)] bg-[var(--ff-surface)]"}`}>
+          <div key={p.key} data-testid={`pricing-card-${p.key}`} className={`border rounded-sm p-6 space-y-4 flex flex-col ${p.hero ? "border-[var(--ff-accent)] bg-[#B08D57]/5" : "border-[var(--ff-border)] bg-[var(--ff-surface)]"}`}>
             <div className="flex items-center gap-2">
               <p.icon size={18} className={p.hero ? "text-[var(--ff-accent)]" : "text-[var(--ff-text-muted)]"} />
               <h3 className="font-semibold">{p.name}</h3>
-              {p.hero && <span className="ml-auto text-[9px] uppercase bg-[#00E5FF] text-black px-1.5 py-0.5">Most Popular</span>}
+              {p.hero && <span className="ml-auto text-[9px] uppercase bg-[#B08D57] text-black px-1.5 py-0.5">Most Popular</span>}
             </div>
             <div className="flex items-baseline gap-1">
               <span className="text-3xl font-bold">{yearly ? p.priceYearly : p.priceMonthly}</span>
@@ -102,7 +102,7 @@ export default function PricingPageComponent() {
               data-testid={`pricing-choose-${p.key}`}
               onClick={() => handleCheckout(p)}
               disabled={!!loading}
-              className={`w-full flex items-center justify-center gap-2 font-mono text-[11px] uppercase tracking-widest px-4 py-2 rounded-sm ${p.hero ? "bg-[#00E5FF] text-black" : "border border-[var(--ff-input-border)] text-[var(--ff-text)]"}`}
+              className={`w-full flex items-center justify-center gap-2 font-mono text-[11px] uppercase tracking-widest px-4 py-2 rounded-sm ${p.hero ? "bg-[#B08D57] text-black" : "border border-[var(--ff-input-border)] text-[var(--ff-text)]"}`}
             >
               {loading === p.key ? <Loader2 size={12} className="animate-spin" /> : null}
               {yearly ? `Choose ${p.name} Yearly` : `Choose ${p.name}`}

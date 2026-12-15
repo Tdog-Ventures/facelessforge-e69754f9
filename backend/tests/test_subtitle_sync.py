@@ -188,7 +188,9 @@ def test_short_final_cue_is_not_pulled_over_the_previous_cue():
     cues = build_cues_from_words(words, narration_start=narration_start, video_end=video_end)
     done_start = narration_start + 57.20
     assert cues[0]["text"] == "The counter."
-    assert cues[0]["end"] == narration_start + 57.05
+    # Pride2/Astra#4: the 0.8s minimum stretches this cue up to (never
+    # over) the next cue's start; it is not pulled earlier.
+    assert cues[0]["end"] == done_start
     assert cues[1]["text"] == "Done."
     assert cues[1]["start"] == done_start
     assert cues[1]["start"] >= cues[0]["end"]
@@ -225,7 +227,7 @@ def test_min_duration_does_not_cover_the_next_cue():
     assert cues[0]["end"] <= cues[1]["start"]
     assert cues[0]["end"] == cues[1]["start"]
     assert cues[0]["end"] > cues[0]["start"]
-    assert cues[1]["end"] == cues[1]["start"] + 0.5
+    assert cues[1]["end"] == cues[1]["start"] + 0.8  # Pride2/Astra#4 min cue
 
     srt_spans = _srt_spans(build_srt_from_words(words, intro_offset_seconds=0))
     ass_spans = _ass_spans(build_ass_karaoke(words, intro_offset_seconds=0))

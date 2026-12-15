@@ -93,7 +93,7 @@ export default function SharePanel({ projectId, share, projectStatus, canEdit, o
         {!shareable ? (
           <div className="text-sm text-[var(--ff-text-muted)]">
             Sharing becomes available once the project reaches{" "}
-            <span className="font-mono text-[#7B61FF]">METADATA_GENERATED</span> or later.
+            <span className="font-mono text-[#D4AF37]">METADATA_GENERATED</span> or later.
           </div>
         ) : !share?.enabled ? (
           <div className="space-y-3">
@@ -107,7 +107,7 @@ export default function SharePanel({ projectId, share, projectStatus, canEdit, o
                 data-testid="share-enable-btn"
                 onClick={enable}
                 disabled={busy}
-                className="inline-flex items-center gap-2 bg-[#00E5FF] text-black font-semibold text-sm px-4 py-2 rounded-sm hover:bg-[#33EFFF] disabled:opacity-60 transition-colors"
+                className="inline-flex items-center gap-2 bg-[#B08D57] text-black font-semibold text-sm px-4 py-2 rounded-sm hover:bg-[#D4AF37] disabled:opacity-60 transition-colors"
               >
                 {busy ? <Loader2 size={14} className="animate-spin" /> : <Share2 size={14} strokeWidth={2} />}
                 Enable share link
@@ -162,7 +162,7 @@ export default function SharePanel({ projectId, share, projectStatus, canEdit, o
                     data-testid="share-title-save"
                     onClick={saveTitle}
                     disabled={busy}
-                    className="bg-[#00E5FF] text-black px-2 py-2 rounded-sm hover:bg-[#33EFFF] transition-colors"
+                    className="bg-[#B08D57] text-black px-2 py-2 rounded-sm hover:bg-[#D4AF37] transition-colors"
                   >
                     <Check size={14} strokeWidth={2} />
                   </button>
@@ -214,7 +214,7 @@ export default function SharePanel({ projectId, share, projectStatus, canEdit, o
                   data-testid="share-regenerate-btn"
                   onClick={regenerate}
                   disabled={busy}
-                  className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-muted)] hover:text-[var(--ff-warning)] border border-[var(--ff-border)] hover:border-[#FFB020] px-3 py-2 rounded-sm transition-colors disabled:opacity-50"
+                  className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-muted)] hover:text-[var(--ff-warning)] border border-[var(--ff-border)] hover:border-[#D4AF37] px-3 py-2 rounded-sm transition-colors disabled:opacity-50"
                 >
                   {busy ? <Loader2 size={12} className="animate-spin" /> : <RefreshCcw size={12} strokeWidth={1.5} />}
                   Regenerate token
@@ -223,7 +223,7 @@ export default function SharePanel({ projectId, share, projectStatus, canEdit, o
                   data-testid="share-disable-btn"
                   onClick={disable}
                   disabled={busy}
-                  className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-muted)] hover:text-[var(--ff-error)] border border-[var(--ff-border)] hover:border-[#FF3366] px-3 py-2 rounded-sm transition-colors disabled:opacity-50"
+                  className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-muted)] hover:text-[var(--ff-error)] border border-[var(--ff-border)] hover:border-[#F46E7A] px-3 py-2 rounded-sm transition-colors disabled:opacity-50"
                 >
                   <EyeOff size={12} strokeWidth={1.5} /> Disable
                 </button>

@@ -242,7 +242,7 @@ export default function RenderPanel({
   return (
     <div className="space-y-6">
       {timing && (
-        <div className="border border-[var(--ff-accent)]/30 bg-[#00E5FF]/5 rounded-sm p-4" data-testid="timing-contract">
+        <div className="border border-[var(--ff-accent)]/30 bg-[#B08D57]/5 rounded-sm p-4" data-testid="timing-contract">
           <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-accent)] mb-3">
             Selected duration controls the final video
           </div>
@@ -268,7 +268,7 @@ export default function RenderPanel({
       <PrereqChecklist preflight={preflight} onRefresh={refreshAll} />
 
       {canEdit && preflight.autofit_suggestion && (
-        <div className="border border-[var(--ff-accent)]/30 bg-[#00E5FF]/5 rounded-sm px-4 py-3 flex items-center gap-3 flex-wrap">
+        <div className="border border-[var(--ff-accent)]/30 bg-[#B08D57]/5 rounded-sm px-4 py-3 flex items-center gap-3 flex-wrap">
           <p className="flex-1 text-sm text-[var(--ff-text)] min-w-[220px]">
             Narration runs {preflight.autofit_suggestion.voiceover_seconds?.toFixed(1)}s — apply a{" "}
             {preflight.autofit_suggestion.from}s → {preflight.autofit_suggestion.to}s duration fit?
@@ -290,7 +290,7 @@ export default function RenderPanel({
                 setFitting(false);
               }
             }}
-            className="font-mono text-[10px] uppercase tracking-widest bg-[#00E5FF] text-black px-3 py-2 rounded-sm hover:bg-[#33EFFF] disabled:opacity-50"
+            className="font-mono text-[10px] uppercase tracking-widest bg-[#B08D57] text-black px-3 py-2 rounded-sm hover:bg-[#D4AF37] disabled:opacity-50"
           >
             {fitting ? "Fitting…" : `Fit to ${preflight.autofit_suggestion.to}s`}
           </button>
@@ -324,7 +324,7 @@ export default function RenderPanel({
             <div>
               <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)] mb-2">Captions</div>
               <label className="flex items-center gap-2 text-sm text-[var(--ff-text)]">
-                <input type="checkbox" checked={burnSubtitles} onChange={(e) => setBurnSubtitles(e.target.checked)} className="h-4 w-4 accent-[#00E5FF] bg-[var(--ff-input-bg)] border-[var(--ff-input-border)] rounded" />
+                <input type="checkbox" checked={burnSubtitles} onChange={(e) => setBurnSubtitles(e.target.checked)} className="h-4 w-4 accent-[#B08D57] bg-[var(--ff-input-bg)] border-[var(--ff-input-border)] rounded" />
                 Burn captions into video
               </label>
               <p className="font-mono text-[10px] text-[var(--ff-text-dim)] mt-1">On = captions burned into the video. Untick for a clean video — SRT still saved for CapCut.</p>
@@ -384,7 +384,7 @@ export default function RenderPanel({
             onClick={start}
             disabled={!canRender || starting}
             title={!preflight.ok ? `Missing: ${preflight.issues.join(", ")}` : ""}
-            className="flex items-center gap-2 bg-[#00E5FF] text-black font-semibold text-sm px-5 py-2.5 rounded-sm hover:bg-[#33EFFF] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+            className="flex items-center gap-2 bg-[#B08D57] text-black font-semibold text-sm px-5 py-2.5 rounded-sm hover:bg-[#D4AF37] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
           >
             {starting ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
             {inProgress ? "Render running…" : completed ? "Render again" : "Start render"}

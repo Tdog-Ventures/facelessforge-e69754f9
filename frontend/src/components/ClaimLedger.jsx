@@ -27,7 +27,7 @@ export default function ClaimLedger({ projectId }) {
         <select value={form.factual_status} onChange={e=>setForm({...form, factual_status:e.target.value})} className="bg-[var(--ff-surface)] border border-[var(--ff-border)] px-2 py-1 text-xs rounded-sm">
           <option>firsthand</option><option>attributed</option><option>measured</option><option>inference</option>
         </select>
-        <button onClick={add} className="bg-blue-600 text-white text-xs px-3 py-1 rounded-sm">Add</button>
+        <button onClick={add} className="bg-[#B08D57] text-[#0B0B0A] text-xs px-3 py-1 rounded-sm">Add</button>
       </div>
       <div className="text-[10px] text-[var(--ff-text-muted)]">Model never invents first-person testing — use firsthand only with evidence.</div>
     </div>

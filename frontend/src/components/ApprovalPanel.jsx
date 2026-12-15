@@ -42,7 +42,7 @@ export default function ApprovalPanel({ projectId, jobId }) {
       <div className="text-xs font-mono break-all">manifest_hash: {hash?.checks ? JSON.stringify(hash).slice(0,60) : "..."}</div>
       <video src={manifest.video_hash ? `/api/projects/${projectId}/download` : ""} controls onTimeUpdate={handleWatch} className="w-full aspect-video bg-black" />
       <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={watch.completed} readOnly /> I watched entire video ({Math.round(watch.currentTime)}s / {Math.round(watch.duration)}s)</label>
-      <button onClick={approve} disabled={!watch.completed} className="w-full bg-blue-600 text-white text-xs font-mono uppercase tracking-widest px-3 py-2 rounded-sm disabled:opacity-50">Approve exact version</button>
+      <button onClick={approve} disabled={!watch.completed} className="w-full bg-[#B08D57] text-[#0B0B0A] text-xs font-mono uppercase tracking-widest px-3 py-2 rounded-sm disabled:opacity-50">Approve exact version</button>
       {!watch.completed && <div className="text-[10px] text-[var(--ff-warning)]">Approve disabled until watched</div>}
     </div>
   );

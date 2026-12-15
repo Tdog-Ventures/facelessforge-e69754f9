@@ -25,7 +25,7 @@ export default function SceneVoiceoverRow({
             data-testid={`vo-generate-scene-${scene.id}`}
             onClick={() => onGenerate(scene)}
             disabled={generating || !scene.narration_text}
-            className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-widest border border-[#7B61FF]/40 text-[#7B61FF] hover:bg-[#7B61FF]/10 disabled:opacity-50 px-3 py-1.5 rounded-sm transition-colors"
+            className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-widest border border-[#D4AF37]/40 text-[#D4AF37] hover:bg-[#D4AF37]/10 disabled:opacity-50 px-3 py-1.5 rounded-sm transition-colors"
           >
             {generating ? <Loader2 size={11} className="animate-spin" /> : <AudioLines size={11} />}
             {voiceovers.length > 0 ? "Regenerate" : "Generate"}

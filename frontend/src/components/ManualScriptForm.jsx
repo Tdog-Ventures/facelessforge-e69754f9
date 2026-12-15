@@ -77,7 +77,7 @@ export default function ManualScriptForm({ projectId, initialText = "", onSaved,
           data-testid="save-manual-script-btn"
           onClick={save}
           disabled={!validation.ok || saving}
-          className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-widest text-black bg-[#00E5FF] px-3 py-2 rounded-sm hover:bg-[#33EFFF] transition-colors disabled:opacity-50"
+          className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-widest text-black bg-[#B08D57] px-3 py-2 rounded-sm hover:bg-[#D4AF37] transition-colors disabled:opacity-50"
         >
           {saving ? <Loader2 size={12} className="animate-spin" /> : <Save size={12} strokeWidth={1.8} />}
           Save Script

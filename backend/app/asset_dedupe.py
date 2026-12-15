@@ -16,6 +16,13 @@ STOPWORDS = frozenset(
 MIN_TITLE_TOKENS = 3
 MIN_SHARED_TOKENS = 3
 MIN_JACCARD = 0.25
+# Web-archive items are distinct catalogued documents (each Commons photo
+# is its own photograph, however similar the catalogue titles read).
+# Title similarity must not reject them: at 10s scenes it starved scenes
+# below the 3-distinct-clip render floor while the judge scored the same
+# photos 90-100 (13 Dec 2026). Identity dedupe (external id / preview
+# URL) and the per-frame judge still apply to archive candidates.
+WEB_ARCHIVE_SOURCES = frozenset({"wikimedia_commons", "internet_archive"})
 
 
 def title_tokens(title: str) -> set[str]:
@@ -55,10 +62,13 @@ def filter_distinct_titles(
     fingerprints = [str(title or "") for title in existing_titles if str(title or "").strip()]
     for candidate in candidates:
         title = str(candidate.get("title") or candidate.get("name") or "").strip()
-        if title and any(titles_are_near_duplicates(title, prior) for prior in fingerprints):
+        is_archive = str(candidate.get("source") or "").strip().lower() in WEB_ARCHIVE_SOURCES
+        if title and not is_archive and any(
+            titles_are_near_duplicates(title, prior) for prior in fingerprints
+        ):
             rejected.append(candidate)
             continue
         kept.append(candidate)
-        if title:
+        if title and not is_archive:
             fingerprints.append(title)
     return kept, rejected

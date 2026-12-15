@@ -54,7 +54,9 @@ def test_scene_plan_overrides_model_narration_with_exact_script(monkeypatch):
         _project(), {"full_script": script_text},
     ))
 
-    assert len(scenes) == 2
+    # 10s scenes (13 Dec 2026): 57.5s narration -> 6 scenes; the model's
+    # 2 scenes are padded to 6 without touching the script words.
+    assert len(scenes) == 6
     assert " ".join(scene["narration_text"] for scene in scenes) == script_text
     assert all("rewrote" not in scene["narration_text"] for scene in scenes)
     assert all("invented" not in scene["caption_text"] for scene in scenes)
@@ -71,7 +73,7 @@ def test_scene_plan_pads_missing_scenes_without_losing_script(monkeypatch):
         return fake_scenes
 
     monkeypatch.setattr(generation, "_llm_json", fake_llm)
-    project = dict(_project(), target_duration=120)  # 117.5s narration -> 4 scenes
+    project = dict(_project(), target_duration=120)  # 117.5s narration -> 12 at 10s, word guard caps 8 words to 4 scenes
     scenes = asyncio.run(generation.generate_scene_plan(
         project, {"full_script": script_text},
     ))

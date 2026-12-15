@@ -122,7 +122,7 @@ async def test_client_image_is_scene_bound_with_provenance(monkeypatch, fake_med
     assert doc["asset_type"] == "client_image"
     assert doc["scene_id"] == "s1"
     assert doc["source"] == "client_upload"
-    assert doc["provenance"] == "client_upload"
+    assert doc["provenance"] == "user_upload"  # renamed 13 Dec 2026: user footage pool
     assert doc["status"] == "attached"
     assert doc["width"] == 1080 and doc["height"] == 1920
     assert doc["sha256"]
@@ -177,18 +177,22 @@ async def test_full_narration_upload_becomes_selected_when_none_exists(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_client_visual_requires_a_scene(monkeypatch, fake_media):
+async def test_client_visual_without_scene_goes_to_footage_pool(monkeypatch, fake_media):
+    # 13 Dec 2026: scene-less visuals are the user's footage pool, assignable
+    # to scenes later and preferred by auto-attach (was: 422 scene required).
     db = FakeDB(_project())
     monkeypatch.setattr(api_routes, "get_db", lambda: db)
 
-    with pytest.raises(Exception) as exc:
-        await api_routes.upload_client_asset(
-            "p1", file=_upload("shop.png"), scene_id="",
-            asset_type="client_image", user=_user(),
-        )
+    doc = await api_routes.upload_client_asset(
+        "p1", file=_upload("shop.png"), scene_id="",
+        asset_type="client_image", user=_user(),
+    )
 
-    assert getattr(exc.value, "status_code", None) == 422
-    assert db.assets.docs == []
+    assert doc["scene_id"] is None
+    assert doc["status"] == "ready"
+    assert doc["provenance"] == "user_upload"
+    assert doc["owner_user_id"] == _user()["id"]
+    assert db.assets.docs[0]["id"] == doc["id"]
 
 
 @pytest.mark.asyncio

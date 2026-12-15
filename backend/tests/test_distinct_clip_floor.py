@@ -342,9 +342,9 @@ def test_gate_names_a_one_clip_scene_and_ignores_borrowed_clips():
 
 def test_render_fails_after_download_instead_of_padding_with_reuse():
     scene = {"id": "s2", "scene_number": 2, "duration": 28.27}
-    # Dynamic floor: ceil(28.27 / 5) = 6 distinct clips (was 8 under the
-    # old fixed 1-per-4-seconds floor).
-    with pytest.raises(RuntimeError, match="Scene 2 has 1 of 6 required distinct clips - run Find footage for scene 2."):
+    # Dynamic floor: ceil(28.27 / 4) = 8 distinct clips (Pride2/Astra#6
+    # subclip max is 4s).
+    with pytest.raises(RuntimeError, match="Scene 2 has 1 of 8 required distinct clips - run Find footage for scene 2."):
         render._require_downloaded_clip_floor(
             [([(Path("only.jpg"), "image")], scene)],
             [1],
@@ -356,37 +356,35 @@ def test_render_fails_after_download_instead_of_padding_with_reuse():
 
 
 def test_render_floor_is_dynamic_one_clip_per_subclip():
-    """A ~22s scene needs ceil(22 / 5) = 5 distinct clips, not 6.
-
-    Pass 1 resolves at most one distinct clip per subclip (subclips are at
-    most 5s), so the old fixed floor could never be met for this shape.
+    """A ~22s scene needs ceil(22 / 4) = 6 distinct clips (Pride2/Astra#6:
+    subclips are at most 4s, targeted at 3s).
     """
     for duration in (21.67, 22.0, 22.83):
         scene = {"id": "s1", "scene_number": 1, "duration": duration}
-        # 5 clips pass.
+        # 6 clips pass.
         render._require_downloaded_clip_floor(
-            [([(Path(f"{i}.jpg"), "image") for i in range(5)], scene)],
-            [5],
+            [([(Path(f"{i}.jpg"), "image") for i in range(6)], scene)],
+            [6],
         )
-        # 4 clips fail, and the message names the dynamic requirement.
+        # 5 clips fail, and the message names the dynamic requirement.
         with pytest.raises(
             RuntimeError,
-            match="Scene 1 has 4 of 5 required distinct clips - run Find footage for scene 1.",
+            match="Scene 1 has 5 of 6 required distinct clips - run Find footage for scene 1.",
         ):
             render._require_downloaded_clip_floor(
-                [([(Path(f"{i}.jpg"), "image") for i in range(4)], scene)],
-                [4],
+                [([(Path(f"{i}.jpg"), "image") for i in range(5)], scene)],
+                [5],
             )
-    # The floor grows with the scene: a 30s scene needs 6.
+    # The floor grows with the scene: a 30s scene needs 8.
     scene = {"id": "s1", "scene_number": 1, "duration": 30.0}
     render._require_downloaded_clip_floor(
-        [([(Path(f"{i}.jpg"), "image") for i in range(6)], scene)],
-        [6],
+        [([(Path(f"{i}.jpg"), "image") for i in range(8)], scene)],
+        [8],
     )
-    with pytest.raises(RuntimeError, match="Scene 1 has 5 of 6 required distinct clips"):
+    with pytest.raises(RuntimeError, match="Scene 1 has 7 of 8 required distinct clips"):
         render._require_downloaded_clip_floor(
-            [([(Path(f"{i}.jpg"), "image") for i in range(5)], scene)],
-            [5],
+            [([(Path(f"{i}.jpg"), "image") for i in range(7)], scene)],
+            [7],
         )
 
 

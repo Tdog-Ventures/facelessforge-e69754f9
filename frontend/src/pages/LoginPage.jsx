@@ -27,7 +27,7 @@ export default function LoginPage() {
         <div className="mb-10 text-center">
           <div className="inline-flex items-center gap-3 mb-6">
             <div
-              className="w-10 h-10 flex items-center justify-center bg-[#00E5FF] text-black font-black font-mono text-xl"
+              className="w-10 h-10 flex items-center justify-center bg-[#B08D57] text-black font-black font-mono text-xl"
               style={{ clipPath: "polygon(0 0, 100% 0, 100% 70%, 85% 100%, 0 100%)" }}
             >
               F
@@ -83,7 +83,7 @@ export default function LoginPage() {
             data-testid="login-submit"
             type="submit"
             disabled={loading}
-            className="w-full bg-[#00E5FF] text-black font-semibold text-sm py-2.5 rounded-sm hover:bg-[#33EFFF] disabled:opacity-60 flex items-center justify-center gap-2 transition-colors"
+            className="w-full bg-[#B08D57] text-black font-semibold text-sm py-2.5 rounded-sm hover:bg-[#D4AF37] disabled:opacity-60 flex items-center justify-center gap-2 transition-colors"
           >
             {loading ? <Loader2 size={14} className="animate-spin" /> : <ArrowRight size={14} strokeWidth={2} />}
             {loading ? "Signing in" : "Sign in"}
@@ -91,7 +91,7 @@ export default function LoginPage() {
 
           <div className="pt-2 border-t border-[var(--ff-border)] text-center">
             <span className="text-xs text-[var(--ff-text-dim)]">New here? </span>
-            <Link to="/register" className="text-xs text-[var(--ff-accent)] hover:text-[#33EFFF]" data-testid="goto-register">
+            <Link to="/register" className="text-xs text-[var(--ff-accent)] hover:text-[#D4AF37]" data-testid="goto-register">
               Create an account
             </Link>
           </div>

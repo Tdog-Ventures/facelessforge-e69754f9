@@ -224,6 +224,13 @@ def _gemini_api_key_evaluator() -> VisionEvaluator | None:
                 ),
             )
         except Exception as exc:
+            text = f"{type(exc).__name__}: {exc}"
+            lowered = text.lower()
+            if "resource_exhausted" in lowered or "402" in text or "quota" in lowered or "deplet" in lowered:
+                api_limits.mark_gemini_depleted()
+                local = _ollama_evaluator()
+                if local is not None and (os.getenv("FF_JUDGE_PROVIDER") or "auto").strip().lower() != "gemini":
+                    return local(video_id, frames)
             raise VisualContractError(f"Gemini visual evaluation failed: {type(exc).__name__}") from exc
         try:
             from . import cost_telemetry
@@ -239,6 +246,306 @@ def _gemini_api_key_evaluator() -> VisionEvaluator | None:
     return evaluate_gemini
 
 
+def _ollama_evaluator() -> VisionEvaluator | None:
+    """Zero-cost frame QA: moondream captions contact sheets, a local
+    text model judges coherence. Aggregation into the VisualQAResult
+    contract is deterministic code; the models only observe. Verdicts
+    are recorded as provider=ollama, cost A$0 (Troy, 14 Dec 2026)."""
+    vision_model = os.getenv("FF_LOCAL_VISION_MODEL", "").strip()
+    if not vision_model:
+        return None
+    text_model = os.getenv("FF_LOCAL_TEXT_MODEL", "qwen2.5:3b-instruct").strip()
+    base = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/").removesuffix("/api/generate")
+    # Ollama's runner defaults to a single inference thread on this host,
+    # which made per-frame QA captions take ~3.4 min each (14 Dec 2026).
+    # Requesting threads changes speed only, never the verdict logic.
+    try:
+        num_thread = int(os.getenv("FF_OLLAMA_NUM_THREAD", "4") or 4)
+    except ValueError:
+        num_thread = 4
+    num_thread = max(1, min(16, num_thread))
+
+    def _generate(model: str, prompt: str, image_b64: str | None = None, fmt: str | None = None) -> dict:
+        import httpx
+
+        body: dict[str, Any] = {"model": model, "prompt": prompt, "stream": False,
+                                "options": {"temperature": 0, "num_predict": 400,
+                                            "num_thread": num_thread}}
+        if image_b64:
+            body["images"] = [image_b64]
+        if fmt:
+            body["format"] = fmt
+        with httpx.Client(timeout=900, trust_env=False) as client:
+            resp = client.post(f"{base}/api/generate", json=body)
+            resp.raise_for_status()
+            return resp.json()
+
+    def evaluate_ollama(video_id: str, frames: list[dict[str, Any]]) -> Any:
+        import base64
+        from io import BytesIO
+
+        from PIL import Image
+
+        from . import api_limits, cost_telemetry
+
+        if not api_limits.judge_call_permitted():
+            raise VisualContractError("judge run budget exhausted")
+        # Caption each frame individually: an 8-wide contact sheet made
+        # moondream report bright frames as "all black" (14 Dec 2026
+        # qagate smoke). Mean luminance is measured deterministically
+        # per frame so black/blank claims can be grounded in pixels.
+        observations: list[str] = []
+        frame_luminance: list[float] = []
+        for frame in frames:
+            img = Image.open(frame["path"]).convert("RGB")
+            grey = img.convert("L").resize((32, 32))
+            pixels = list(grey.getdata())
+            luminance = sum(pixels) / max(1, len(pixels))
+            frame_luminance.append(luminance)
+            img.thumbnail((384, 384))
+            buf = BytesIO()
+            img.save(buf, format="JPEG", quality=80)
+            data = _generate(
+                vision_model,
+                "This is one frame from a video. In one short sentence, say what it shows. "
+                "Say plainly if it is a title card, black, or blank.",
+                base64.b64encode(buf.getvalue()).decode("ascii"),
+            )
+            caption = " ".join(str(data.get("response") or "").split())[:200]
+            observations.append(
+                f"{frame['frame_ref']} at {frame['timestamp']}s "
+                f"(measured brightness {luminance:.0f}/255): {caption}"
+            )
+            cost_telemetry.record_model_call_background(
+                call_kind="visual_qa", model=vision_model, provider="ollama",
+                input_tokens=int(data.get("prompt_eval_count") or 0),
+                output_tokens=int(data.get("eval_count") or 0), verdict="caption")
+        last_ts = max((float(f["timestamp"]) for f in frames), default=0.0)
+        judge_prompt = (
+            "You are judging sampled frames from one short video.\n"
+            "Frame observations in time order:\n" + "\n".join(observations) + "\n"
+            "The first seconds may be a title over darkened footage; that is not a defect. "
+            "Flag genuinely black, blank, frozen, or unrelated footage. A frame is only "
+            "black or blank if its measured brightness is under 12/255. "
+            "Every issue observation must describe what the frames actually show, in your "
+            "own words — never copy this instruction text. Issue timestamps must be copied "
+            f"from the frame times above (the video ends near {last_ts:.0f}s; never invent "
+            "times beyond it). "
+            "Reply with JSON only: {\"status\": \"PASS\" or \"FAIL\", \"score\": 0-100, "
+            "\"issues\": [{\"category\": \"short\", \"severity\": \"low|medium|high|critical\", "
+            "\"timestamp_start\": 0, \"timestamp_end\": 0, \"observation\": \"short\", "
+            "\"expected\": \"short\"}]}. PASS requires issues to be []."
+        )
+        data = _generate(text_model, judge_prompt, fmt="json")
+        cost_telemetry.record_model_call_background(
+            call_kind="visual_qa", model=text_model, provider="ollama",
+            input_tokens=int(data.get("prompt_eval_count") or 0),
+            output_tokens=int(data.get("eval_count") or 0), verdict="local_qa")
+        try:
+            parsed = json.loads(str(data.get("response") or ""))
+        except json.JSONDecodeError as exc:
+            raise VisualContractError("local QA judge returned invalid JSON") from exc
+        status = str(parsed.get("status") or "").upper()
+        raw_issues = parsed.get("issues") if isinstance(parsed.get("issues"), list) else []
+        issues: list[dict[str, Any]] = []
+        for i, raw in enumerate(raw_issues[:10]):
+            if not isinstance(raw, dict):
+                continue
+            severity = str(raw.get("severity") or "medium").lower()
+            if severity not in _SEVERITIES:
+                severity = "medium"
+            try:
+                t_start = max(0.0, float(raw.get("timestamp_start") or 0))
+                t_end = max(t_start, float(raw.get("timestamp_end") or t_start))
+            except (TypeError, ValueError):
+                t_start, t_end = 0.0, 0.0
+            # Ground timestamps in the sampled range; the model must
+            # not invent times beyond the video (888s in a 200s video,
+            # 14 Dec 2026 qagate smoke).
+            t_start = min(t_start, last_ts)
+            t_end = min(t_end, last_ts)
+            issues.append({
+                "issue_id": f"local-qa-{i + 1}",
+                "category": str(raw.get("category") or "visual_quality")[:60],
+                "severity": severity,
+                "confidence": 0.6,
+                "timestamp_start": t_start,
+                "timestamp_end": t_end,
+                "frame_refs": [frames[0]["frame_ref"]] if frames else [],
+                "element": "sampled frames",
+                "observation": str(raw.get("observation") or "local judge flagged a visual problem")[:300],
+                "expected": str(raw.get("expected") or "coherent watchable footage")[:300],
+                "measured": {"evaluator": "ollama", "vision_model": vision_model, "text_model": text_model},
+                "remediation": {"action": "review", "target": "render", "property": "footage",
+                                "recommended_value": "replace flagged footage"},
+            })
+        if status not in {"PASS", "FAIL"}:
+            raise VisualContractError("local QA judge returned no valid status")
+        # Ground black/blank claims in measured pixels: a claim that
+        # no sampled frame supports (all frames bright) is falsified
+        # evidence and is dropped; a frame that IS objectively black
+        # blocks even if the model missed it.
+        black_frames = [
+            frames[i] for i, lum in enumerate(frame_luminance) if lum < 12
+        ]
+        grounded_issues: list[dict[str, Any]] = []
+        dropped_falsified = 0
+        for issue in issues:
+            claim = f"{issue['category']} {issue['observation']}".lower()
+            if ("black" in claim or "blank" in claim) and not black_frames:
+                dropped_falsified += 1
+                continue
+            grounded_issues.append(issue)
+        issues = grounded_issues
+        if black_frames and not any(
+            "black" in f"{i['category']} {i['observation']}".lower() for i in issues
+        ):
+            first_black = black_frames[0]
+            issues.append({
+                "issue_id": "local-qa-black-frame", "category": "black_frame",
+                "severity": "high", "confidence": 1.0,
+                "timestamp_start": float(first_black["timestamp"]),
+                "timestamp_end": float(first_black["timestamp"]),
+                "frame_refs": [first_black["frame_ref"]],
+                "element": "sampled frames",
+                "observation": "sampled frame is black (measured brightness under 12/255)",
+                "expected": "visible footage",
+                "measured": {"evaluator": "deterministic_luminance"},
+                "remediation": {"action": "review", "target": "render", "property": "footage",
+                                "recommended_value": "replace flagged footage"},
+            })
+            status = "FAIL"
+        if status == "FAIL" and not issues and dropped_falsified:
+            # The only evidence for the FAIL was falsified by pixel
+            # measurement; the grounded verdict is a pass.
+            status = "PASS"
+        if status == "PASS":
+            issues = []
+        elif not issues:
+            issues = [{
+                "issue_id": "local-qa-1", "category": "visual_quality", "severity": "medium",
+                "confidence": 0.6, "timestamp_start": 0.0, "timestamp_end": 0.0,
+                "frame_refs": [frames[0]["frame_ref"]] if frames else [],
+                "element": "sampled frames",
+                "observation": "local judge failed the video without a specific issue",
+                "expected": "coherent watchable footage",
+                "measured": {"evaluator": "ollama"},
+                "remediation": {"action": "review", "target": "render", "property": "footage",
+                                "recommended_value": "replace flagged footage"},
+            }]
+        try:
+            score = max(0, min(100, int(parsed.get("score"))))
+        except (TypeError, ValueError):
+            score = 80 if status == "PASS" else 40
+        return json.dumps({
+            "schema_version": SCHEMA_VERSION,
+            "video_id": video_id,
+            "status": status,
+            "score": score,
+            "frames_analyzed": len(frames),
+            "issues": issues,
+        })
+
+    evaluate_ollama.last_provider = "ollama"  # type: ignore[attr-defined]
+    return evaluate_ollama
+
+
+def _operator_evaluator() -> VisionEvaluator | None:
+    """Operator-first video QA with a zero-cost local judge fallback.
+
+    A human/agent frame check of the rendered file may record a verdict
+    in FF_OPERATOR_QA_VERDICT as {"video_id": "<render job id>",
+    "status": "PASS"|"FAIL", "score": 0-100, "issues": [...]}. The
+    verdict is honoured only when its video_id matches the render
+    being judged, so a stale file can never pass the wrong video.
+
+    When no matching operator verdict exists, the local Ollama judge
+    runs instead: the QA stage must actually produce a verdict on
+    every automated render (14 Dec 2026 qa_stage_error class — 24
+    finished encodes blocked because no verdict file existed). The
+    gate stays fail-closed: a local-judge FAIL blocks with named
+    issues, and a local judge that is unconfigured or errors raises
+    VisualContractError rather than passing anything.
+    """
+    path = os.getenv("FF_OPERATOR_QA_VERDICT", "/tmp/operator_qa_verdict.json")
+    local = _ollama_evaluator()
+
+    def _matching_operator_verdict(video_id: str) -> dict[str, Any] | None:
+        try:
+            verdict = json.loads(Path(path).read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(verdict, dict):
+            return None
+        if str(verdict.get("video_id") or "") != str(video_id):
+            return None
+        return verdict
+
+    def evaluate_operator(video_id: str, frames: list[dict[str, Any]]) -> Any:
+        verdict = _matching_operator_verdict(video_id)
+        if verdict is None:
+            if local is None:
+                raise VisualContractError(
+                    "operator QA verdict missing for this video and no local QA judge configured"
+                )
+            evaluate_operator.last_provider = "ollama"  # type: ignore[attr-defined]
+            try:
+                return local(video_id, frames)
+            except VisualContractError:
+                raise
+            except Exception as exc:
+                raise VisualContractError(f"local QA judge failed: {type(exc).__name__}") from exc
+        evaluate_operator.last_provider = "operator"  # type: ignore[attr-defined]
+        status = str(verdict.get("status") or "").upper()
+        if status not in {"PASS", "FAIL"}:
+            raise VisualContractError("operator QA verdict has no valid status")
+        issues: list[dict[str, Any]] = []
+        if status == "FAIL":
+            for i, raw in enumerate((verdict.get("issues") or [])[:10]):
+                if not isinstance(raw, dict):
+                    continue
+                severity = str(raw.get("severity") or "medium").lower()
+                if severity not in _SEVERITIES:
+                    severity = "medium"
+                try:
+                    t_start = max(0.0, float(raw.get("timestamp_start") or 0))
+                    t_end = max(t_start, float(raw.get("timestamp_end") or t_start))
+                except (TypeError, ValueError):
+                    t_start, t_end = 0.0, 0.0
+                issues.append({
+                    "issue_id": f"operator-qa-{i + 1}",
+                    "category": str(raw.get("category") or "visual_quality")[:60],
+                    "severity": severity,
+                    "confidence": 0.95,
+                    "timestamp_start": t_start,
+                    "timestamp_end": t_end,
+                    "frame_refs": [frames[0]["frame_ref"]] if frames else [],
+                    "element": "rendered frames",
+                    "observation": str(raw.get("observation") or "operator flagged a visual problem")[:300],
+                    "expected": str(raw.get("expected") or "coherent watchable footage")[:300],
+                    "measured": {"evaluator": "operator"},
+                    "remediation": {"action": "review", "target": "render", "property": "footage",
+                                    "recommended_value": "replace flagged footage"},
+                })
+            if not issues:
+                raise VisualContractError("operator QA FAIL verdict needs at least one issue")
+        try:
+            score = max(0, min(100, int(verdict.get("score"))))
+        except (TypeError, ValueError):
+            score = 85 if status == "PASS" else 40
+        return json.dumps({
+            "schema_version": SCHEMA_VERSION,
+            "video_id": video_id,
+            "status": status,
+            "score": score,
+            "frames_analyzed": len(frames),
+            "issues": issues,
+        })
+
+    evaluate_operator.last_provider = "operator"  # type: ignore[attr-defined]
+    return evaluate_operator
+
+
 def configured_vision_evaluator() -> VisionEvaluator | None:
     """Return the production Vertex AI vision evaluator, if configured.
 
@@ -247,6 +554,13 @@ def configured_vision_evaluator() -> VisionEvaluator | None:
     time; an unavailable credential is intentionally a release-blocking error.
     """
     provider = os.getenv("VIDEO_QA_PROVIDER", "vertex_ai").strip().lower()
+    if provider == "operator":
+        return _operator_evaluator()
+    if provider in {"ollama", "local"}:
+        return _ollama_evaluator()
+    from . import api_limits as _al_qa
+    if _al_qa.judge_provider() == "ollama":
+        return _ollama_evaluator()
     if provider in {"gemini", "google_genai", "genai"}:
         return _gemini_api_key_evaluator()
     if provider not in {"vertex", "vertex_ai"}:
@@ -294,6 +608,13 @@ def configured_vision_evaluator() -> VisionEvaluator | None:
             if status_code == 429:
                 raise VisualContractError("Vertex Gemini visual evaluation failed: provider quota exhausted (HTTP 429)") from exc
             raise VisualContractError(f"Vertex Gemini visual evaluation failed: {type(exc).__name__}") from exc
+        try:
+            from . import cost_telemetry
+
+            cost_telemetry.record_model_call_background(
+                call_kind="visual_qa", model=model, response=response)
+        except Exception:
+            pass
         if not response.text:
             raise VisualContractError("Vertex Gemini returned no textual visual-QA response")
         return response.text

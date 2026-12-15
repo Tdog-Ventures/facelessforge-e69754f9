@@ -34,7 +34,7 @@ export default function RenderPreviewCards({ selectedThumbnail, selectedVoice })
         {selectedVoice ? (
           <div className="p-4 space-y-3">
             <div className="flex items-center gap-2">
-              <span className="font-mono text-[10px] uppercase tracking-widest text-[#FF66CC]">
+              <span className="font-mono text-[10px] uppercase tracking-widest text-[#F46E7A]">
                 {selectedVoice.voice_style}
               </span>
               <span className="font-mono text-[10px] text-[var(--ff-text-dim)]">

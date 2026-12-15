@@ -103,7 +103,7 @@ export default function AutomationPage() {
               data-testid="automation-toggle"
               onClick={toggle}
               disabled={toggling}
-              className={`flex items-center gap-2 px-4 py-2 rounded-sm font-mono text-xs tracking-widest uppercase border transition-colors ${enabled ? "bg-[#00E5FF] text-black border-[var(--ff-accent)]" : "bg-zinc-900 text-[var(--ff-text-muted)] border-[var(--ff-input-border)] hover:border-zinc-500"}`}
+              className={`flex items-center gap-2 px-4 py-2 rounded-sm font-mono text-xs tracking-widest uppercase border transition-colors ${enabled ? "bg-[#B08D57] text-black border-[var(--ff-accent)]" : "bg-stone-900 text-[var(--ff-text-muted)] border-[var(--ff-input-border)] hover:border-stone-500"}`}
             >
               <Power size={14} /> {enabled ? "ON" : "OFF"}
             </button>
@@ -131,7 +131,7 @@ export default function AutomationPage() {
             </div>
             <div>
               <label className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)] mb-2 block">YouTube channel</label>
-              <div data-testid="yt-connected-badge" className={`flex items-center gap-2 px-3 py-2.5 rounded-sm border font-mono text-xs ${ytStatus?.connected ? "bg-green-900/20 border-green-800 text-[var(--ff-success)]" : "bg-red-900/20 border-red-800 text-[var(--ff-error)]"}`}>
+              <div data-testid="yt-connected-badge" className={`flex items-center gap-2 px-3 py-2.5 rounded-sm border font-mono text-xs ${ytStatus?.connected ? "bg-emerald-900/20 border-emerald-800 text-[var(--ff-success)]" : "bg-rose-900/20 border-rose-800 text-[var(--ff-error)]"}`}>
                 <Youtube size={14} /> {ytStatus?.connected ? "Connected" : "Not connected"}
                 {!ytStatus?.connected && <button onClick={connectYoutube} className="ml-auto underline">Connect</button>}
               </div>
@@ -157,7 +157,7 @@ export default function AutomationPage() {
             data-testid="run-now-btn"
             onClick={runNow}
             disabled={running}
-            className="w-full flex items-center justify-center gap-2 bg-[#00E5FF] text-black font-bold text-sm px-6 py-3 rounded-sm hover:bg-[#33EFFF] disabled:opacity-60 transition-colors"
+            className="w-full flex items-center justify-center gap-2 bg-[#B08D57] text-black font-bold text-sm px-6 py-3 rounded-sm hover:bg-[#D4AF37] disabled:opacity-60 transition-colors"
           >
             {running ? <Loader2 size={16} className="animate-spin" /> : <Play size={16} />}
             {running ? "FORGING…" : "RUN NOW - FORGE 1 VIDEO"}

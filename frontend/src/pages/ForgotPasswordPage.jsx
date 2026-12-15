@@ -39,7 +39,7 @@ export default function ForgotPasswordPage() {
             className="border border-[var(--ff-border)] bg-[var(--ff-surface)] p-7 rounded-sm space-y-5"
           >
             <div className="flex items-start gap-3">
-              <CheckCircle2 size={20} strokeWidth={1.5} color="#00FF66" className="mt-0.5" />
+              <CheckCircle2 size={20} strokeWidth={1.5} color="#10B981" className="mt-0.5" />
               <div>
                 <div className="font-semibold text-[var(--ff-text)] mb-1">Check your inbox</div>
                 <div className="text-sm text-[var(--ff-text-muted)] leading-relaxed">{sent.message}</div>
@@ -47,7 +47,7 @@ export default function ForgotPasswordPage() {
             </div>
 
             {sent.dev_reset_url && (
-              <div className="border border-dashed border-[#FFB020]/40 bg-[#FFB020]/5 p-4 rounded-sm">
+              <div className="border border-dashed border-[#D4AF37]/40 bg-[#D4AF37]/5 p-4 rounded-sm">
                 <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-warning)] mb-2">
                   Dev mode · email delivery simulated
                 </div>
@@ -99,7 +99,7 @@ export default function ForgotPasswordPage() {
               data-testid="forgot-submit"
               type="submit"
               disabled={loading}
-              className="w-full bg-[#00E5FF] text-black font-semibold text-sm py-2.5 rounded-sm hover:bg-[#33EFFF] disabled:opacity-60 flex items-center justify-center gap-2 transition-colors"
+              className="w-full bg-[#B08D57] text-black font-semibold text-sm py-2.5 rounded-sm hover:bg-[#D4AF37] disabled:opacity-60 flex items-center justify-center gap-2 transition-colors"
             >
               {loading ? <Loader2 size={14} className="animate-spin" /> : <ArrowRight size={14} strokeWidth={2} />}
               {loading ? "Sending" : "Send reset link"}

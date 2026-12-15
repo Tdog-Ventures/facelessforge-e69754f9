@@ -7,6 +7,30 @@ import re
 from pathlib import Path
 from typing import List, Dict
 
+# Loudness standard (constitution §6g, mirrored by verify.py check_g and the
+# render loudnorm two-pass): integrated loudness -14 LUFS ±1, true peak at
+# most -1 dBTP. The previous -16±2 target blocked correctly normalised
+# renders (e.g. -13.71 LUFS, 14 Dec 2026) that every other gate passes.
+LOUDNORM_TARGET_LUFS = -14.0
+LOUDNORM_TOLERANCE_LUFS = 1.0
+LOUDNORM_TRUE_PEAK_MAX_DBTP = -1.0
+
+
+def _loudnorm_verdict(stats: Dict | None) -> Dict:
+    """Fail-closed loudnorm verdict from ffmpeg loudnorm measure stats."""
+    if not stats:
+        return {"check": "loudnorm", "status": "fail", "note": "loudnorm stats missing"}
+    try:
+        i_val = float(stats["input_i"])
+        tp = float(stats["input_tp"])
+    except (KeyError, TypeError, ValueError):
+        return {"check": "loudnorm", "status": "fail", "note": "loudnorm stats unparseable"}
+    if abs(i_val - LOUDNORM_TARGET_LUFS) > LOUDNORM_TOLERANCE_LUFS:
+        return {"check": "loudnorm", "status": "fail", "input_i": i_val, "input_tp": tp}
+    if tp > LOUDNORM_TRUE_PEAK_MAX_DBTP:
+        return {"check": "loudnorm", "status": "fail", "input_i": i_val, "input_tp": tp}
+    return {"check": "loudnorm", "status": "pass", "input_i": i_val, "input_tp": tp}
+
 def video_hash(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -157,27 +181,17 @@ def run_checks(video_path: Path, manifest: dict, duration: float) -> Dict:
         checks.append({"check":"silencedetect","status":"fail","note": str(e)[:200]})
         blocked.append("silencedetect")
 
-    # 5. loudnorm -16 LUFS ±2, true peak -1 dBTP
+    # 5. loudnorm -14 LUFS ±1 (constitution §6g), true peak at most -1 dBTP
     try:
         out = subprocess.check_output(
-            ["ffmpeg","-i", str(video_path), "-af", "loudnorm=I=-16:TP=-1:LRA=11:print_format=json","-f","null","-"],
+            ["ffmpeg","-i", str(video_path), "-af", "loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json","-f","null","-"],
             stderr=subprocess.STDOUT, timeout=20, text=True
         )
         m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", out, re.DOTALL)
-        if m:
-            j = json.loads(m.group(0))
-            i_val = float(j.get("input_i", "-16"))
-            tp = float(j.get("input_tp", "-1"))
-            if abs(i_val - (-16)) > 2:
-                checks.append({"check":"loudnorm","status":"fail","input_i":i_val})
-                blocked.append("loudnorm")
-            elif tp > -1:
-                checks.append({"check":"loudnorm","status":"fail","input_tp":tp})
-                blocked.append("loudnorm")
-            else:
-                checks.append({"check":"loudnorm","status":"pass","input_i":i_val})
-        else:
-            checks.append({"check":"loudnorm","status":"pass"})
+        verdict = _loudnorm_verdict(json.loads(m.group(0)) if m else None)
+        checks.append(verdict)
+        if verdict["status"] != "pass":
+            blocked.append("loudnorm")
     except Exception as e:
         checks.append({"check":"loudnorm","status":"fail","note": str(e)[:200]})
         blocked.append("loudnorm")

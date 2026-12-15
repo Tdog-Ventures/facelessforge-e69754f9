@@ -22,7 +22,7 @@ export default function IntakePacket({ projectId }) {
       <input value={form.colours} onChange={e=>setForm({...form, colours:e.target.value})} placeholder="Colours comma separated" className="w-full bg-[var(--ff-surface)] border border-[var(--ff-border)] px-3 py-2 text-xs rounded-sm" />
       <textarea value={form.service_descriptions} onChange={e=>setForm({...form, service_descriptions:e.target.value})} placeholder="Service descriptions" className="w-full bg-[var(--ff-surface)] border border-[var(--ff-border)] px-3 py-2 text-xs rounded-sm" rows={3} />
       <input value={form.candidate_images} onChange={e=>setForm({...form, candidate_images:e.target.value})} placeholder="Candidate image URL + ownership declaration" className="w-full bg-[var(--ff-surface)] border border-[var(--ff-border)] px-3 py-2 text-xs rounded-sm" />
-      <button onClick={submit} className="w-full bg-blue-600 text-white text-xs font-mono uppercase tracking-widest px-3 py-2 rounded-sm">Save intake packet</button>
+      <button onClick={submit} className="w-full bg-[#B08D57] text-[#0B0B0A] text-xs font-mono uppercase tracking-widest px-3 py-2 rounded-sm">Save intake packet</button>
       <div className="text-[10px] text-[var(--ff-warning)]">Page displaying image != licence — ownership_declaration required.</div>
     </div>
   );

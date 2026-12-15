@@ -23,8 +23,8 @@ export default function ResetPasswordPage() {
   const submit = async (e) => {
     e.preventDefault();
     setError("");
-    if (form.password.length < 6) {
-      setError("Password must be at least 6 characters.");
+    if (form.password.length < 12) {
+      setError("Password must be at least 12 characters.");
       return;
     }
     if (form.password !== form.confirm) {
@@ -53,21 +53,21 @@ export default function ResetPasswordPage() {
         </div>
 
         {tokenMissing ? (
-          <div data-testid="reset-no-token" className="border border-[#FF3366]/30 bg-[#FF3366]/5 p-6 rounded-sm flex items-start gap-3">
-            <AlertCircle size={20} strokeWidth={1.5} color="#FF3366" className="mt-0.5" />
+          <div data-testid="reset-no-token" className="border border-[#F46E7A]/30 bg-[#F46E7A]/5 p-6 rounded-sm flex items-start gap-3">
+            <AlertCircle size={20} strokeWidth={1.5} color="#F46E7A" className="mt-0.5" />
             <div>
               <div className="font-semibold mb-1">Missing reset token</div>
               <div className="text-sm text-[var(--ff-text)]">
                 This page requires a valid token. Open the reset link from your email.
               </div>
-              <Link to="/forgot-password" className="inline-block mt-3 text-sm text-[var(--ff-accent)] hover:text-[#33EFFF]">
+              <Link to="/forgot-password" className="inline-block mt-3 text-sm text-[var(--ff-accent)] hover:text-[#D4AF37]">
                 Request a new link →
               </Link>
             </div>
           </div>
         ) : done ? (
           <div data-testid="reset-success" className="border border-[var(--ff-border)] bg-[var(--ff-surface)] p-6 rounded-sm flex items-start gap-3">
-            <CheckCircle2 size={20} strokeWidth={1.5} color="#00FF66" className="mt-0.5" />
+            <CheckCircle2 size={20} strokeWidth={1.5} color="#10B981" className="mt-0.5" />
             <div>
               <div className="font-semibold mb-1">Password updated</div>
               <div className="text-sm text-[var(--ff-text-muted)]">Redirecting to sign in…</div>
@@ -86,7 +86,7 @@ export default function ResetPasswordPage() {
               <input
                 data-testid="reset-password"
                 type="password"
-                minLength={6}
+                minLength={12}
                 required
                 value={form.password}
                 onChange={(e) => setForm({ ...form, password: e.target.value })}
@@ -101,12 +101,12 @@ export default function ResetPasswordPage() {
               <input
                 data-testid="reset-confirm"
                 type="password"
-                minLength={6}
+                minLength={12}
                 required
                 value={form.confirm}
                 onChange={(e) => setForm({ ...form, confirm: e.target.value })}
                 className={`w-full bg-[var(--ff-surface)] border px-3 py-2.5 text-sm rounded-sm focus:border-[var(--ff-accent)] ${
-                  mismatch ? "border-[#FF3366]/50" : "border-[var(--ff-border)]"
+                  mismatch ? "border-[#F46E7A]/50" : "border-[var(--ff-border)]"
                 }`}
                 autoComplete="new-password"
               />
@@ -125,7 +125,7 @@ export default function ResetPasswordPage() {
               data-testid="reset-submit"
               type="submit"
               disabled={loading || mismatch}
-              className="w-full bg-[#00E5FF] text-black font-semibold text-sm py-2.5 rounded-sm hover:bg-[#33EFFF] disabled:opacity-60 flex items-center justify-center gap-2 transition-colors"
+              className="w-full bg-[#B08D57] text-black font-semibold text-sm py-2.5 rounded-sm hover:bg-[#D4AF37] disabled:opacity-60 flex items-center justify-center gap-2 transition-colors"
             >
               {loading ? <Loader2 size={14} className="animate-spin" /> : <ArrowRight size={14} strokeWidth={2} />}
               {loading ? "Updating" : "Update password"}

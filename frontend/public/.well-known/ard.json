@@ -1,7 +1,38 @@
 {
-  "name": "FacelessForge",
-  "description": "Turn an idea into a YouTube-ready faceless video: script, scenes, voiceover, footage, captions, thumbnail and rendered video.",
-  "url": "https://facelessforge.ethinx.solutions/",
-  "llms_txt": "https://facelessforge.ethinx.solutions/llms.txt",
-  "robots_txt": "https://facelessforge.ethinx.solutions/robots.txt"
+  "specVersion": "0.91",
+  "host": {
+    "displayName": "FacelessForge",
+    "identifier": "did:web:facelessforge.ethinx.solutions",
+    "documentationUrl": "https://facelessforge.ethinx.solutions/"
+  },
+  "entries": [
+    {
+      "identifier": "urn:air:facelessforge.ethinx.solutions:mcp:facelessforge",
+      "displayName": "FacelessForge MCP Server",
+      "type": "application/mcp-server-card+json",
+      "url": "https://facelessforge.ethinx.solutions/.well-known/mcp-server-card.json",
+      "description": "Read-only MCP server for FacelessForge, the faceless YouTube video maker: connection status and project state.",
+      "representativeQueries": [
+        "Is the FacelessForge MCP connection healthy?",
+        "What is the status of my FacelessForge video project?",
+        "How do I make a faceless YouTube video with AI?"
+      ],
+      "capabilities": ["video-generation", "youtube", "status"],
+      "tags": ["facelessforge", "video", "youtube", "mcp"]
+    },
+    {
+      "identifier": "urn:air:facelessforge.ethinx.solutions:docs:llms-txt",
+      "displayName": "FacelessForge llms.txt",
+      "type": "text/markdown; profile=\"urn:air:agent-skills\"",
+      "url": "https://facelessforge.ethinx.solutions/llms.txt",
+      "description": "Agent-readable product summary: what FacelessForge does, pricing, and notes for agents.",
+      "representativeQueries": [
+        "What does FacelessForge do and what does it cost?",
+        "How much is a single FacelessForge explainer video?",
+        "Does FacelessForge offer a free trial?"
+      ],
+      "capabilities": ["documentation", "pricing"],
+      "tags": ["facelessforge", "llms-txt", "pricing"]
+    }
+  ]
 }

@@ -11,8 +11,10 @@ import os
 
 logger = logging.getLogger("facelessforge.byok")
 
-PROVIDERS = ("deepseek", "anthropic", "gemini", "openai", "groq", "ollama")
-KEY_PROVIDERS = ("deepseek", "anthropic", "gemini", "openai", "groq")
+PROVIDERS = ("deepseek", "anthropic", "gemini", "openai", "groq", "ollama", "elevenlabs")
+KEY_PROVIDERS = ("deepseek", "anthropic", "gemini", "openai", "groq", "elevenlabs")
+# LLM providers only — ElevenLabs is a voice key, never an LLM route.
+LLM_KEY_PROVIDERS = ("deepseek", "anthropic", "gemini", "openai", "groq")
 
 
 def _fernet():

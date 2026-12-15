@@ -9,16 +9,20 @@ import { useAuth } from "../lib/auth";
 import { useConfirm } from "../components/ConfirmDialog";
 
 const TYPE_META = {
-  stock_video: { label: "Video · Pexels", color: "#7B61FF" },
-  stock_image: { label: "Photo · Pexels", color: "#00E5FF" },
-  thumbnail_concept: { label: "Thumbnail brief", color: "#FFB020" },
-  generated_thumbnail: { label: "Thumbnail · image", color: "#00FF66" },
-  voiceover_audio: { label: "Voiceover · audio", color: "#FF66CC" },
+  stock_video: { label: "Video · Pexels", color: "#D4AF37" },
+  stock_image: { label: "Photo · Pexels", color: "#B08D57" },
+  thumbnail_concept: { label: "Thumbnail brief", color: "#D4AF37" },
+  generated_thumbnail: { label: "Thumbnail · image", color: "#10B981" },
+  voiceover_audio: { label: "Voiceover · audio", color: "#F46E7A" },
+  client_video: { label: "My upload · video", color: "#10B981" },
+  client_image: { label: "My upload · photo", color: "#10B981" },
+  before_after: { label: "My upload", color: "#10B981" },
 };
 
 const FILTERS = [
   { id: "all", label: "All" },
-  { id: "stock", label: "Stock" },
+  { id: "mine", label: "My uploads" },
+  { id: "stock", label: "Stock library" },
   { id: "thumbnail_concept", label: "Thumbnails" },
   { id: "voiceover_audio", label: "Voiceover" },
 ];
@@ -32,6 +36,7 @@ export default function AssetLibraryPage() {
   const [details, setDetails] = useState({});
   const [filter, setFilter] = useState("all");
   const [removing, setRemoving] = useState(null);
+  const [stats, setStats] = useState(null);
 
   const fetchAll = async () => {
     setLoading(true);
@@ -50,6 +55,9 @@ export default function AssetLibraryPage() {
   };
 
   useEffect(() => { fetchAll(); }, []);
+  useEffect(() => {
+    api.get("/assets/library-stats").then(({ data }) => setStats(data)).catch(() => {});
+  }, [details]);
 
   const remove = async (projectId, asset) => {
     const ok = await confirm({
@@ -90,6 +98,7 @@ export default function AssetLibraryPage() {
 
   const visible = allAssets.filter((a) => {
     if (filter === "all") return true;
+    if (filter === "mine") return ["user_upload", "client_upload"].includes(a.provenance) || a.source === "client_upload";
     if (filter === "stock") return a.asset_type === "stock_video" || a.asset_type === "stock_image";
     return a.asset_type === filter;
   });
@@ -98,6 +107,28 @@ export default function AssetLibraryPage() {
     <AppShell>
       <TopBar title="Asset Library" subtitle={`${allAssets.length} items`} />
       <div className="p-8 space-y-6">
+        {stats && (
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3" data-testid="library-stats">
+            <div className="border border-[var(--ff-border)] bg-[var(--ff-surface)] rounded-sm p-3">
+              <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)]">Stock library</div>
+              <div className="text-lg text-[var(--ff-text)]">{stats.library_count} clips</div>
+              <div className="text-xs text-[var(--ff-text-muted)]">Saved once, reused first — never downloaded twice</div>
+            </div>
+            <div className="border border-[var(--ff-border)] bg-[var(--ff-surface)] rounded-sm p-3">
+              <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)]">Library size</div>
+              <div className="text-lg text-[var(--ff-text)]">{stats.library_mb} MB</div>
+            </div>
+            <div className="border border-[var(--ff-border)] bg-[var(--ff-surface)] rounded-sm p-3">
+              <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)]">My uploads</div>
+              <div className="text-lg text-[var(--ff-text)]">{stats.my_uploads_count} files</div>
+              <div className="text-xs text-[var(--ff-text-muted)]">Private to you, used before stock</div>
+            </div>
+            <div className="border border-[var(--ff-border)] bg-[var(--ff-surface)] rounded-sm p-3">
+              <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-dim)]">My uploads size</div>
+              <div className="text-lg text-[var(--ff-text)]">{stats.my_uploads_mb} MB</div>
+            </div>
+          </div>
+        )}
         <div className="flex border border-[var(--ff-border)] rounded-sm overflow-hidden w-fit">
           {FILTERS.map((f) => (
             <button
@@ -105,7 +136,7 @@ export default function AssetLibraryPage() {
               data-testid={`asset-filter-${f.id}`}
               onClick={() => setFilter(f.id)}
               className={`px-4 py-2 font-mono text-[10px] uppercase tracking-widest transition-colors ${
-                filter === f.id ? "bg-[#00E5FF] text-black" : "text-[var(--ff-text-muted)] hover:text-[var(--ff-text)] hover:bg-[var(--ff-surface-2)]"
+                filter === f.id ? "bg-[#B08D57] text-black" : "text-[var(--ff-text-muted)] hover:text-[var(--ff-text)] hover:bg-[var(--ff-surface-2)]"
               }`}
             >
               {f.label}
@@ -117,13 +148,13 @@ export default function AssetLibraryPage() {
           <div className="border border-[var(--ff-border)] border-dashed p-10 text-center rounded-sm">
             <Boxes size={24} strokeWidth={1.2} className="mx-auto mb-3 text-[var(--ff-text-dim)]" />
             <p className="text-sm text-[var(--ff-text-muted)]">
-              No {filter === "all" ? "assets" : filter} yet. Generate thumbnail concepts or use "Find Assets" on a scene.
+              {filter === "mine" ? "No uploads yet. Open a project and use “Upload clip” in the scenes area — long clips are sliced into 10-second pieces for you." : `No ${filter === "all" ? "assets" : filter} yet. Generate thumbnail concepts or use "Find Assets" on a scene.`}
             </p>
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
             {visible.map((a) => {
-              const meta = TYPE_META[a.asset_type] || { label: a.asset_type, color: "#A1A1AA" };
+              const meta = TYPE_META[a.asset_type] || { label: a.asset_type, color: "#949DA8" };
               const isStock = a.asset_type === "stock_video" || a.asset_type === "stock_image";
               const isVoiceover = a.asset_type === "voiceover_audio";
               const isThumbnailImage = a.asset_type === "generated_thumbnail";
@@ -217,7 +248,7 @@ export default function AssetLibraryPage() {
                     </div>
                     {a.attribution_name && (
                       <div className="font-mono text-[10px] text-[var(--ff-text-dim)]">
-                        by <span className="text-[#7B61FF]">{a.attribution_name}</span>
+                        by <span className="text-[#D4AF37]">{a.attribution_name}</span>
                         {a.width && a.height ? (
                           <span className="text-[var(--ff-text-dim)]"> · {a.width}×{a.height}</span>
                         ) : null}
@@ -254,7 +285,7 @@ export default function AssetLibraryPage() {
                         data-testid={`asset-remove-${a.id}`}
                         onClick={() => remove(a.projectId, a)}
                         disabled={removing === a.id}
-                        className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-muted)] hover:text-[var(--ff-error)] border border-[var(--ff-border)] hover:border-[#FF3366] px-2 py-1.5 rounded-sm transition-colors flex items-center gap-1 disabled:opacity-50"
+                        className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-muted)] hover:text-[var(--ff-error)] border border-[var(--ff-border)] hover:border-[#F46E7A] px-2 py-1.5 rounded-sm transition-colors flex items-center gap-1 disabled:opacity-50"
                       >
                         {removing === a.id ? <Loader2 size={11} className="animate-spin" /> : <Trash2 size={11} strokeWidth={1.5} />}
                       </button>

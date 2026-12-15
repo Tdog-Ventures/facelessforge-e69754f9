@@ -7,7 +7,7 @@ import { api, formatApiError } from "../lib/api";
 import { toast } from "sonner";
 
 const sourceLabel = { pexels: "PEXELS", pixabay: "PIXABAY", unsplash: "UNSPLASH", mixed: "MIXED" };
-const sourceColor = { pexels: "bg-[#05A081]/20 text-[#05A081]", pixabay: "bg-[#00ABE7]/20 text-[#00ABE7]", unsplash: "bg-[var(--ff-surface-2)] text-[var(--ff-text)]", mixed: "bg-[#00FF88]/20 text-[#00FF88]" };
+const sourceColor = { pexels: "bg-[#10B981]/20 text-[#10B981]", pixabay: "bg-[#B08D57]/20 text-[#B08D57]", unsplash: "bg-[var(--ff-surface-2)] text-[var(--ff-text)]", mixed: "bg-[#10B981]/20 text-[#10B981]" };
 
 export default function StockAssetModal({ open, onOpenChange, projectId, scene, onAttached }) {
   const [query, setQuery] = useState("");
@@ -97,6 +97,8 @@ export default function StockAssetModal({ open, onOpenChange, projectId, scene, 
         duration: r.duration || null,
         tags: r.tags || [],
         query: query,
+        license: r.license || null,
+        license_url: r.license_url || null,
       };
       await api.post(`/projects/${projectId}/scenes/${scene.id}/attach-asset`, payload);
       setAttached(prev => new Set([...prev, r.external_id || r.id]));
@@ -164,12 +166,12 @@ export default function StockAssetModal({ open, onOpenChange, projectId, scene, 
                 { key: "photos", label: "PHOTOS", icon: ImageIcon },
                 { key: "both", label: "ALL", icon: Search },
               ].map(t => (
-                <button key={t.key} type="button" onClick={()=>{setMediaType(t.key); doSearch(query, t.key)}} className={`flex items-center gap-1 flex-1 sm:flex-none min-h-[44px] sm:min-h-0 px-3 py-3 sm:py-2 text-[11px] tracking-widest ${mediaType===t.key?"bg-cyan-400 text-black":"text-[var(--ff-text-muted)] hover:text-[var(--ff-text)] active:bg-[var(--ff-surface-2)]"}`}>
+                <button key={t.key} type="button" onClick={()=>{setMediaType(t.key); doSearch(query, t.key)}} className={`flex items-center gap-1 flex-1 sm:flex-none min-h-[44px] sm:min-h-0 px-3 py-3 sm:py-2 text-[11px] tracking-widest ${mediaType===t.key?"bg-amber-400 text-black":"text-[var(--ff-text-muted)] hover:text-[var(--ff-text)] active:bg-[var(--ff-surface-2)]"}`}>
                   <t.icon size={12} />{t.label}
                 </button>
               ))}
             </div>
-            <Button type="submit" className="min-h-[44px] min-w-[64px] px-5 py-3 sm:py-2 bg-cyan-400 text-black hover:bg-cyan-300"><Search className="w-4 h-4 sm:mr-2" /><span className="hidden sm:inline">Search</span></Button>
+            <Button type="submit" className="min-h-[44px] min-w-[64px] px-5 py-3 sm:py-2 bg-amber-400 text-black hover:bg-amber-300"><Search className="w-4 h-4 sm:mr-2" /><span className="hidden sm:inline">Search</span></Button>
           </div>
         </form>
         <div className="flex-1 overflow-y-auto p-3 sm:p-6 overscroll-contain touch-pan-y" style={{WebkitOverflowScrolling:'touch'}}>
@@ -181,7 +183,7 @@ export default function StockAssetModal({ open, onOpenChange, projectId, scene, 
                     {r.preview_url? <img src={r.preview_url} className="w-full h-full object-cover min-h-[200px]" loading="lazy" /> : <div className="w-full h-full bg-[var(--ff-surface-2)] min-h-[200px]" />}
                     <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent opacity-0 group-hover:opacity-100 transition-opacity" />
                     <div className="absolute top-2 right-2 flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
-                      <span className="text-[9px] px-1.5 py-0.5 bg-black/70 backdrop-blur text-cyan-300 border border-white/10">{r.media_type === "stock_image" ? "PHOTO" : "VIDEO"}</span>
+                      <span className="text-[9px] px-1.5 py-0.5 bg-black/70 backdrop-blur text-amber-300 border border-white/10">{r.media_type === "stock_image" ? "PHOTO" : "VIDEO"}</span>
                       <span className="text-[9px] px-1.5 py-0.5 bg-black/70 text-white/80">{(r.source||source).toUpperCase()}{r.duration?` · ${r.duration}s`:""}</span>
                     </div>
                     {attached.has(r.external_id) && <span className="absolute bottom-2 left-2 text-[8px] px-1.5 py-0.5 bg-amber-500/90 text-black">USED</span>}
@@ -189,7 +191,7 @@ export default function StockAssetModal({ open, onOpenChange, projectId, scene, 
                   <div className="p-3">
                     <div className="text-[13px] text-[var(--ff-text)] line-clamp-2 min-h-[36px]">{r.title || r.description || "Untitled"}</div>
                     <div className="text-[10px] text-[var(--ff-text-dim)] mt-1 truncate">BY { (r.attribution_name||r.photographer||r.author||"UNKNOWN").toUpperCase()} · {r.width}×{r.height}</div>
-                    <Button onClick={()=>handleAttach(r)} disabled={attached.has(r.external_id)} className="w-full mt-3 min-h-[40px] py-2.5 sm:py-1.5 bg-cyan-400 text-black hover:bg-cyan-300 disabled:opacity-30 active:scale-[0.98] transition-transform text-[11px] tracking-widest">{attached.has(r.external_id)?"ATTACHED":"ATTACH"}</Button>
+                    <Button onClick={()=>handleAttach(r)} disabled={attached.has(r.external_id)} className="w-full mt-3 min-h-[40px] py-2.5 sm:py-1.5 bg-amber-400 text-black hover:bg-amber-300 disabled:opacity-30 active:scale-[0.98] transition-transform text-[11px] tracking-widest">{attached.has(r.external_id)?"ATTACHED":"ATTACH"}</Button>
                   </div>
                 </div>
               ))}
