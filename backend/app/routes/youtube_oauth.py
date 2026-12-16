@@ -42,11 +42,7 @@ logger = logging.getLogger("facelessforge.youtube_oauth")
 
 router = APIRouter(prefix="/api/youtube-oauth", tags=["youtube-oauth"])
 
-SCOPES = [
-    "https://www.googleapis.com/auth/youtube.upload",
-    "https://www.googleapis.com/auth/youtube",
-    "https://www.googleapis.com/auth/youtube.readonly",
-]
+SCOPES = ["https://www.googleapis.com/auth/youtube"]
 REDIRECT_PATH = "/api/youtube-oauth/callback"
 JWT_ALGO = "HS256"
 DEFAULT_TENANT_KEY = "default"

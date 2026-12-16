@@ -535,7 +535,7 @@ async def _prepare_external_render(
                                         token_uri="https://oauth2.googleapis.com/token",
                                         client_id=_os.getenv("YOUTUBE_CLIENT_ID"),
                                         client_secret=_os.getenv("YOUTUBE_CLIENT_SECRET"),
-                                        scopes=["https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/youtube"],
+                                        scopes=["https://www.googleapis.com/auth/youtube"],
                                     )
                             except Exception:
                                 pass
