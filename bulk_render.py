@@ -19,6 +19,7 @@ Design:
 Dashboard equivalent isn't yet a UI button — ProjectsPage shows cards only — so this CLI IS the bulk generate path
 until the UI bulk action is wired (see TODO at bottom).
 """
+import os
 import argparse
 import sys
 import time
@@ -30,8 +31,10 @@ API_BASE = "http://127.0.0.1:8081"
 LOGIN_URL = f"{API_BASE}/api/auth/login"
 PROJECTS_URL = f"{API_BASE}/api/projects"
 
-EMAIL = "creator@facelessforge.io"
-PASSWORD = "creator123"
+EMAIL = os.environ.get("FACELESSFORGE_EMAIL")
+PASSWORD = os.environ.get("FACELESSFORGE_PASSWORD")
+if not EMAIL or not PASSWORD:
+    raise SystemExit("Set FACELESSFORGE_EMAIL and FACELESSFORGE_PASSWORD environment variables")
 USE_COOKIE = False
 ACCESS_TOKEN_COOKIE = "paste_access_token_here"
 

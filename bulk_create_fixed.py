@@ -7,6 +7,7 @@ USAGE:
 1. scp business_100_topics.csv root@YOUR_SERVER:/opt/facelessforge/deploy/business_100_topics.csv
 2. python3 /opt/facelessforge/deploy/bulk_create_fixed.py
 """
+import os
 import csv, requests, sys, time, pathlib
 
 # --- CONFIG ---
@@ -20,8 +21,10 @@ LOGIN_URL = f"{API_BASE}/api/auth/login"
 CREATE_URL = f"{API_BASE}/api/projects"
 
 # Verified working admin creds (from DB check 2026-09-11). Change if you create your own creator.
-EMAIL = "creator@facelessforge.io"
-PASSWORD = "creator123"
+EMAIL = os.environ.get("FACELESSFORGE_EMAIL")
+PASSWORD = os.environ.get("FACELESSFORGE_PASSWORD")
+if not EMAIL or not PASSWORD:
+    raise SystemExit("Set FACELESSFORGE_EMAIL and FACELESSFORGE_PASSWORD environment variables")
 # Alternative: if you prefer cookie from browser DevTools > Application > Cookies > access_token
 # set USE_COOKIE=True and paste value below
 USE_COOKIE = False
