@@ -147,7 +147,7 @@ export default function DashboardPage() {
           <StatCard label="Total Projects" value={analytics?.total_projects ?? "—"} icon={FileVideo} delay={0} />
           <StatCard label="Completed" value={analytics?.completed ?? "—"} icon={CheckCircle2} delay={40} />
           <StatCard label="In Progress" value={analytics?.in_progress ?? "—"} icon={Activity} delay={80} />
-          <StatCard label="Avg Quality" value={analytics ? Math.round(analytics.average_quality_score) : "—"} icon={TrendingUp} delay={120} />
+          <StatCard label="Avg Video QA" value={analytics?.average_quality_score != null ? Math.round(analytics.average_quality_score) : "—"} icon={TrendingUp} delay={120} />
         </div>
 
         {/* Charts row */}
