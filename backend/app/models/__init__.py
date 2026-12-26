@@ -114,7 +114,7 @@ class Project(BaseModel):
     monetisation_intent: str
     cta_goal: str
     status: str
-    quality_score: int
+    quality_score: Optional[int] = None
     estimated_cost: float
     auto_post: bool = False
     platforms: List[str] = []
