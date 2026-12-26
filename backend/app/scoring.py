@@ -1,5 +1,6 @@
 """Quality scoring, status transitions, export helpers."""
 from typing import Optional
+from .rendered_quality import rendered_quality
 
 
 STATUSES = [
@@ -16,12 +17,11 @@ STATUSES = [
 
 def quality_score(*, project: dict, script: Optional[dict], scenes: list,
                   metadata: Optional[dict], render_job: Optional[dict],
-                  grounding: Optional[dict] = None) -> int:
-    """Compatibility score for list views; commercial failures never average out.
+                  grounding: Optional[dict] = None) -> Optional[int]:
+    """Compatibility helper: editorial grades require rendered QA evidence.
 
-    The detailed scorecard is persisted on the render job.  This number may
-    only be publish-ready when client grounding, semantic alignment and
-    commercial readiness all pass.
+    Commercial projects retain their separate gating contract. This function
+    does not authorise publishing.
     """
     if project.get("production_mode") == "commercial_ad":
         if not grounding or not grounding.get("ok"):
@@ -29,15 +29,7 @@ def quality_score(*, project: dict, script: Optional[dict], scenes: list,
         if not render_job or not render_job.get("release_eligible"):
             return 0
         return 100
-    s = 0
-    if script and script.get("full_script"): s += 20
-    if scenes: s += 20
-    if metadata: s += 15
-    if scenes and all(sc.get("caption_text") for sc in scenes): s += 10
-    if script and script.get("cta_block"): s += 5
-    if 5 <= int(project.get("target_duration", 0)) <= 3600: s += 5
-    if not (render_job and render_job.get("status") == "FAILED"): s += 5
-    return min(s, 100)
+    return rendered_quality(project, render_job)["score"]
 
 
 def commercial_scorecard(*, grounding: dict, render_job: Optional[dict], qa_result: Optional[dict] = None) -> dict:
@@ -56,14 +48,16 @@ def commercial_scorecard(*, grounding: dict, render_job: Optional[dict], qa_resu
     return {"dimensions": dimensions, "release_eligible": all(dimensions.values())}
 
 
-def quality_label(score: int) -> str:
+def quality_label(score: Optional[int]) -> str:
+    if score is None:
+        return "Not assessed"
     if score <= 39:
         return "Poor"
     if score <= 69:
         return "Needs Work"
     if score <= 89:
         return "Good"
-    return "Publish Ready"
+    return "High QA score"
 
 
 def compute_project_status(*, has_script: bool, has_scenes: bool, has_metadata: bool,
