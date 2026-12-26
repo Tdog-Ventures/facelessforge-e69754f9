@@ -37,7 +37,7 @@ function useShareSocialMeta(data, url) {
     const title = data.display_title || data.project_name || `${brand} share`;
     const desc = data.metadata?.description
       ? (data.metadata.description.slice(0, 240) + (data.metadata.description.length > 240 ? "…" : ""))
-      : `Created with ${brand} · quality ${data.quality_score}/100 · ${data.niche}`;
+      : `Created with ${brand} · ${data.niche}${data.quality_score != null ? ` · sampled QA ${data.quality_score}/100` : ""}`;
     const image = data.selected_thumbnail_url || `${window.location.origin}/og-share-default.svg`;
     const og = {
       title: `${title} · ${brand}`,
@@ -185,10 +185,10 @@ export default function PublicSharePage() {
 
           <div className="mt-8 flex items-center gap-6">
             <div>
-              <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-muted)] mb-1">Quality score</div>
+              <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--ff-text-muted)] mb-1">Sampled video QA</div>
               <div className="flex items-center gap-3">
                 <span className="font-mono text-3xl font-semibold tabular-nums" style={{ color }}>
-                  {quality_score}<span className="text-[var(--ff-text-dim)] text-lg">/100</span>
+                  {quality_score ?? "Not assessed"}{quality_score != null && <span className="text-[var(--ff-text-dim)] text-lg">/100</span>}
                 </span>
                 <span className="font-mono text-[10px] uppercase tracking-widest" style={{ color }}>
                   {qualityLabel(quality_score)}
