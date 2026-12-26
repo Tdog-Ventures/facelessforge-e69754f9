@@ -1,0 +1,15 @@
+ARG BASE_IMAGE=facelessforge-app:cap-recovery-20261226-woud1d
+FROM ${BASE_IMAGE}
+RUN apt-get update && apt-get install -y --no-install-recommends nodejs npm chromium fonts-liberation && rm -rf /var/lib/apt/lists/*
+WORKDIR /app/remotion-renderer
+COPY remotion/package*.json ./
+RUN npm ci --no-audit --no-fund
+COPY remotion/render.mjs ./
+COPY remotion/src ./src
+ENV FF_REMOTION_ROOT=/app/remotion-renderer FF_REMOTION_BROWSER=/usr/bin/chromium
+COPY backend/app/ /app/backend/app/
+COPY backend/app/ /app/deploy/backend/app/
+COPY frontend/build/ /app/frontend/build/
+COPY frontend/build/ /app/deploy/frontend/build/
+WORKDIR /app
+RUN python -m compileall -q /app/backend/app /app/deploy/backend/app && test -s /app/frontend/build/index.html && chromium --version && node --version
