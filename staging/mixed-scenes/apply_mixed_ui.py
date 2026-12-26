@@ -22,13 +22,16 @@ s=once(s,'  const [generating, setGenerating] = useState(false);','''  const [ge
       setRepairingMixed(false);
     }
   };''')
-s=once(s,'        <div className="flex items-center justify-between">','''        {canEdit && scenes.length > 0 && project?.production_mode !== "commercial_ad" && (
+header_anchor = '        <div className="flex items-center justify-between">\n          <div className="font-mono text-[11px]'
+if s.count(header_anchor)!=1: raise RuntimeError("Unknown scene toolbar")
+s=once(s,header_anchor,'''        {canEdit && scenes.length > 0 && project?.production_mode !== "commercial_ad" && (
           <button data-testid="repair-mixed-scenes" onClick={repairMixed} disabled={repairingMixed || generating || autoAttaching}
             className="rounded-md bg-blue-600 px-3 py-2 text-sm font-semibold text-white disabled:opacity-50">
             {repairingMixed ? "Repairing…" : "Repair timeline & plan Remotion graphics"}
           </button>
         )}
-        <div className="flex items-center justify-between">''')
+        <div className="flex items-center justify-between">
+          <div className="font-mono text-[11px]''')
 s=once(s,'                      <div className="text-[var(--ff-text)] mb-1">{s.visual_direction}</div>','''                      <div className="text-[var(--ff-text)] mb-1">{s.visual_direction}</div>
                       {s.visual_plan?.shots?.length > 0 && (
                         <ol className="mt-2 space-y-1" aria-label="Planned visual shots">
@@ -45,9 +48,24 @@ s=once(s,'                      <div className="text-[var(--ff-text)] mb-1">{s.v
 s=s.replace('Expected scene count is ceil((target − intro) / 30). Intro is 2.5s for editorial videos.', 'The frame-exact narration timeline must match the duration budget.')
 s=s.replace('scene count differs from the duration budget','timeline differs from the duration budget')
 s=s.replace('                scenes,\n              });','                scenes,\n                timing: innerProject?.timing || project?.timing,\n              });',1)
+# Current live source uses inline timeline rather than sceneBudgetLabel.
+if 'const expected = Math.ceil(total / 10);' in s:
+    s=once(s,'const expected = Math.ceil(total / 10);','const narrationBudget = innerProject?.timing?.narration_seconds ?? project?.timing?.narration_seconds ?? (total - ((project?.production_mode === "commercial_ad") ? 0 : 2.5));')
+    s=once(s,'const mismatch = actual !== expected && actual > 0;','const end = Number(scenes[actual - 1]?.end_time || 0); const summed = scenes.reduce((sum, row) => sum + Number(row.duration || 0), 0); const mismatch = actual > 0 && (Math.abs(end - narrationBudget) > 0.035 || Math.abs(summed - narrationBudget) > 0.035);')
+    s=once(s,'Total: {total}s = {expected} × 10s · {actual} scenes · {totalStr}', 'Target: {total}s · narration {narrationBudget}s · {actual} scenes · timeline {totalStr}')
+    s=s.replace('title={`Scenes are 10 seconds: ceil(${innerProject?.target_duration || project?.target_duration || 0}s / 10s)`}', 'title="Exact narration timing, independent of scene count"')
+if 'scenes have enough footage' in s:
+    s=once(s,'`${probe.scenes_ok} of ${probe.scenes_total} scenes have enough footage · needs ${probe.clips_needed} clips`', 'probe.mode === "mixed_media_plan" ? `${probe.planned_remotion} planned Remotion shots · ${probe.clips_needed} planned footage slots · ${probe.attached_candidates} relevant attachment candidates · ${probe.unfilled_footage_slots} unfilled slots (illustrations where appropriate)` : "Old stock-only coverage — repair scene timing and plan graphics"')
+    s=s.replace('Footage check</div>','Mixed-media plan</div>').replace('Plan script + scenes + footage','Plan script + scenes + graphics + footage')
+    s=s.replace('Not enough footage yet — rendering is paused so your video is never padded with repeats.','A visual plan or required authentic source needs review.')
+    s=s.replace('{r.candidates} of 3 clips found (short {r.missing})','{r.reason || r.verdict || "Required footage evidence unavailable"}')
+    # Old stock-only probe may not shorten a mixed scene timeline.
+    s=s.replace('<button onClick={shortenToFootage}', '<button disabled={probe?.mode === "mixed_media_plan"} onClick={shortenToFootage}')
 q=root/'frontend/src/lib/format.js'; f=q.read_text()
-a=f.index('export function sceneBudgetLabel('); b=f.index('\nexport function ',a+1)
-f=f[:a]+'''export function sceneBudgetLabel({ targetDuration = 0, productionMode, scenes = [], timing }) {
+a=f.find('export function sceneBudgetLabel(')
+if a>=0:
+ b=f.index('\nexport function ',a+1)
+ f=f[:a]+'''export function sceneBudgetLabel({ targetDuration = 0, productionMode, scenes = [], timing }) {
   const target = Number(targetDuration) || 0;
   const intro = timing?.intro_seconds ?? (productionMode === "commercial_ad" ? 0 : 2.5);
   const narrationBudget = timing?.narration_seconds ?? Math.max(0, target - intro);
