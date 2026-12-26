@@ -5,7 +5,7 @@ import { formatCurrency, formatDuration, relativeTime, qualityColor } from "../l
 import { Clock, DollarSign } from "lucide-react";
 
 export default function ProjectCard({ project, index = 0 }) {
-  const color = qualityColor(project.quality_score || 0);
+  const color = qualityColor(project.quality_score);
   return (
     <Link
       to={`/app/projects/${project.id}`}
@@ -40,11 +40,11 @@ export default function ProjectCard({ project, index = 0 }) {
         </div>
         <div className="flex items-center gap-2">
           <span className="font-mono text-sm tabular-nums" style={{ color }}>
-            {project.quality_score || 0}
+            {project.quality_score ?? "Not assessed"}
           </span>
-          <div className="ff-progress w-16">
-            <span style={{ width: `${project.quality_score || 0}%`, background: color }} />
-          </div>
+          {project.quality_score != null && <div className="ff-progress w-16">
+            <span style={{ width: `${project.quality_score}%`, background: color }} />
+          </div>}
         </div>
       </div>
     </Link>
