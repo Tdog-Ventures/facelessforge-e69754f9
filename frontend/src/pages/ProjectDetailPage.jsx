@@ -182,7 +182,7 @@ export default function ProjectDetailPage() {
           </div>
 
           <div className="border border-[rgba(59,130,246,0.15)] bg-[var(--ff-surface)] p-6 rounded-sm space-y-4">
-            <QualityScore score={project.quality_score || 0} />
+            <QualityScore score={project.quality_score} report={project.quality_report} />
             <div className="pt-4 border-t border-[rgba(59,130,246,0.15)] flex items-center gap-3">
               <a
                 data-testid="export-script-txt"
