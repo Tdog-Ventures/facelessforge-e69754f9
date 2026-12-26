@@ -1,0 +1,5 @@
+[
+{"id":"tide","template":"diagram","labels":["Rising tide","Crabs come into the shallows"],"frames":90,"fps":30,"width":640,"height":360,"illustrative":false},
+{"id":"gear","template":"steps","labels":["Scoop nets","Drop nets","Measure your crabs"],"frames":90,"fps":30,"width":360,"height":640,"illustrative":false},
+{"id":"rules","template":"checklist","labels":["Check the rules","Measure across the shell"],"frames":90,"fps":30,"width":640,"height":360,"illustrative":true}
+]

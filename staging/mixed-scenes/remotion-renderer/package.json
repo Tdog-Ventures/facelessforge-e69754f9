@@ -1,0 +1,1 @@
+{"name":"facelessforge-remotion-renderer","private":true,"type":"module","version":"1.0.0","engines":{"node":">=20"},"dependencies":{"@remotion/bundler":"4.0.551","@remotion/renderer":"4.0.551","remotion":"4.0.551","react":"19.2.0","react-dom":"19.2.0"}}
