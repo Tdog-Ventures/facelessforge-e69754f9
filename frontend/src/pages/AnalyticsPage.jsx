@@ -41,7 +41,7 @@ export default function AnalyticsPage() {
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
           <Stat label="Projects" value={a.total_projects} />
           <Stat label="Completed" value={a.completed} color="var(--ff-success)" />
-          <Stat label="Avg quality" value={Math.round(a.average_quality_score)} unit="/100" color="var(--ff-accent-2)" />
+          <Stat label={`Avg video QA (${a.quality_assessed_projects ?? 0} assessed)`} value={a.average_quality_score != null ? Math.round(a.average_quality_score) : "—"} unit={a.average_quality_score != null ? "/100" : ""} color="var(--ff-accent-2)" />
           <Stat label="Total cost" value={`$${a.total_estimated_cost.toFixed(2)}`} color="var(--ff-warning)" />
         </div>
 

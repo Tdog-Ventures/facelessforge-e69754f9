@@ -37,7 +37,8 @@ try:
     from ..billing import check_credits
 except Exception:
     check_credits = None  # fallback if billing not yet patched
-from ..scoring import quality_score, quality_label, compute_project_status, scenes_to_csv
+from ..scoring import quality_label, compute_project_status, scenes_to_csv
+from ..rendered_quality import rendered_quality
 from ..grounding import CLIENT_VISUAL_TYPES
 from ..timing import build_timing_status, narration_fits_budget, suggest_fitted_duration
 from ..grounding import commercial_project_errors
@@ -337,6 +338,32 @@ async def reset_password(body: ResetPasswordRequest):
 
 # ============================ PROJECTS ============================
 
+async def _quality_reports_for_projects(db, projects: list[dict]) -> dict:
+    """Measure latest job only, in bounded batches; never use saved checklist scores."""
+    reports = {}
+    for start in range(0, len(projects), 500):
+        batch = projects[start:start + 500]
+        ids = [p["id"] for p in batch]
+        jobs = await db.render_jobs.aggregate([
+            {"$match": {"project_id": {"$in": ids}}},
+            {"$project": {"id": 1, "project_id": 1, "created_at": 1, "status": 1,
+                          "output_url": 1, "verification.overall_passed": 1,
+                          "verification.checks.name": 1, "verification.checks.passed": 1,
+                          "verification.checks.skipped": 1, "verification.checks.error": 1,
+                          "verification.checks.expect_captions": 1,
+                          "video_qa.video_id": 1, "video_qa.status": 1,
+                          "video_qa.release_eligible": 1, "video_qa.attempts": 1,
+                          "video_qa.qa_passes": 1, "release_eligible": 1,
+                          "deterministic_qa_blocked": 1}},
+            {"$sort": {"project_id": 1, "created_at": -1, "_id": -1}},
+            {"$group": {"_id": "$project_id", "job": {"$first": "$$ROOT"}}},
+        ], allowDiskUse=True).to_list(length=None)
+        by_id = {r["_id"]: r["job"] for r in jobs}
+        for p in batch:
+            reports[p["id"]] = rendered_quality(p, by_id.get(p["id"]))
+    return reports
+
+
 async def _attach_project_view(db, project: dict) -> dict:
     project = project_lease.strip_lease_fields(project)
     script = await db.scripts.find_one({"project_id": project["id"]}, {"_id": 0})
@@ -346,9 +373,10 @@ async def _attach_project_view(db, project: dict) -> dict:
     render_job = await db.render_jobs.find_one(
         {"project_id": project["id"]},
         {"_id": 0},
-        sort=[("created_at", -1)],
+        sort=[("created_at", -1), ("_id", -1)],
     )
-    score = quality_score(project=project, script=script, scenes=scenes, metadata=metadata, render_job=render_job)
+    quality = rendered_quality(project, render_job)
+    score = quality["score"]
     status = compute_project_status(
         has_script=bool(script), has_scenes=bool(scenes), has_metadata=bool(metadata),
         has_assets=bool(assets), render_status=(render_job or {}).get("status"),
@@ -356,9 +384,8 @@ async def _attach_project_view(db, project: dict) -> dict:
     if status != project.get("status"):
         await db.projects.update_one({"id": project["id"]}, {"$set": {"status": status, "updated_at": _now()}})
         project["status"] = status
-    if score != project.get("quality_score"):
-        await db.projects.update_one({"id": project["id"]}, {"$set": {"quality_score": score, "updated_at": _now()}})
-        project["quality_score"] = score
+    # The current result is derived from the exact job, not a persistent legacy score.
+    project["quality_score"] = score
     selected_voiceover = next((
         asset for asset in assets
         if asset.get("id") == project.get("selected_voiceover_asset_id")
@@ -375,7 +402,7 @@ async def _attach_project_view(db, project: dict) -> dict:
         voiceover=selected_voiceover,
     )
     return {
-        "project": _ser(project) | {"quality_label": quality_label(score)},
+        "project": _ser(project) | {"quality_label": quality_label(score), "quality_report": quality},
         "script": _ser(script) if script else None,
         "scenes": sorted([_ser(s) for s in scenes], key=lambda s: s.get("scene_number", 0)),
         "metadata": _ser(metadata) if metadata else None,
@@ -416,7 +443,7 @@ async def create_project(body: ProjectCreate, user=Depends(get_current_user)):
         "aspect_ratio": body.aspect_ratio or "9:16",
         "resolution": body.resolution or "1080x1920",
         "status": "DRAFT",
-        "quality_score": 0,
+        "quality_score": None,
         "estimated_cost": 0.0,
         "created_at": _now(),
         "updated_at": _now(),
@@ -448,8 +475,14 @@ async def list_projects(user=Depends(get_current_user)):
     else:
         q = {"user_id": user["id"], "is_demo": {"$ne": True}, "is_template": {"$ne": True}}
     projs = await db.projects.find(q, {"_id": 0}).sort("created_at", -1).to_list(5000)
-    # Attach derived score labels without recomputing too expensively:
-    result = [_ser(project_lease.strip_lease_fields(p)) | {"quality_label": quality_label(int(p.get("quality_score", 0)))} for p in projs]
+    reports = await _quality_reports_for_projects(db, projs)
+    result = []
+    for p in projs:
+        report = reports[p["id"]]
+        result.append(_ser(project_lease.strip_lease_fields(p)) | {
+            "quality_score": report["score"], "quality_label": quality_label(report["score"]),
+            "quality_report": report,
+        })
     # For admin, add flag so frontend can show badge
     if is_admin:
         for r in result:
@@ -512,7 +545,7 @@ async def _batch_render_impl(body: BatchRenderRequest, user: dict):
                     "topic": topic, "audience": "general", "tone": "informative", "target_duration": 60,
                     "voice_style": "neutral male narrator", "visual_style": "cinematic b-roll",
                     "monetisation_intent": "batch", "cta_goal": "subscribe", "status": "DRAFT",
-                    "quality_score": 0, "estimated_cost": 0.0, "source_url": url,
+                    "quality_score": None, "estimated_cost": 0.0, "source_url": url,
                     "created_at": _now(), "updated_at": _now(),
                 }
                 await db.projects.insert_one(doc)
@@ -4128,7 +4161,7 @@ async def external_batch_render(
                 "audience": "general", "tone": "informative", "target_duration": 60,
                 "voice_style": "neutral male narrator", "visual_style": "cinematic b-roll",
                 "monetisation_intent": "batch", "cta_goal": "subscribe", "status": "DRAFT",
-                "quality_score": 0, "estimated_cost": 0.0, "created_at": _now(), "updated_at": _now()
+                "quality_score": None, "estimated_cost": 0.0, "created_at": _now(), "updated_at": _now()
             })
             # seed script
             await db.scripts.insert_one({
@@ -4584,10 +4617,12 @@ async def export_package_zip(project_id: str, user=Depends(get_current_user)):
                 "video_codec": "h264",
                 "audio_codec": "aac",
             }, indent=2, default=str))
+        quality = rendered_quality(project, latest)["score"]
+        quality_display = f"{quality}/100 (sampled QA)" if quality is not None else "Not assessed"
         zf.writestr("README.md",
             f"# {project['name']}\n\nGenerated with FacelessForge.\n\n"
             f"- Niche: {project['niche']}\n- Topic: {project['topic']}\n"
-            f"- Target duration: {project['target_duration']}s\n- Quality: {project.get('quality_score',0)}/100\n")
+            f"- Target duration: {project['target_duration']}s\n- Quality: {quality_display}\n")
     buf.seek(0)
     return StreamingResponse(
         iter([buf.read()]),
@@ -4629,11 +4664,10 @@ async def analytics_overview(user=Depends(get_current_user)):
         {"$group": {"_id": "$niche", "n": {"$sum": 1}}},
     ]).to_list(length=None)
     niche_counts = {str(r.get("_id") or "other"): int(r.get("n") or 0) for r in niche_rows}
-    avg_rows = await projects_coll.aggregate([
-        {"$match": {**q, "quality_score": {"$type": "number"}}},
-        {"$group": {"_id": None, "avg": {"$avg": "$quality_score"}}},
-    ]).to_list(length=None)
-    avg_q = round(float((avg_rows[0].get("avg") if avg_rows else 0) or 0), 1)
+    scoped_projects = await projects_coll.find(q, {"id": 1, "production_mode": 1, "_id": 0}).to_list(length=None)
+    reports = await _quality_reports_for_projects(db, scoped_projects)
+    assessed = [r["score"] for r in reports.values() if r["score"] is not None]
+    avg_q = round(sum(assessed) / len(assessed), 1) if assessed else None
     completed = status_counts.get("COMPLETED", 0)
     failed = status_counts.get("FAILED", 0)
     draft = status_counts.get("DRAFT", 0)
@@ -4676,7 +4710,8 @@ async def analytics_overview(user=Depends(get_current_user)):
         "total_projects": total,
         "completed": completed,
         "in_progress": in_progress,
-        "average_quality_score": round(avg_q, 1),
+        "average_quality_score": avg_q,
+        "quality_assessed_projects": len(assessed),
         "total_estimated_cost": total_estimated_cost_credits,
         "total_estimated_cost_credits": total_estimated_cost_credits,
         "total_estimated_cost_formula": "1 render = 7cr (default band; 6/7/23 by length)",
@@ -4928,7 +4963,7 @@ async def public_share(token: str):
         "project_name": project["name"],
         "niche": project["niche"],
         "status": project["status"],
-        "quality_score": int(project.get("quality_score") or 0),
+        "quality_score": rendered_quality(project, final_render)["score"],
         "metadata": {
             "selected_title": (metadata or {}).get("selected_title"),
             "description": (metadata or {}).get("description"),
