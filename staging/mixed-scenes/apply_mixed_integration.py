@@ -107,7 +107,12 @@ def render(s):
                 "illustrations_for_missing_footage": sum(x["illustrative"] for x in mixed_summary)})
         else:
 '''+ "\n".join("    "+l if l else l for l in old.split("\n"))+s[b:]
-    s=once(s,"        if not commercial:\n            _require_downloaded_clip_floor(scene_visuals, own_counts)", "        if not commercial and not mixed_active:\n            _require_downloaded_clip_floor(scene_visuals, own_counts)")
+    floor_anchor = next((x for x in (
+        "        if not commercial:\n            _require_downloaded_clip_floor(scene_visuals, own_counts, graphic_indexes)",
+        "        if not commercial:\n            _require_downloaded_clip_floor(scene_visuals, own_counts)",
+    ) if x in s), None)
+    if not floor_anchor: raise RuntimeError("Unknown downloaded-footage-floor anchor")
+    s=once(s,floor_anchor,floor_anchor.replace("if not commercial:", "if not commercial and not mixed_active:"))
     s=once(s,"        await _fill_scenes_by_reuse(scene_visuals, own_counts, plan_by_idx, assets,\n                                    project, work_dir, used_ext_ids, commercial)",
            "        if not mixed_active:\n            await _fill_scenes_by_reuse(scene_visuals, own_counts, plan_by_idx, assets,\n                                        project, work_dir, used_ext_ids, commercial)")
     s=once(s,"            if _scene_is_user_only(assets, scene.get(\"id\")):",'''            source_path = str(Path(command[command.index("-i") + 1]).resolve())
@@ -130,11 +135,22 @@ def render(s):
                                                        motion=None if is_graphic else motion, grade=None if is_graphic else style_grade(project))'''+s[b:]
     s=once(s,"                _attempt_order = [chosen] + [vi for vi in range(len(visuals)) if vi != chosen]",
       "                _attempt_order = [chosen] if mixed_active else [chosen] + [vi for vi in range(len(visuals)) if vi != chosen]")
-    s=once(s,"                    _verdict = await verify_range(_cmd_try, dur, scene, j + 1)",
-      '''                    cut_scene = {**scene, "narration_text": mixed_rows[i][j]["narration"],
+    verdict_anchor = next((x for x in (
+        "                    _verdict = await verify_range(_cmd_try, dur, scene, j + 1, output_start=_encoded)",
+        "                    _verdict = await verify_range(_cmd_try, dur, scene, j + 1)",
+    ) if x in s), None)
+    if not verdict_anchor: raise RuntimeError("Unknown range-QA anchor")
+    s=once(s,verdict_anchor,'''                    cut_scene = {**scene, "narration_text": mixed_rows[i][j]["narration"],
                                  "visual_direction": mixed_rows[i][j]["narration"]} if mixed_active else scene
-                    _verdict = await verify_range(_cmd_try, dur, cut_scene, j + 1)''')
+'''+verdict_anchor.replace("dur, scene,","dur, cut_scene,"))
     return s
 
-edit("backend/app/generation.py",generation)
-edit("backend/app/render.py",render)
+updates=[]
+for rel, transform in (("backend/app/generation.py", generation), ("backend/app/render.py", render)):
+    path=root/rel
+    old=path.read_text()
+    new=transform(old)
+    if new==old: raise RuntimeError(f"No patch applied: {rel}")
+    compile(new,str(path),"exec")
+    updates.append((path,new))
+for path,new in updates: path.write_text(new)
