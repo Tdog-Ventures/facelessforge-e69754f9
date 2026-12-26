@@ -11,6 +11,7 @@ export const STATUS_META = {
 };
 
 export function qualityColor(score) {
+  if (score == null) return "#A1A1AA";
   if (score >= 90) return "#00FF66";
   if (score >= 70) return "#00E5FF";
   if (score >= 40) return "#FFB020";
@@ -18,7 +19,8 @@ export function qualityColor(score) {
 }
 
 export function qualityLabel(score) {
-  if (score >= 90) return "Publish Ready";
+  if (score == null) return "Not assessed";
+  if (score >= 90) return "High QA score";
   if (score >= 70) return "Good";
   if (score >= 40) return "Needs Work";
   return "Poor";
