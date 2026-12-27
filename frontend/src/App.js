@@ -6,6 +6,7 @@ import "@/App.css";
 
 import { AuthProvider, useAuth } from "@/lib/auth";
 import { ConfirmProvider } from "@/components/ConfirmDialog";
+import GuestOnly from "@/components/GuestOnly";
 
 class ErrorBoundary extends React.Component {
   constructor(props) {
@@ -92,20 +93,6 @@ function Protected({ children, adminOnly = false }) {
   if (!disableGate && !hasInvite && typeof window !== "undefined" && window.location.pathname.startsWith("/app")) {
     return <Navigate to="/" replace />;
   }
-  return children;
-}
-
-function GuestOnly({ children }) {
-  const { user, loadSession } = useAuth();
-  React.useEffect(() => { loadSession(); }, [loadSession]);
-  if (user === null) {
-    return (
-      <div className="min-h-screen bg-[var(--ff-bg)] text-[var(--ff-text-dim)] font-mono text-sm flex items-center justify-center">
-        Loading…
-      </div>
-    );
-  }
-  if (user) return <Navigate to="/app" replace />;
   return children;
 }
 
