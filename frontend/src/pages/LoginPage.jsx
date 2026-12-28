@@ -1,15 +1,19 @@
 import React, { useState } from "react";
-import { useNavigate, Link } from "react-router-dom";
+import { useNavigate, Link, useSearchParams } from "react-router-dom";
 import { useAuth } from "../lib/auth";
 import { Loader2, ArrowRight } from "lucide-react";
+import { postAuthPath, rememberPendingPlan } from "../lib/planCheckout";
 
 export default function LoginPage() {
   const { login } = useAuth();
   const navigate = useNavigate();
+  const [params] = useSearchParams();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const plan = params.get("plan") || "";
+  const next = params.get("next") || "";
 
   const submit = async (e) => {
     e.preventDefault();
@@ -17,8 +21,10 @@ export default function LoginPage() {
     setLoading(true);
     const res = await login(email, password);
     setLoading(false);
-    if (res.ok) navigate("/app");
-    else setError(res.error);
+    if (res.ok) {
+      if (plan) rememberPendingPlan(plan);
+      navigate(postAuthPath({ next, plan }));
+    } else setError(res.error);
   };
 
   return (
@@ -91,7 +97,7 @@ export default function LoginPage() {
 
           <div className="pt-2 border-t border-[var(--ff-border)] text-center">
             <span className="text-xs text-[var(--ff-text-dim)]">New here? </span>
-            <Link to="/register" className="text-xs text-[var(--ff-accent)] hover:text-[#D4AF37]" data-testid="goto-register">
+            <Link to={plan || next ? `/register?${params.toString()}` : "/register"} className="text-xs text-[var(--ff-accent)] hover:text-[#D4AF37]" data-testid="goto-register">
               Create an account
             </Link>
           </div>

@@ -523,7 +523,18 @@ export default function ScenePlanner({ projectId, scenes, canEdit, onChange, has
       const resetLabel = (() => { try { return new Date(error.reset_at || credits?.reset_at).toLocaleDateString(); } catch { return error.reset_at || ""; } })();
       toast.error("Credits exhausted", { id: toastId, description: `0 left, resets ${resetLabel}` });
     } else {
-      toast.error("Auto-attach failed", { id: toastId, description: formatApiError(error) || "The attach run stopped before it finished. Check the scenes, then retry." });
+      const summary = op?.summary || {};
+      const details = Array.isArray(summary.details) ? summary.details : [];
+      const reasons = details
+        .map((d) => d?.message || d?.dominant_reject_reason || d?.relevance_reason || d?.reason)
+        .filter(Boolean);
+      const dominant = reasons.length
+        ? reasons.sort((a, b) => reasons.filter((r) => r === b).length - reasons.filter((r) => r === a).length)[0]
+        : null;
+      const fallback = summary.failed
+        ? `${summary.failed} scene${summary.failed === 1 ? "" : "s"} got no footage${dominant ? ` (${String(dominant).replace(/_/g, " ")})` : ""}.`
+        : "The attach run stopped before it finished. Check the scenes, then retry.";
+      toast.error("Auto-attach failed", { id: toastId, description: (error ? formatApiError(error) : "") || fallback });
     }
     setAutoAttaching(false);
   };

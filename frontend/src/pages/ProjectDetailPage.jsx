@@ -344,6 +344,7 @@ export default function ProjectDetailPage() {
               canEdit={canEdit}
               onChange={setView}
               autoGeneratingConcepts={autoGeneratingThumbnails}
+              hasMetadata={!!metadata}
             />
           )}
           {tab === "voiceover" && (

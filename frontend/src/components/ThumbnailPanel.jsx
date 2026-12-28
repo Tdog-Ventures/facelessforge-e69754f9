@@ -3,7 +3,7 @@ import { toast } from "sonner";
 import {
   Sparkles, Loader2, Copy, Check, Star, X as XIcon, ExternalLink, Image as ImageIcon, Wand2,
 } from "lucide-react";
-import { api, formatApiError } from "../lib/api";
+import { api, formatApiError, runGenerationJob } from "../lib/api";
 import { useConfirm } from "./ConfirmDialog";
 
 export default function ThumbnailPanel({
@@ -13,8 +13,10 @@ export default function ThumbnailPanel({
   canEdit,
   onChange,
   autoGeneratingConcepts = false,
+  hasMetadata = false,
 }) {
   const [generating, setGenerating] = useState(null); // brief id currently generating
+  const [creatingConcepts, setCreatingConcepts] = useState(false);
   const [working, setWorking] = useState(null); // asset id being acted on
   const [autoSelectFirst, setAutoSelectFirst] = useState(true);
   const [autoPendingBriefId, setAutoPendingBriefId] = useState(null);
@@ -80,6 +82,27 @@ export default function ThumbnailPanel({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [assets, autoPendingBriefId, selectedThumbnailId]);
+
+  const createConcepts = async () => {
+    if (!projectId) return;
+    setCreatingConcepts(true);
+    const toastId = toast.loading("Creating thumbnail concepts…", { id: "thumb-concepts" });
+    try {
+      await runGenerationJob(projectId, "thumbnails", {}, {
+        onStage: (j) => toast.loading(j.stage_text || "Creating thumbnail concepts…", { id: toastId }),
+      });
+      const { data } = await api.get(`/projects/${projectId}`);
+      onChange(data);
+      toast.success("Thumbnail concepts ready", { id: toastId });
+    } catch (err) {
+      toast.error("Could not create thumbnail concepts", {
+        id: toastId,
+        description: formatApiError(err.response?.data?.detail) || err.message,
+      });
+    } finally {
+      setCreatingConcepts(false);
+    }
+  };
 
   const generate = async (briefId, variants = 1) => {
     if (!projectId || !briefId) return;
@@ -206,7 +229,24 @@ export default function ThumbnailPanel({
             <p className="text-sm text-[var(--ff-text-muted)]">Generating thumbnail concepts from metadata…</p>
           </div>
         ) : (
-          <p className="text-sm text-[var(--ff-text-muted)]">No thumbnail briefs yet. Generate metadata first, then create thumbnail concepts.</p>
+          <div className="space-y-4">
+            <p className="text-sm text-[var(--ff-text-muted)]">
+              {hasMetadata
+                ? "No thumbnail briefs yet. Create thumbnail concepts from the metadata package."
+                : "No thumbnail briefs yet. Generate metadata first, then create thumbnail concepts."}
+            </p>
+            {canEdit && hasMetadata && (
+              <button
+                data-testid="create-thumbnail-concepts-btn"
+                onClick={createConcepts}
+                disabled={creatingConcepts}
+                className="inline-flex items-center gap-2 bg-[#B08D57] text-black font-semibold text-sm px-4 py-2 rounded-sm hover:bg-[#D4AF37] disabled:opacity-60 transition-colors"
+              >
+                {creatingConcepts ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} strokeWidth={2} />}
+                Create thumbnail concepts
+              </button>
+            )}
+          </div>
         )}
       </div>
     );

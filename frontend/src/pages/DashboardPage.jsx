@@ -158,10 +158,10 @@ export default function DashboardPage() {
       <div className="p-8 space-y-8 bg-[var(--ff-bg)] min-h-[calc(100vh-64px)]">
         {/* Metrics row */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-          <StatCard label="Total Projects" value={analytics?.total_projects ?? "—"} icon={FileVideo} context="+12% vs last month" contextUp={true} delay={0} />
-          <StatCard label="Completed" value={analytics?.completed ?? "—"} icon={CheckCircle2} context="+8% vs last month" contextUp={true} delay={40} />
-          <StatCard label="In Progress" value={analytics?.in_progress ?? "—"} icon={Activity} context="-8% drop" contextUp={false} delay={80} />
-          <StatCard label="Avg Quality" value={analytics ? Math.round(analytics.average_quality_score) : "—"} icon={TrendingUp} context="+3 pts vs last week" contextUp={true} delay={120} />
+          <StatCard label="Total Projects" value={analytics?.total_projects ?? "—"} icon={FileVideo} delay={0} />
+          <StatCard label="Completed" value={analytics?.completed ?? "—"} icon={CheckCircle2} delay={40} />
+          <StatCard label="In Progress" value={analytics?.in_progress ?? "—"} icon={Activity} delay={80} />
+          <StatCard label="Avg Quality" value={analytics ? Math.round(analytics.average_quality_score) : "—"} icon={TrendingUp} delay={120} />
         </div>
 
         {/* Charts row */}

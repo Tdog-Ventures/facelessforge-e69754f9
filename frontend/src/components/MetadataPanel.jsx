@@ -1,12 +1,13 @@
 import React, { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { Sparkles, Loader2, Save, Download } from "lucide-react";
-import { api, formatApiError, API } from "../lib/api";
+import { api, formatApiError, API, runGenerationJob, resumeGenerationJob } from "../lib/api";
 import CopyButton from "./CopyButton";
 
-export default function MetadataPanel({ projectId, metadata, canEdit, onChange, hasScript }) {
+export default function MetadataPanel({ projectId, metadata, canEdit, onChange, hasScript, onThumbnailGeneratingChange }) {
   const [generating, setGenerating] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [stageText, setStageText] = useState("");
   const [draft, setDraft] = useState({
     selected_title: metadata?.selected_title || "",
     description: metadata?.description || "",
@@ -23,17 +24,47 @@ export default function MetadataPanel({ projectId, metadata, canEdit, onChange, 
     });
   }, [metadata?.id]);
 
+  useEffect(() => {
+    let alive = true;
+    resumeGenerationJob(projectId, "metadata", { onStage: (j) => alive && setStageText(j.stage_text || "") })
+      .then(async (job) => {
+        if (!alive || !job) return;
+        const { data } = await api.get(`/projects/${projectId}`);
+        if (alive) {
+          onChange(data);
+          toast.success("Metadata generated", { id: "gen-meta" });
+        }
+      })
+      .catch((err) => { if (alive && err?.job) toast.error("Generation failed", { id: "gen-meta", description: err.message }); })
+      .finally(() => {
+        if (alive) {
+          setGenerating(false);
+          onThumbnailGeneratingChange?.(false);
+        }
+      });
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId]);
+
   const generate = async () => {
     setGenerating(true);
+    onThumbnailGeneratingChange?.(true);
     toast.loading("Generating metadata package…", { id: "gen-meta" });
     try {
-      const { data } = await api.post(`/projects/${projectId}/generate-metadata`);
+      await runGenerationJob(projectId, "metadata", {}, {
+        onStage: (j) => {
+          setStageText(j.stage_text || "");
+          toast.loading(j.stage_text || "Generating metadata package…", { id: "gen-meta" });
+        },
+      });
+      const { data } = await api.get(`/projects/${projectId}`);
       onChange(data);
       toast.success("Metadata generated", { id: "gen-meta" });
     } catch (err) {
-      toast.error("Generation failed", { id: "gen-meta", description: formatApiError(err.response?.data?.detail) || err.message });
+      toast.error("Generation failed", { id: "gen-meta", description: err.job ? err.message : (formatApiError(err.response?.data?.detail) || err.message) });
     } finally {
       setGenerating(false);
+      onThumbnailGeneratingChange?.(false);
     }
   };
 
@@ -69,7 +100,7 @@ export default function MetadataPanel({ projectId, metadata, canEdit, onChange, 
             className="inline-flex items-center gap-2 bg-[#B08D57] text-black font-semibold text-sm px-4 py-2 rounded-sm hover:bg-[#D4AF37] disabled:opacity-60 transition-colors"
           >
             {generating ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} strokeWidth={2} />}
-            Generate Metadata
+            {generating && stageText ? stageText : "Generate Metadata"}
           </button>
         )}
       </div>

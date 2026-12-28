@@ -1273,9 +1273,18 @@ async def generate_metadata_endpoint(project_id: str, user=Depends(get_current_u
     if not script:
         raise HTTPException(status_code=400, detail="Generate a script before metadata")
     data = await gen.generate_metadata(project, script, scenes)
-    data["chapters"] = gen.normalize_chapters(data.get("chapters"))
+    duration_s = None
+    try:
+        duration_s = float(project.get("target_duration") or 0) or None
+    except (TypeError, ValueError):
+        duration_s = None
+    data["chapters"] = gen.normalize_chapters(data.get("chapters"), duration_seconds=duration_s)
     if not data["chapters"]:
-        data["chapters"] = gen.chapters_from_scenes(scenes)
+        data["chapters"] = gen.normalize_chapters(gen.chapters_from_scenes(scenes), duration_seconds=duration_s)
+    if data.get("selected_title"):
+        data["selected_title"] = gen.humanize_title(data.get("selected_title"))
+    if data.get("title_options"):
+        data["title_options"] = [gen.humanize_title(t) for t in data.get("title_options") or []]
     doc = {
         "id": str(uuid.uuid4()),
         "project_id": project_id,
@@ -1303,7 +1312,9 @@ async def generate_metadata_endpoint(project_id: str, user=Depends(get_current_u
                 "updated_at": _now(),
             })
     except Exception:
-        pass
+        logging.getLogger("facelessforge.routes").exception(
+            "thumbnail concept generation failed after metadata project=%s", project_id,
+        )
 
     return await _attach_project_view(db, await db.projects.find_one({"id": project_id}, {"_id": 0}))
 
@@ -1754,7 +1765,12 @@ async def update_metadata(project_id: str, body: MetadataUpdate, user=Depends(ge
     patch = {k: v for k, v in body.model_dump(exclude_unset=True).items() if v is not None}
     if "chapters" in patch:
         from ..generation import normalize_chapters
-        patch["chapters"] = normalize_chapters(patch.get("chapters"))
+        duration_s = None
+        try:
+            duration_s = float(project.get("target_duration") or 0) or None
+        except (TypeError, ValueError):
+            duration_s = None
+        patch["chapters"] = normalize_chapters(patch.get("chapters"), duration_seconds=duration_s)
     patch["updated_at"] = _now()
     await db.metadata_packages.update_one({"project_id": project_id}, {"$set": patch})
     return await _attach_project_view(db, project)
@@ -3301,6 +3317,7 @@ async def _attach_scene_stock_committing(
             _detail(
                 "skipped",
                 reason=str(rejected.get("reject_reason") or "rejected")[:80],
+                relevance_reason=rejected.get("relevance_reason"),
                 title=rejected.get("title") or rejected.get("name"),
                 external_id=rejected.get("external_id"),
                 preview_url=rejected.get("preview_url"),
@@ -3341,8 +3358,18 @@ async def _attach_scene_stock_committing(
                 message="Judge budget for this attach was reached before this scene could be filled. Run attach again to keep judging.",
             )
             return outcome
+        rejected_now = (stock_result or {}).get("rejected") or []
+        reject_reasons = [
+            str(r.get("reject_reason") or "")
+            for r in rejected_now if isinstance(r, dict) and r.get("reject_reason")
+        ]
+        dominant = max(set(reject_reasons), key=reject_reasons.count) if reject_reasons else "no_relevant_stock"
         outcome["reason"] = "no_relevant_stock"
-        _detail("failed", reason="no_relevant_stock")
+        _detail(
+            "failed", reason="no_relevant_stock",
+            dominant_reject_reason=dominant,
+            message=f"No footage attached. Most candidates were {dominant.replace('_', ' ')}.",
+        )
         return outcome
 
     new_docs: list[dict] = []
@@ -3467,8 +3494,18 @@ async def _attach_scene_stock_committing(
                 message="Judge budget for this attach was reached before this scene could be filled. Run attach again to keep judging.",
             )
         else:
+            rejected_now = (stock_result or {}).get("rejected") or []
+            reject_reasons = [
+                str(r.get("reject_reason") or "")
+                for r in rejected_now if isinstance(r, dict) and r.get("reject_reason")
+            ]
+            dominant = max(set(reject_reasons), key=reject_reasons.count) if reject_reasons else "no_relevant_stock"
             outcome["reason"] = "no_relevant_stock"
-            _detail("failed", reason="no_relevant_stock")
+            _detail(
+                "failed", reason="no_relevant_stock",
+                dominant_reject_reason=dominant,
+                message=f"No footage attached. Most candidates were {dominant.replace('_', ' ')}.",
+            )
         return outcome
     # Few distinct clips still cover the scene: each hold gets longer.
     # One clip is held for the whole scene. Two or more are never the same
@@ -4035,11 +4072,27 @@ async def _auto_attach_under_lease(db, lease, project_id: str, project: dict, bo
                     len(_judge_budget["scenes_short"]),
                 )
         summary = _auto_attach_summary(total=len(scenes), ordered=ordered, mock=stock_service.is_mock_mode(), aborted=aborted, judge_budget=_judge_budget)
+        attach_error = None
+        if not complete:
+            failed_reasons = [
+                str(r.get("reason") or "")
+                for r in ordered if r.get("status") == "failed" and r.get("reason")
+            ]
+            dominant = max(set(failed_reasons), key=failed_reasons.count) if failed_reasons else "attach_failed"
+            attach_error = (
+                f"Auto-attach failed for {summary['failed']} of {summary['total']} scenes"
+                f" ({dominant.replace('_', ' ')})."
+            )
         if op_id and aborted != "lease_lost":
             # Only a fully processed operation is final. Anything else stays resumable
             # with the same key and never re-charges scenes already committed.
             await _asset_write(db, lease, "asset_operations", "update_one", {"_id": op_id},
-                {"$set": {"status": "completed" if complete else "failed", "summary": summary, "updated_at": _now()}},
+                {"$set": {
+                    "status": "completed" if complete else "failed",
+                    "summary": summary,
+                    "error": attach_error,
+                    "updated_at": _now(),
+                }},
             )
             try:
                 from .. import cost_telemetry as _ct
@@ -5961,7 +6014,7 @@ async def alerts_test(confirm: bool = False, user=Depends(get_current_user)):
 # backend job the UI polls, so a slow-but-alive run can never look failed
 # because a browser/proxy gave up waiting (Troy, 13 Dec 2026).
 
-GENERATION_JOB_KINDS = ("script", "scenes", "voiceover", "plan")
+GENERATION_JOB_KINDS = ("script", "scenes", "voiceover", "plan", "metadata", "thumbnails")
 _ACTIVE_GEN_TASKS: dict = {}
 
 
@@ -6012,6 +6065,14 @@ async def _run_generation_job(db, job_id: str, project_id: str, kind: str, user:
             )
             await generate_full_voiceover(project_id, body=vo_body, user=user)
             summary = {"message": "Voiceover ready"}
+        elif kind == "metadata":
+            await _job_set(db, job_id, stage="metadata", stage_text="Writing titles, description, chapters, and thumbnail concepts")
+            await generate_metadata_endpoint(project_id, user=user)
+            summary = {"message": "Metadata ready"}
+        elif kind == "thumbnails":
+            await _job_set(db, job_id, stage="thumbnails", stage_text="Creating thumbnail concepts")
+            await generate_thumbnails_endpoint(project_id, user=user)
+            summary = {"message": "Thumbnail concepts ready"}
         else:  # plan: script + scenes + footage probe in one pass
             await _job_set(db, job_id, stage="script", stage_text="Writing your script in 10-second scenes")
             await generate_script_endpoint(project_id, user=user)

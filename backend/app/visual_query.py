@@ -40,6 +40,15 @@ _STOP_WORDS = {
     "about", "hear", "story", "cover", "converts", "alter", "small", "businesses", "drowning",
     "imagine", "software", "shift", "machine", "impact", "simulate", "future", "past", "today", "tomorrow",
     "must", "shall", "may", "might", "could", "would", "should", "will", "been", "being",
+    # Narration filler that leaked into stock queries (audit 28 Dec 2026:
+    # scene terms were know/sometimes/always/because/something).
+    "know", "knows", "knew", "sometimes", "always", "because", "something", "someone",
+    "anything", "everything", "really", "actually", "maybe", "perhaps", "often",
+    "never", "still", "even", "also", "then", "than", "very", "just", "like",
+    "well", "much", "many", "more", "most", "such", "only", "same", "other",
+    "here", "there", "these", "those", "them", "they", "their", "your",
+    "make", "made", "does", "doing", "going", "come", "came", "want", "need",
+    "look", "looks", "looking", "seem", "seems", "thing", "things", "people",
 }
 
 CINEMATIC_SUFFIX = "4k slow motion b-roll cinematic"

@@ -208,6 +208,52 @@ def _kokoro_timeout_seconds() -> float:
         return 300.0
 def _kokoro_voice() -> str:
     return os.environ.get("KOKORO_VOICE", "bm_george").strip() or "bm_george"
+
+# Closest Kokoro voices for the ElevenLabs picker choices. Used only when
+# Kokoro is the active synthesizer; ElevenLabs still receives the real voice_id.
+KOKORO_VOICE_BY_CHOICE = {
+    "aussie-expressive-male": "bm_george",
+    "calm-steady-male": "bm_lewis",
+    "deep-dramatic-male": "am_adam",
+    "warm-storyteller-male": "am_michael",
+    "warm-friendly-female": "af_bella",
+    "bright-energetic-female": "af_sarah",
+    "clear-confident-female": "af_nicole",
+    "aussie-warm-female": "bf_emma",
+    "avago-bling": "bm_george",
+}
+
+
+def kokoro_voice_for(voice_style: str | None = None, voice_id: str | None = None) -> str:
+    """Map a picker choice or ElevenLabs voice id onto a Kokoro voice name."""
+    for candidate in (voice_style, voice_id):
+        if not candidate:
+            continue
+        _vid, choice = resolve_voice_choice(candidate)
+        mapped = KOKORO_VOICE_BY_CHOICE.get(choice)
+        if mapped:
+            return mapped
+        # Raw ElevenLabs ids: recover the picker choice from VOICE_CHOICES.
+        for entry in VOICE_CHOICES:
+            if entry.get("voice_id") == str(candidate).strip() or entry.get("voice_id") == _vid:
+                mapped = KOKORO_VOICE_BY_CHOICE.get(entry["id"])
+                if mapped:
+                    return mapped
+    label = str(voice_style or voice_id or "").strip().lower()
+    if "female" in label:
+        return "bf_emma"
+    if "male" in label:
+        return "bm_george"
+    return _kokoro_voice()
+
+
+def _elevenlabs_ready(api_key_override: str | None = None) -> bool:
+    return bool((api_key_override or "").strip() or _elevenlabs_key())
+
+
+def _exc_detail(exc: Exception) -> str:
+    text = " ".join(str(exc).split())
+    return f"{type(exc).__name__}: {text}"[:240] if text else type(exc).__name__
 def _kokoro_speed() -> float:
     try:
         return max(0.5, min(1.5, float(os.environ.get("KOKORO_SPEED", "1.0"))))
@@ -323,9 +369,31 @@ def is_mock_mode() -> bool: return _use_mock()
 def provider_info(user_clone_voice_id: str | None = None) -> dict:
     try:
         mock = _use_mock()
-        if _tts_provider() == "kokoro" and not mock:
-            return {"mock": False, "configured": True, "provider": "kokoro", "model": "Kokoro-82M", "voice_id": f"kokoro-{_kokoro_voice()}", "voices": SUPPORTED_STYLES, "styles": [{"id": k, "label": k.title()} for k in VOICE_STYLE_MAP.keys()], "voice_presets": list(VOICE_MAP.keys()), "display_voices": _choices_with_clone(user_clone_voice_id), "voice_choices": _choices_with_clone(user_clone_voice_id), "tone_voice_settings": TONE_VOICE_SETTINGS, "voice_map": VOICE_MAP, "style_map": VOICE_STYLE_MAP, "default_voice": os.environ.get("DEFAULT_VOICE", "NEUTRAL_MALE_NARRATOR"), "default_voice_style": os.environ.get("DEFAULT_VOICE_STYLE", "narrator"), "cloned_voice_id": DEFAULT_CLONED_ID}
-        return {"mock": mock, "configured": mock or bool(_elevenlabs_key()), "provider": "mock" if mock else "elevenlabs", "model": "mock" if mock else "eleven_multilingual_v2", "voice_id": _voice_id(), "voices": SUPPORTED_STYLES, "styles": [{"id": k, "label": k.title()} for k in VOICE_STYLE_MAP.keys()], "voice_presets": list(VOICE_MAP.keys()), "display_voices": _choices_with_clone(user_clone_voice_id), "voice_choices": _choices_with_clone(user_clone_voice_id), "tone_voice_settings": TONE_VOICE_SETTINGS, "voice_map": VOICE_MAP, "style_map": VOICE_STYLE_MAP, "default_voice": os.environ.get("DEFAULT_VOICE", "NEUTRAL_MALE_NARRATOR"), "default_voice_style": os.environ.get("DEFAULT_VOICE_STYLE", "narrator"), "cloned_voice_id": DEFAULT_CLONED_ID}
+        choices = _choices_with_clone(user_clone_voice_id)
+        styles = [{"id": k, "label": k.title()} for k in VOICE_STYLE_MAP.keys()]
+        common = {
+            "voices": SUPPORTED_STYLES, "styles": styles, "voice_presets": list(VOICE_MAP.keys()),
+            "display_voices": choices, "voice_choices": choices, "tone_voice_settings": TONE_VOICE_SETTINGS,
+            "voice_map": VOICE_MAP, "style_map": VOICE_STYLE_MAP,
+            "default_voice": os.environ.get("DEFAULT_VOICE", "NEUTRAL_MALE_NARRATOR"),
+            "default_voice_style": os.environ.get("DEFAULT_VOICE_STYLE", "narrator"),
+            "cloned_voice_id": DEFAULT_CLONED_ID,
+            "fallback_provider": _tts_fallback_provider(),
+            "elevenlabs_configured": bool(_elevenlabs_key()),
+        }
+        if mock:
+            return {"mock": True, "configured": True, "provider": "mock", "model": "mock", "voice_id": "mock", **common}
+        # Report the provider generate_voiceover will actually try first.
+        # A chosen ElevenLabs picker voice with a configured key uses ElevenLabs
+        # even when TTS_PROVIDER=kokoro, so the Voiceover tab stays honest.
+        if _tts_provider() == "kokoro" and not _elevenlabs_ready():
+            return {"mock": False, "configured": True, "provider": "kokoro", "model": "Kokoro-82M",
+                    "voice_id": f"kokoro-{_kokoro_voice()}", **common}
+        if _tts_provider() == "kokoro" and _elevenlabs_ready():
+            return {"mock": False, "configured": True, "provider": "elevenlabs", "model": "eleven_multilingual_v2",
+                    "voice_id": _voice_id(), "primary_env": "kokoro", **common}
+        return {"mock": False, "configured": bool(_elevenlabs_key()), "provider": "elevenlabs",
+                "model": "eleven_multilingual_v2", "voice_id": _voice_id(), **common}
     except Exception as e:
         logger.exception(f"provider_info error: {e}")
         return {"mock": False, "configured": bool(_elevenlabs_key()), "provider": "elevenlabs", "model": "eleven_multilingual_v2", "voice_id": DEFAULT_CLONED_ID, "voices": SUPPORTED_STYLES, "voice_presets": list(VOICE_MAP.keys()), "display_voices": _choices_with_clone(user_clone_voice_id), "voice_choices": _choices_with_clone(user_clone_voice_id), "tone_voice_settings": TONE_VOICE_SETTINGS, "voice_map": VOICE_MAP}
@@ -358,10 +426,10 @@ async def _elevenlabs_tts(text: str, voice_style: str, voice_id: str | None = No
             resp = await client.post(f"{ELEVENLABS_BASE_URL}/text-to-speech/{vid}", headers={"xi-api-key": api_key, "Content-Type": "application/json", "Accept": "audio/mpeg"}, json={"text": chunk, "model_id": "eleven_multilingual_v2", "voice_settings": {"stability": settings["stability"], "similarity_boost": settings["similarity_boost"], "style": settings.get("style", 0.0), "use_speaker_boost": True}})
             resp.raise_for_status(); audio_parts.append(resp.content)
     return b"".join(audio_parts)
-async def _kokoro_tts(text: str, voice_style: str | None = None, tone: str | None = None) -> bytes:
+async def _kokoro_tts(text: str, voice_style: str | None = None, tone: str | None = None, voice_id: str | None = None) -> bytes:
     """Synthesize via the self-hosted Kokoro sidecar with bounded timeout and transient retry."""
     base = _kokoro_url()
-    voice = _kokoro_voice()
+    voice = kokoro_voice_for(voice_style, voice_id)
     speed = _kokoro_speed()
     timeout = httpx.Timeout(_kokoro_timeout_seconds(), connect=10.0)
     last_exc: Exception | None = None
@@ -391,9 +459,10 @@ def _is_elevenlabs_quota_or_auth_error(exc: Exception) -> bool:
     return "quota" in msg or "402" in msg or "429" in msg
 
 
-async def _synthesize_with_kokoro(text: str, voice_style: str, tone: str | None, project_id: str, asset_id: str, scene_id: str | None, name_suffix: str | None) -> dict:
-    logger.info("[tts] Kokoro: voice=%s speed=%.2f chars=%d", _kokoro_voice(), _kokoro_speed(), len(text))
-    wav_bytes = await _kokoro_tts(text, voice_style, tone)
+async def _synthesize_with_kokoro(text: str, voice_style: str, tone: str | None, project_id: str, asset_id: str, scene_id: str | None, name_suffix: str | None, voice_id: str | None = None) -> dict:
+    kokoro_voice = kokoro_voice_for(voice_style, voice_id)
+    logger.info("[tts] Kokoro: voice=%s speed=%.2f chars=%d", kokoro_voice, _kokoro_speed(), len(text))
+    wav_bytes = await _kokoro_tts(text, voice_style, tone, voice_id=voice_id)
     fname = f"{asset_id}.wav"
     local_path = STATIC_ROOT / fname
     local_path.write_bytes(wav_bytes)
@@ -411,7 +480,7 @@ async def _synthesize_with_kokoro(text: str, voice_style: str, tone: str | None,
         "preview_url": info.preview_path or info.url, "file_path": str(info.file_path or ""),
         "duration": measured if measured else estimated, "duration_estimate": estimated,
         "duration_measured": bool(measured), "word_count": len(re.findall(r"\b\w+\b", text or "")),
-        "provider": "kokoro", "voice_id": f"kokoro-{_kokoro_voice()}",
+        "provider": "kokoro", "voice_id": f"kokoro-{kokoro_voice}",
         "voice_style": voice_style or "narrator", "tone": tone, "source": "kokoro", "mock": False,
     }
     if scene_id:
@@ -496,20 +565,69 @@ async def generate_voiceover(text: str, voice_style: str = "narrator", tone: str
         return result
     primary = _tts_provider()
     fallback = _tts_fallback_provider()
+    elevenlabs_ready = _elevenlabs_ready(api_key_override)
+    chosen_elevenlabs_voice = bool(voice_id) or str(voice_style or "").strip() in VOICE_CHOICE_BY_ID
+    # Honour the picker: a configured ElevenLabs key plus a chosen voice uses
+    # ElevenLabs first, even when the env default is Kokoro.
+    prefer_elevenlabs = elevenlabs_ready and (primary != "kokoro" or chosen_elevenlabs_voice)
+
+    async def _try_elevenlabs():
+        return await _synthesize_with_elevenlabs(
+            text, voice_style, tone, project_id, asset_id, scene_id, name_suffix,
+            voice_id=voice_id, api_key_override=api_key_override,
+        )
+
+    async def _try_kokoro():
+        return await _synthesize_with_kokoro(
+            text, voice_style, tone, project_id, asset_id, scene_id, name_suffix, voice_id=voice_id,
+        )
+
+    if prefer_elevenlabs:
+        try:
+            return await _try_elevenlabs()
+        except Exception as exc:
+            logger.warning("[tts] ElevenLabs failed (%s); checking fallback kokoro", _exc_detail(exc))
+            allow_kokoro = (
+                primary == "kokoro"
+                or (
+                    fallback == "kokoro"
+                    and not (api_key_override or "").strip()
+                    and (_is_elevenlabs_quota_or_auth_error(exc) or os.environ.get("KOKORO_TTS_URL"))
+                )
+            )
+            if allow_kokoro:
+                try:
+                    res = await _try_kokoro()
+                    res["failover_from"] = "elevenlabs"
+                    return res
+                except Exception as fb_exc:
+                    logger.exception("[tts] Kokoro fallback also failed: %s", fb_exc)
+                    raise RuntimeError(
+                        f"ElevenLabs voiceover failed ({_exc_detail(exc)}). "
+                        f"Kokoro fallback also failed ({_exc_detail(fb_exc)})."
+                    ) from fb_exc
+            raise RuntimeError(
+                f"ElevenLabs voiceover generation failed ({_exc_detail(exc)}). "
+                "Verify ELEVENLABS_API_KEY, quota, and the selected voice_id."
+            ) from exc
+
     if primary == "kokoro":
         try:
-            return await _synthesize_with_kokoro(text, voice_style, tone, project_id, asset_id, scene_id, name_suffix)
+            return await _try_kokoro()
         except Exception as exc:
-            logger.warning("[tts] Kokoro primary failed (%s); checking fallback=%s", type(exc).__name__, fallback)
-            if fallback == "elevenlabs" and _elevenlabs_key():
+            logger.warning("[tts] Kokoro primary failed (%s); checking fallback=%s", _exc_detail(exc), fallback)
+            fallback_detail = "ElevenLabs is not configured (set ELEVENLABS_API_KEY)."
+            if fallback == "elevenlabs" and elevenlabs_ready:
                 try:
-                    res = await _synthesize_with_elevenlabs(text, voice_style, tone, project_id, asset_id, scene_id, name_suffix, voice_id=voice_id, api_key_override=api_key_override)
+                    res = await _try_elevenlabs()
                     res["failover_from"] = "kokoro"
                     return res
                 except Exception as fb_exc:
                     logger.exception("[tts] ElevenLabs fallback also failed: %s", fb_exc)
+                    fallback_detail = _exc_detail(fb_exc)
             raise RuntimeError(
-                "Kokoro voiceover generation failed and no healthy fallback TTS provider succeeded."
+                f"Kokoro voiceover generation failed ({_exc_detail(exc)}). "
+                f"Fallback TTS did not succeed: {fallback_detail}"
             ) from exc
 
     # MERGE NOTE: pristine live fails fast here with the unwrapped

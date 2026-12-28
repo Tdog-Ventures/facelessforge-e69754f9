@@ -54,7 +54,7 @@ export default function PricingPageComponent() {
       window.location.href = checkout_url;
     } catch (e) {
       const msg = e?.response?.data?.detail || e?.message || String(e);
-      toast.error("Checkout failed", { description: msg });
+      toast.error("Checkout failed", { description: typeof msg === "string" ? msg : JSON.stringify(msg) });
     } finally {
       setLoading(null);
     }

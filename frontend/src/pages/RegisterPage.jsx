@@ -1,14 +1,18 @@
 import React, { useState } from "react";
-import { useNavigate, Link } from "react-router-dom";
+import { useNavigate, Link, useSearchParams } from "react-router-dom";
 import { useAuth } from "../lib/auth";
 import { Loader2, ArrowRight } from "lucide-react";
+import { postAuthPath, rememberPendingPlan } from "../lib/planCheckout";
 
 export default function RegisterPage() {
   const { register } = useAuth();
   const navigate = useNavigate();
+  const [params] = useSearchParams();
   const [form, setForm] = useState({ name: "", email: "", password: "", role: "creator" });
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const plan = params.get("plan") || "";
+  const next = params.get("next") || "";
 
   const update = (k) => (e) => setForm({ ...form, [k]: e.target.value });
 
@@ -18,8 +22,10 @@ export default function RegisterPage() {
     setLoading(true);
     const res = await register(form);
     setLoading(false);
-    if (res.ok) navigate("/app");
-    else setError(res.error);
+    if (res.ok) {
+      if (plan) rememberPendingPlan(plan);
+      navigate(postAuthPath({ next, plan }));
+    } else setError(res.error);
   };
 
   return (
@@ -79,7 +85,7 @@ export default function RegisterPage() {
 
           <div className="pt-2 border-t border-[var(--ff-border)] text-center">
             <span className="text-xs text-[var(--ff-text-dim)]">Already have one? </span>
-            <Link to="/login" className="text-xs text-[var(--ff-accent)] hover:text-[#D4AF37]" data-testid="goto-login">
+            <Link to={plan || next ? `/login?${params.toString()}` : "/login"} className="text-xs text-[var(--ff-accent)] hover:text-[#D4AF37]" data-testid="goto-login">
               Sign in
             </Link>
           </div>

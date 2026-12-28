@@ -41,6 +41,15 @@ MIN_VIDEO_BYTES = 8192
 MIN_EDGE_PX = 64
 _JUDGE_MODEL = "gemini-3.8-flash"
 
+# Judge infrastructure failures must not be labelled as a content rejection.
+JUDGE_UNAVAILABLE_REASONS = frozenset({
+    "vision_failed",
+    "vision_unconfigured",
+    "local_vision_unconfigured",
+    "local_vision_failed",
+    "model_has_no_vision_capability",
+})
+
 
 def _tokens(text: str) -> set[str]:
     return {w for w in re.findall(r"[a-z0-9]+", str(text or "").lower())
@@ -127,6 +136,19 @@ def relevance_fingerprint(candidate: dict, scene: dict, query: str) -> str:
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+def keyword_relevance_accepts(candidate: dict, scene: dict, query: str) -> bool:
+    """Metadata fallback when the vision judge is missing or failing.
+
+    Requires at least one specific subject word shared with the provider
+    title or URL slug. Generic scenery alone is not enough.
+    """
+    overlap = specific_overlap(candidate, scene, query)
+    visual = _tokens(scene.get("visual_direction") or "")
+    title_tokens = _tokens(verified_metadata(candidate))
+    visual_hit = {w for w in (visual & title_tokens) if w not in INCIDENTAL}
+    return bool(overlap or visual_hit)
 
 
 def candidate_is_relevant(candidate: dict, scene: dict, query: str) -> bool:
@@ -943,19 +965,37 @@ async def _inspect_one(candidate: dict, scene: dict, query: str) -> dict | None:
     accepted["visual_relevance"]["evidence_fingerprint"] = relevance_fingerprint(
         accepted, scene, query_text,
     )
+    judge_reason = str(judgment.get("reason") or "")
+    if judgment.get("accepted") is not True and judge_reason in JUDGE_UNAVAILABLE_REASONS:
+        # Missing or failing judge: do not reject every candidate. Fall back
+        # to keyword/title relevance so plain stock that matches the visual
+        # brief can still attach.
+        if keyword_relevance_accepts(accepted, scene, query_text):
+            judgment = {
+                "accepted": True,
+                "score": 75,
+                "reason": "keyword_fallback",
+                "judge_unavailable": judge_reason,
+                "judge_provider": "keyword",
+            }
+            accepted["visual_relevance"] = judgment
+            accepted["visual_relevance"]["inspection_aspect"] = accepted["inspection_aspect"]
+            accepted["visual_relevance"]["evidence_fingerprint"] = relevance_fingerprint(
+                accepted, scene, query_text,
+            )
     if judgment.get("accepted") is True:
         accepted["relevance_score"] = judgment.get("score")
         accepted["relevance_reason"] = judgment.get("reason")
         return accepted
-    if judgment.get("reason") == "vision_failed":
-        reason = "vision_failed"
-    elif judgment.get("reason") == "judge_budget_exhausted":
+    if judge_reason in JUDGE_UNAVAILABLE_REASONS or judge_reason == "vision_failed":
+        reason = judge_reason or "vision_failed"
+    elif judge_reason == "judge_budget_exhausted":
         reason = "judge_budget_exhausted"
     else:
         reason = "vision_rejected"
     rejected = _reject(accepted, reason)
     rejected["relevance_score"] = judgment.get("score")
-    rejected["relevance_reason"] = judgment.get("reason")
+    rejected["relevance_reason"] = judgment.get("reason") or judge_reason
     return rejected
 
 
@@ -1097,11 +1137,12 @@ async def select_footage_candidates(candidates, scene, query, *, needed: int, re
         # judge failures with zero acceptances aborts the scene loudly.
         judge_failures += sum(
             1 for v in verdicts
-            if isinstance(v, dict) and v.get("reject_reason") == "vision_failed")
+            if isinstance(v, dict) and v.get("reject_reason") in JUDGE_UNAVAILABLE_REASONS)
         if judge_failures >= 6 and not accepted:
             raise JudgeUnavailableError(
-                "Vision judge unavailable: repeated judge API failures "
-                "(check Gemini billing/credits). Footage cannot be verified.")
+                "Vision judge unavailable: repeated judge failures "
+                "(check Gemini billing/credits, FF_JUDGE_PROVIDER, "
+                "FF_LOCAL_VISION_MODEL, and Ollama). Footage cannot be verified.")
         for candidate, verdict in zip(batch, verdicts):
             if len(accepted) >= limit:
                 break

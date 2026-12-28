@@ -81,6 +81,16 @@ export async function resumeGenerationJob(projectId, kind, { onStage } = {}) {
   return null;
 }
 
+const KNOWN_ERROR_CODES = {
+  circuit_breaker_paused: (d) =>
+    `Render is paused by the spend guard (recorded spend A$${d.spend_aud ?? "?"} of A$${d.cap_aud ?? "?"} cap).`,
+  spend_cap_exceeded: (d) =>
+    `Monthly spend cap reached (${d.used ?? "?"} of ${d.cap ?? "?"}).`,
+  credits_exhausted: () => "Credits exhausted.",
+  voice_correction_exhausted: (d) =>
+    d.message || "Voiceover correction budget exhausted for this script.",
+};
+
 export function formatApiError(detail) {
   if (detail == null) return "Something went wrong. Please try again.";
   if (typeof detail === "string") return detail;
@@ -95,8 +105,19 @@ export function formatApiError(detail) {
   if (detail && typeof detail.message === "string") {
     return detail.issues ? detail.message + ": " + detail.issues.join(" · ") : detail.message;
   }
+  if (detail && typeof detail.error === "string") return detail.error;
   if (Array.isArray(detail?.issues)) {
     return detail.issues.join(" · ");
+  }
+  if (detail && typeof detail.code === "string" && KNOWN_ERROR_CODES[detail.code]) {
+    return KNOWN_ERROR_CODES[detail.code](detail);
+  }
+  if (detail && typeof detail === "object") {
+    try {
+      return JSON.stringify(detail);
+    } catch {
+      return "Something went wrong. Please try again.";
+    }
   }
   return String(detail);
 }

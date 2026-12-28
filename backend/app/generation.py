@@ -1022,7 +1022,10 @@ async def _rewrite_to_word_budget(coerced: dict, target_words: int, cache_key: s
     best_gap = abs(best_words - target_words)
     if low <= best_words <= high:
         return best
-    for attempt in range(8):  # Troy's duration rule: rewrite past the old 4-try cap until inside +-5%
+    # Short scripts (≈30s) rarely need eight rewrite rounds; cap them so a
+    # 30-second video is not stuck in a multi-minute rewrite loop.
+    max_attempts = 3 if target_words <= 120 else 8
+    for attempt in range(max_attempts):  # Troy's duration rule: rewrite past the old 4-try cap until inside +-5%
         words = _script_words(best.get("full_script"))
         if words < low:
             direction = (
@@ -1266,7 +1269,9 @@ Never put a phone number, email address, website URL, or any number written as d
                         coerced.get("answer_sentence") or "", narration_dur)
                     _limit = payoff_limit_seconds(narration_dur)
                     coerced["payoff_start_seconds"] = _payoff
-                    if _payoff > _limit:
+                    # Short videos already have a tiny payoff window; skip the
+                    # extra rewrite so a 30s script is not stuck in another LLM round.
+                    if _payoff > _limit and narration_dur > 45:
                         logger.info("Payoff at %.2fs exceeds %.2fs limit; regenerating opening once",
                                     _payoff, _limit)
                         _retry_user = user + (
@@ -1432,12 +1437,29 @@ def _fallback_scene(chunk: str, idx: int, scene_count: int, scene_duration: int)
     }
 
 
-def _clean_search_terms(terms: list, narration: str, *, min_terms: int = 4) -> list[str]:
+def _term_is_visual(term: str) -> bool:
+    """Keep a search term only when it still names something a camera can see."""
+    words = [w for w in re.findall(r"[a-z0-9]+", str(term or "").lower()) if w]
+    if not words:
+        return False
+    visual = extract_visual_keywords(" ".join(words), top_n=len(words) or 1)
+    if not visual:
+        return False
+    # Single filler leftovers ("know", "sometimes") are never queries.
+    if len(words) == 1 and words[0] not in visual:
+        return False
+    return True
+
+
+def _clean_search_terms(terms: list, narration: str, *, min_terms: int = 4, visual_direction: str = "") -> list[str]:
     """Filter LLM search_terms down to real stock-video query terms and
-    top up from the narration until we hold at least ``min_terms``.
+    top up from the visual description, then narration, until we hold at
+    least ``min_terms``.
 
     Drops garbage tokens like "STARTUPSTARTUPSTARTU" (repeat artifacts) via
     ``is_garbage_token`` — a term is kept only if every word in it is clean.
+    Narration filler ("know", "sometimes") is dropped; visual_direction is
+    the preferred fallback source.
     """
     out: list[str] = []
     for t in terms:
@@ -1447,11 +1469,26 @@ def _clean_search_terms(terms: list, narration: str, *, min_terms: int = 4) -> l
         words = t.lower().split()
         if any(is_garbage_token(w) for w in words):
             continue
+        if not _term_is_visual(t):
+            continue
         if t.lower() in (x.lower() for x in out):
             continue
         out.append(t)
+    if len(out) < min_terms and visual_direction:
+        for derived in derive_search_terms(visual_direction, 0, 1):
+            if len(out) >= min_terms:
+                break
+            derived = " ".join(str(derived or "").split()).strip()
+            if derived and derived.lower() not in (x.lower() for x in out) and _term_is_visual(derived):
+                out.append(derived)
+        for kw in extract_visual_keywords(visual_direction, top_n=min_terms):
+            if len(out) >= min_terms:
+                break
+            if not any(kw in x.lower() for x in out):
+                out.append(kw)
     if len(out) < min_terms:
-        for kw in extract_visual_keywords(narration, top_n=min_terms):
+        source = visual_direction or narration
+        for kw in extract_visual_keywords(source, top_n=min_terms):
             if len(out) >= min_terms:
                 break
             if not any(kw in x.lower() for x in out):
@@ -1470,7 +1507,10 @@ def _coerce_scenes(scenes: list) -> list[dict]:
         raw_caption = s.get("caption_text") or s.get("narration_text") or ""
         narration = strip_beat_markers(str(raw_narration))
         caption = strip_beat_markers(str(raw_caption))
-        search_terms = _clean_search_terms(s.get("search_terms") or [], narration)
+        search_terms = _clean_search_terms(
+            s.get("search_terms") or [], narration,
+            visual_direction=str(s.get("visual_direction") or ""),
+        )
         out.append({
             "scene_number": int(s.get("scene_number") or 0) or len(out) + 1,
             "start_time": float(s.get("start_time") or 0),
@@ -1798,9 +1838,14 @@ async def generate_scene_plan(project: dict, script: dict) -> list[dict]:
             scene["caption_text"] = truncate_words(first_sentence, 80) or f"Part {idx + 1}"
             if not scene.get("visual_direction"):
                 scene["visual_direction"] = f"stock b-roll illustrating: {chunk[:80]}"
-            scene["search_terms"] = _clean_search_terms(scene.get("search_terms") or [], chunk)
+            scene["search_terms"] = _clean_search_terms(
+                scene.get("search_terms") or [], chunk,
+                visual_direction=str(scene.get("visual_direction") or ""),
+            )
             if not scene["search_terms"]:
-                scene["search_terms"] = derive_search_terms(chunk, idx, scene_count)
+                scene["search_terms"] = derive_search_terms(
+                    scene.get("visual_direction") or chunk, idx, scene_count,
+                )
             scene["visual_style_params"] = dict(style_params)
             scenes.append(scene)
     if batch_failures:
@@ -1831,10 +1876,60 @@ META_SYSTEM = (
 )
 
 
-def normalize_chapters(chapters) -> list[dict]:
-    """Accept either ``{time, label}`` or ``{timestamp, title}`` and emit the UI shape."""
+_TITLE_SMALL_WORDS = frozenset({
+    "a", "an", "the", "of", "to", "in", "on", "for", "and", "or", "at", "by", "from", "with",
+})
+
+
+def humanize_title(title: str) -> str:
+    """Turn slug titles like ``why-the-sky-looks-blue`` into readable YouTube titles."""
+    text = " ".join(str(title or "").split()).strip()
+    if not text:
+        return text
+    if re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)+", text):
+        words = text.split("-")
+        out = []
+        for i, word in enumerate(words):
+            if i > 0 and word in _TITLE_SMALL_WORDS:
+                out.append(word)
+            else:
+                out.append(word[:1].upper() + word[1:] if word else word)
+        return " ".join(out)
+    return text
+
+
+def _chapter_seconds(timestamp: str) -> float | None:
+    raw = str(timestamp or "").strip()
+    if not raw:
+        return None
+    parts = raw.split(":")
+    try:
+        nums = [float(p) for p in parts]
+    except (TypeError, ValueError):
+        return None
+    if len(nums) == 2:
+        return nums[0] * 60 + nums[1]
+    if len(nums) == 3:
+        return nums[0] * 3600 + nums[1] * 60 + nums[2]
+    if len(nums) == 1:
+        return nums[0]
+    return None
+
+
+def normalize_chapters(chapters, duration_seconds: float | None = None) -> list[dict]:
+    """Accept either ``{time, label}`` or ``{timestamp, title}`` and emit the UI shape.
+
+    Chapters that start at or after the video duration are dropped so a 30s
+    video never lists 1:30 or 4:00 marks.
+    """
     out: list[dict] = []
     seen: set[tuple[str, str]] = set()
+    limit = None
+    try:
+        if duration_seconds is not None and float(duration_seconds) > 0:
+            limit = float(duration_seconds)
+    except (TypeError, ValueError):
+        limit = None
     for raw in chapters or []:
         if not isinstance(raw, dict):
             continue
@@ -1842,6 +1937,10 @@ def normalize_chapters(chapters) -> list[dict]:
         title = str(raw.get("title") or raw.get("label") or "").strip()
         if not timestamp and not title:
             continue
+        if limit is not None:
+            seconds = _chapter_seconds(timestamp)
+            if seconds is not None and seconds >= limit:
+                continue
         key = (timestamp, title)
         if key in seen:
             continue
@@ -1876,6 +1975,7 @@ async def generate_metadata(project: dict, script: dict, scenes: list = None) ->
     topic = project.get("topic", project.get("title", "business story"))
     hook = script.get("selected_hook", topic)
 
+    duration_s = _metadata_duration_seconds(project, scenes)
     user = f"""Generate YouTube metadata JSON:
 {{
   "title_options": ["title1", "title2", "title3"],
@@ -1889,19 +1989,37 @@ async def generate_metadata(project: dict, script: dict, scenes: list = None) ->
 
 Topic: {topic}
 Hook: {hook}
+Video duration: {int(duration_s) if duration_s else "unknown"} seconds
 
 Write specifically about this Topic. Do NOT use a generic entrepreneur/startup origin-story framing (billion dollar empire, instant noodles, investors said no) unless the Topic explicitly asks for it.
+Titles must be human-readable phrases with spaces, never URL slugs or hyphenated ids.
+Chapter timestamps must fall inside the video duration. The last chapter must start before the video ends.
 Do not include BEAT markers, section headers, or structural labels in any output text."""
 
     result = await _llm_json(META_SYSTEM, user, f"meta-{project.get('id', uuid.uuid4())}")
     if isinstance(result, dict):
         result = dict(result)
-        result["chapters"] = normalize_chapters(result.get("chapters"))
+        result["title_options"] = [humanize_title(t) for t in (result.get("title_options") or []) if str(t or "").strip()]
+        if result.get("selected_title"):
+            result["selected_title"] = humanize_title(result.get("selected_title"))
+        elif result["title_options"]:
+            result["selected_title"] = result["title_options"][0]
+        result["chapters"] = normalize_chapters(result.get("chapters"), duration_seconds=duration_s)
         if not result["chapters"]:
-            result["chapters"] = chapters_from_scenes(scenes)
+            result["chapters"] = normalize_chapters(chapters_from_scenes(scenes), duration_seconds=duration_s)
         return result
 
     short_topic = truncate_words(topic, 60)
+    fallback_chapters = [
+        {"time": "0:00", "label": "Introduction"},
+        {"time": "1:00", "label": "The Fundamentals"},
+        {"time": "2:30", "label": "Key Insights"},
+        {"time": "4:00", "label": "Practical Takeaways"},
+        {"time": "5:00", "label": "Wrap-Up"},
+    ]
+    chapters = normalize_chapters(fallback_chapters, duration_seconds=duration_s)
+    if not chapters:
+        chapters = normalize_chapters(chapters_from_scenes(scenes), duration_seconds=duration_s)
     return {
         "title_options": [
             f"{short_topic} — Explained",
@@ -1917,15 +2035,25 @@ Do not include BEAT markers, section headers, or structural labels in any output
         ),
         "tags": [short_topic, project.get("niche", "education"), "explained", "guide", "how it works"],
         "hashtags": ["#explained", "#education", "#howto"],
-        "chapters": normalize_chapters([
-            {"time": "0:00", "label": "Introduction"},
-            {"time": "1:00", "label": "The Fundamentals"},
-            {"time": "2:30", "label": "Key Insights"},
-            {"time": "4:00", "label": "Practical Takeaways"},
-            {"time": "5:00", "label": "Wrap-Up"},
-        ]),
+        "chapters": chapters,
         "pinned_comment": f"What surprised you most about {short_topic}? Comment below 👇",
     }
+
+
+def _metadata_duration_seconds(project: dict, scenes: list | None) -> float | None:
+    try:
+        target = float((project or {}).get("target_duration") or 0)
+        if target > 0:
+            return target
+    except (TypeError, ValueError):
+        pass
+    ends = []
+    for scene in scenes or []:
+        try:
+            ends.append(float(scene.get("end_time") or 0))
+        except (TypeError, ValueError):
+            continue
+    return max(ends) if ends else None
 
 
 # ------------------------------ THUMBNAIL CONCEPTS ------------------------------

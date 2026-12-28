@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from "react";
-import { Link } from "react-router-dom";
+import React, { useState, useEffect, useRef } from "react";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { Check, Loader2, Crown, Zap, Building } from "lucide-react";
 import { toast } from "sonner";
 import { useAuth } from "../lib/auth";
@@ -8,6 +8,7 @@ import { api, BACKEND_URL, formatApiError } from "../lib/api";
 import AppShell from "../components/AppShell";
 import TopBar from "../components/TopBar";
 import InfoTip, { USD_TIP, VOICE_COST_LINE, AFFILIATE_DISCLOSURE } from "../components/InfoTip";
+import { clearPendingPlan, normalizePlanKey, readPendingPlan, rememberPendingPlan } from "../lib/planCheckout";
 
 const FALLBACK_PLANS = [
   {
@@ -54,6 +55,9 @@ export default function PricingPage() {
   const [balance, setBalance] = useState(null);
   const [managing, setManaging] = useState(false);
   const { user } = useAuth();
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const checkoutStarted = useRef(false);
 
   // Backend plan labels (billing/balance) -> pricing card keys.
   const PLAN_KEY_BY_LABEL = { starter: "basic", creator: "pro", pro: "advanced" };
@@ -106,22 +110,50 @@ export default function PricingPage() {
   };
 
   const handleCheckout = async (plan) => {
+    if (!user) {
+      rememberPendingPlan(plan.key);
+      navigate(`/register?plan=${encodeURIComponent(plan.key)}&next=${encodeURIComponent(`/pricing?plan=${plan.key}&checkout=1`)}`);
+      return;
+    }
     setLoading(plan.key);
     try {
       const { checkout_url } = await createDodoCheckout(plan.product_id, 1);
+      clearPendingPlan();
       toast.success(`Redirecting to checkout for ${plan.name} ${yearly ? "Yearly" : "Monthly"}`);
       window.location.href = checkout_url;
     } catch (e) {
-      const msg = e?.response?.data?.detail || e?.message || String(e);
-      toast.error("Checkout failed", { description: msg });
+      toast.error("Checkout failed", { description: formatApiError(e?.response?.data?.detail) || e?.message || String(e) });
     } finally {
       setLoading(null);
     }
   };
 
-  return (
-    <AppShell>
-      <TopBar title="Pricing" subtitle={`${providerInfo?.provider || "Dodo"} · 3 plans · 7d trial`} />
+  useEffect(() => {
+    if (!user || checkoutStarted.current) return;
+    const planKey = normalizePlanKey(searchParams.get("plan")) || readPendingPlan();
+    const shouldCheckout = searchParams.get("checkout") === "1";
+    if (!shouldCheckout || !planKey) return;
+    const plan = plans.find((p) => p.key === planKey);
+    if (!plan) return;
+    checkoutStarted.current = true;
+    handleCheckout(plan);
+    const next = new URLSearchParams(searchParams);
+    next.delete("checkout");
+    setSearchParams(next, { replace: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, plans, searchParams]);
+
+  const page = (
+    <>
+      {user ? <TopBar title="Pricing" subtitle={`${providerInfo?.provider || "Dodo"} · 3 plans · 7d trial`} /> : (
+        <header className="border-b border-[var(--ff-border)] px-6 py-4 flex items-center justify-between">
+          <Link to="/" className="font-semibold tracking-tight">FacelessForge</Link>
+          <div className="flex items-center gap-3 text-xs">
+            <Link to="/login" className="text-[var(--ff-text-muted)] hover:text-[var(--ff-text)]">Sign in</Link>
+            <Link to="/register" className="bg-[#B08D57] text-black font-semibold px-3 py-1.5 rounded-sm">Create account</Link>
+          </div>
+        </header>
+      )}
       <div className="p-8 space-y-6">
         <div className="max-w-5xl mx-auto text-center space-y-3">
           <h1 className="text-3xl font-bold tracking-tight">Choose your plan</h1>
@@ -209,9 +241,16 @@ export default function PricingPage() {
         </div>
 
         <div className="max-w-5xl mx-auto text-center">
-          <Link to="/app/projects" className="text-xs text-[var(--ff-text-dim)] hover:text-[var(--ff-text)]">← Back to projects</Link>
+          {user ? (
+            <Link to="/app/projects" className="text-xs text-[var(--ff-text-dim)] hover:text-[var(--ff-text)]">← Back to projects</Link>
+          ) : (
+            <Link to="/" className="text-xs text-[var(--ff-text-dim)] hover:text-[var(--ff-text)]">← Back to home</Link>
+          )}
         </div>
       </div>
-    </AppShell>
+    </>
   );
+
+  if (user) return <AppShell>{page}</AppShell>;
+  return <div className="min-h-screen bg-[var(--ff-bg)] text-[var(--ff-text)]">{page}</div>;
 }
