@@ -53,5 +53,5 @@ async def test_tts_fails_closed_when_kokoro_and_fallback_both_fail(monkeypatch):
     monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
     monkeypatch.setattr(tts, "_synthesize_with_kokoro", AsyncMock(side_effect=RuntimeError("sidecar down")))
 
-    with pytest.raises(RuntimeError, match="no healthy fallback TTS provider succeeded"):
+    with pytest.raises(RuntimeError, match="Fallback TTS did not succeed"):
         await tts.generate_voiceover("Hello world", project_id="p1")

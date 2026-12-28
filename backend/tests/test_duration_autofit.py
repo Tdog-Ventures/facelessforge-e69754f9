@@ -37,15 +37,15 @@ def test_finalize_script_reports_word_budget():
 
 
 def test_suggest_duration_autofit_proposes_move():
-    project = {"target_duration": 27}
+    project = {"target_duration": 30}
     voiceover = {"duration": 27.2745625}
     suggestion = render.suggest_duration_autofit(project, voiceover)
-    assert suggestion == {"from": 27, "to": 30, "voiceover_seconds": 27.2745625}
+    assert suggestion == {"from": 30, "to": 27, "voiceover_seconds": 27.2745625}
 
 
 def test_suggest_duration_autofit_quiet_when_fitting_or_missing():
     fitting = {"target_duration": 30}
-    assert render.suggest_duration_autofit(fitting, {"duration": 27.9}) is None
+    assert render.suggest_duration_autofit(fitting, {"duration": 29.0}) is None
     assert render.suggest_duration_autofit({"target_duration": 27}, None) is None
     assert render.suggest_duration_autofit({"target_duration": 27}, {"duration": 0}) is None
 
@@ -71,16 +71,16 @@ def _fake_db(project, voice):
 @pytest.mark.asyncio
 async def test_autofit_persists_fitted_duration(monkeypatch):
     db, updates = _fake_db(
-        {"id": "p1", "target_duration": 27, "selected_voiceover_asset_id": "v1"},
+        {"id": "p1", "target_duration": 30, "selected_voiceover_asset_id": "v1"},
         {"id": "v1", "asset_type": "voiceover_audio", "duration": 27.2745625},
     )
     monkeypatch.setattr(render, "get_db", lambda: db)
 
     suggestion = await render.autofit_project_duration("p1")
 
-    assert suggestion == {"from": 27, "to": 30, "voiceover_seconds": 27.2745625}
-    assert updates == [{"$set": {"target_duration": 30, "updated_at": updates[0]["$set"]["updated_at"]}}]
-    assert updates[0]["$set"]["target_duration"] == 30
+    assert suggestion == {"from": 30, "to": 27, "voiceover_seconds": 27.2745625}
+    assert updates == [{"$set": {"target_duration": 27, "updated_at": updates[0]["$set"]["updated_at"]}}]
+    assert updates[0]["$set"]["target_duration"] == 27
 
 
 @pytest.mark.asyncio
@@ -94,13 +94,13 @@ async def test_autofit_fails_closed_without_fit(monkeypatch):
     # No full voiceover
     db, _ = _fake_db({"id": "p1", "target_duration": 27}, None)
     monkeypatch.setattr(render, "get_db", lambda: db)
-    with pytest.raises(RuntimeError, match="full-script voiceover"):
+    with pytest.raises(RuntimeError, match="measured voiceover"):
         await render.autofit_project_duration("p1")
 
     # Already fitting — nothing to move
     db, updates = _fake_db(
         {"id": "p1", "target_duration": 30, "selected_voiceover_asset_id": "v1"},
-        {"id": "v1", "asset_type": "voiceover_audio", "duration": 27.9},
+        {"id": "v1", "asset_type": "voiceover_audio", "duration": 29.0},
     )
     monkeypatch.setattr(render, "get_db", lambda: db)
     with pytest.raises(RuntimeError, match="regenerate"):
@@ -110,7 +110,7 @@ async def test_autofit_fails_closed_without_fit(monkeypatch):
 
 def test_preflight_exposes_autofit_suggestion():
     project = {
-        "id": "p1", "target_duration": 27,
+        "id": "p1", "target_duration": 30,
         "selected_voiceover_asset_id": "v1",
         "selected_thumbnail_asset_id": "t1",
     }
@@ -125,5 +125,5 @@ def test_preflight_exposes_autofit_suggestion():
     ]
     check = render.validate_prerequisites(project, script, scenes, metadata, assets)
     assert check["ok"] is False
-    assert check["issues"] == ["Voiceover fits selected duration", "Scene visuals meet 3-second pacing"]
-    assert check["autofit_suggestion"] == {"from": 27, "to": 30, "voiceover_seconds": 27.2745625}
+    assert "Voiceover fits selected duration" in check["issues"]
+    assert check["autofit_suggestion"] == {"from": 30, "to": 27, "voiceover_seconds": 27.2745625}

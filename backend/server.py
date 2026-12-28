@@ -422,8 +422,13 @@ from fastapi.responses import FileResponse, JSONResponse
 import subprocess as _sp, shutil as _sh
 
 _TEASER_TMP = _pl.Path("/tmp")
-_TEASER_DIR = _pl.Path("/app/teasers")
-_TEASER_DIR.mkdir(parents=True, exist_ok=True)
+_TEASER_DIR = _pl.Path(_os.getenv("TEASER_DIR", "/app/teasers"))
+try:
+    _TEASER_DIR.mkdir(parents=True, exist_ok=True)
+except OSError:
+    # CI and local checkouts cannot always write /app. Keep import alive.
+    _TEASER_DIR = _TEASER_TMP / "facelessforge-teasers"
+    _TEASER_DIR.mkdir(parents=True, exist_ok=True)
 # also check local 8081's own /tmp and /app/teasers equivalent for container? Use both
 _R2_BUCKET_PATCH = _os.getenv("STORAGE_BUCKET","facelessforge-prod")
 _R2_ENDPOINT_PATCH = _os.getenv("STORAGE_ENDPOINT","https://9d1310958fd8b19bb31d13f6ebe66581.r2.cloudflarestorage.com")

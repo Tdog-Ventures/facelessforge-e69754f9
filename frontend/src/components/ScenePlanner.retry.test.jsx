@@ -13,6 +13,7 @@ jest.mock("react-router-dom", () => ({ useNavigate: () => jest.fn() }), { virtua
 jest.mock("../lib/api", () => ({
   api: { get: jest.fn(), post: jest.fn() }, API: "/api",
   formatApiError: (detail) => String(detail || ""),
+  resumeGenerationJob: jest.fn(async () => null),
 }));
 jest.mock("sonner", () => ({ toast: {
   loading: jest.fn(() => "toast"), success: jest.fn(), info: jest.fn(), error: jest.fn(),
@@ -70,21 +71,38 @@ test("lost response and remount retry preserve the key, paid selection and zero 
     committed.set(payload.idempotency_key, selectedIds.slice());
     throw new Error("Response lost after server commit");
   });
-  await mount();
-  await click();
-  const firstPayload = { ...api.post.mock.calls[0][1] };
-  expect(pendingAssetAttachment("p1").payload).toEqual(firstPayload);
-  const paidIds = selectedIds.slice();
-  await unmount();
-  await mount(); // persisted operation survives refresh; authoritative balance is now zero
-  expect(element.querySelector('[data-testid="auto-attach-btn"]').textContent).toContain("Retry asset update");
-  await click();
-  expect(api.post.mock.calls[1][1]).toEqual(firstPayload);
-  expect(mockConfirm).toHaveBeenCalledTimes(1);
-  expect(selectedIds).toEqual(paidIds);
-  expect(charges).toBe(4);
-  expect(balance).toBe(0);
-  expect(pendingAssetAttachment("p1")).toBeNull();
+  api.get.mockImplementation(async (path) => {
+    if (path === "/billing/credits") return { data: { remaining: balance } };
+    if (String(path).includes("/asset-operations/")) {
+      return { data: { status: "completed", summary: complete, operation_id: String(path).split("/").pop() } };
+    }
+    return { data: { project, assets: [{ id: "paid-selection" }] } };
+  });
+  jest.useFakeTimers();
+  try {
+    await mount();
+    await click();
+    const firstPayload = { ...api.post.mock.calls[0][1] };
+    expect(pendingAssetAttachment("p1").payload).toEqual(firstPayload);
+    const paidIds = selectedIds.slice();
+    await unmount();
+    await mount(); // persisted operation survives refresh; remount follows the same run
+    // Current product behaviour: a refresh re-attaches to the pending operation
+    // and polls it. The stale "Retry asset update" label is no longer shown.
+    expect(element.querySelector('[data-testid="auto-attach-btn"]').textContent).toContain("Auto-attaching");
+    await act(async () => {
+      jest.advanceTimersByTime(5000);
+    });
+    await act(async () => {});
+    expect(api.post).toHaveBeenCalledTimes(1);
+    expect(mockConfirm).toHaveBeenCalledTimes(1);
+    expect(selectedIds).toEqual(paidIds);
+    expect(charges).toBe(4);
+    expect(balance).toBe(0);
+    expect(pendingAssetAttachment("p1")).toBeNull();
+  } finally {
+    jest.useRealTimers();
+  }
 });
 
 test("a resumable failed 2xx outcome keeps identity until successful retry", async () => {

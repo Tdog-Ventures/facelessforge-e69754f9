@@ -150,18 +150,17 @@ def _tts_factory(durations, calls):
 
 
 @pytest.mark.parametrize("mode,measured,target,intro,narration", [
-    ("editorial", 19.0, 22, 2.5, 19.5),
+    ("editorial", 19.0, 19, 0.0, 19.0),
     ("commercial_ad", 19.0, 19, 0.0, 19.0),
-    ("editorial", 2.4, 5, 2.5, 2.5),
+    ("editorial", 5.0, 5, 0.0, 5.0),
     ("commercial_ad", 5.0, 5, 0.0, 5.0),
-    ("editorial", 10.0, 13, 2.5, 10.5),  # rounded 12s fails; adjacent 13s fits
-    ("editorial", 3597.5, 3600, 2.5, 3597.5),
-    ("editorial", 3600.0, 3600, 2.5, 3597.5),  # fit at the legal upper bound
+    ("editorial", 10.0, 10, 0.0, 10.0),
+    ("editorial", 3597.5, 3598, 0.0, 3598.0),
+    ("editorial", 3600.0, 3600, 0.0, 3600.0),  # fit at the legal upper bound
 ])
 def test_duration_fit_obeys_product_bounds_and_intro_allocation(mode, measured, target, intro, narration):
     # The product range is 5..3600, not the obsolete 30-second minimum.
-    # In particular, 19s of voice fits a 22s editorial target: 19.5s for
-    # narration after reserving the intro, with only ~2.56% tempo adjustment.
+    # Intro is 0s, so measured narration maps onto the same whole-second target.
     project = {"target_duration": 30, "production_mode": mode}
     assert suggest_fitted_duration(voiceover_seconds=measured, intro_seconds=intro) == target
     assert render.suggest_duration_autofit(project, {"duration": measured}) == {
@@ -183,18 +182,18 @@ def test_duration_fit_obeys_product_bounds_and_intro_allocation(mode, measured, 
 
 
 @pytest.mark.parametrize("measured,accepted", [
-    (math.nextafter(2.375, -math.inf), False),
-    (2.375, True),  # exactly -5% of the 2.5-second narration budget
-    (math.nextafter(2.375, math.inf), True),
-    (math.nextafter(2.625, -math.inf), True),
-    (2.625, True),  # exactly +5%
-    (math.nextafter(2.625, math.inf), False),
+    (math.nextafter(4.75, -math.inf), False),
+    (4.75, True),  # exactly -5% of the 5-second narration budget
+    (math.nextafter(4.75, math.inf), True),
+    (math.nextafter(5.25, -math.inf), True),
+    (5.25, True),  # exactly +5%
+    (math.nextafter(5.25, math.inf), False),
 ])
 def test_five_second_tempo_boundary_is_inclusive_without_expanding_tolerance(measured, accepted):
     expected = 5 if accepted else None
-    assert suggest_fitted_duration(voiceover_seconds=measured, intro_seconds=2.5) == expected
+    assert suggest_fitted_duration(voiceover_seconds=measured, intro_seconds=0.0) == expected
     status = build_timing_status(
-        project={"target_duration": 5}, scenes=[{"end_time": 2.5}], voiceover={"duration": measured},
+        project={"target_duration": 5}, scenes=[{"end_time": 5.0}], voiceover={"duration": measured},
     )
     assert status["voiceover_action"] == ("tempo_fit" if accepted else "rebuild")
     assert status["ready"] is accepted
@@ -203,10 +202,10 @@ def test_five_second_tempo_boundary_is_inclusive_without_expanding_tolerance(mea
 
 
 @pytest.mark.parametrize("mode,measured,intro", [
-    ("editorial", 2.0, 2.5),  # below 95% of even the minimum narration slot
-    ("editorial", 3.0, 2.5),  # too long for 5s, too short for 6s: no whole-second fit
+    ("editorial", 2.0, 0.0),  # below 95% of even the minimum narration slot
+    ("editorial", 5.4, 0.0),  # too long for 5s, too short for 6s: no whole-second fit
     ("commercial_ad", 5.4, 0.0),  # likewise between the 5s and 6s tempo windows
-    ("editorial", 4000.0, 2.5),  # exceeds 105% of the maximum narration slot
+    ("editorial", 4000.0, 0.0),  # exceeds 105% of the maximum narration slot
     ("commercial_ad", 4000.0, 0.0),
 ])
 def test_truly_impossible_fits_return_failure(mode, measured, intro):
@@ -223,7 +222,7 @@ def test_nonfinite_voiceover_cannot_suggest_a_duration(measured):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("measured,accepted", [(2.375, True), (2.625, True), (2.374, False), (2.626, False)])
+@pytest.mark.parametrize("measured,accepted", [(4.75, True), (5.25, True), (4.74, False), (5.26, False)])
 async def test_manual_voice_generation_uses_the_same_tempo_boundary(monkeypatch, measured, accepted):
     text = "The manual short narration stays unchanged."
     db = FakeDB(_project(target_duration=5), _script(text, source="manual"))
@@ -255,12 +254,12 @@ async def test_manual_voice_generation_uses_the_same_tempo_boundary(monkeypatch,
 def test_long_voiceover_suggests_explicit_fit():
     assert render.suggest_duration_autofit(
         {"target_duration": 30}, {"duration": 32.6558125}) == {
-        "from": 30, "to": 35, "voiceover_seconds": 32.6558125}
+        "from": 30, "to": 33, "voiceover_seconds": 32.6558125}
 
 
 def test_tolerance_needs_no_move():
     assert render.suggest_duration_autofit(
-        {"target_duration": 30}, {"duration": 27.9}) is None
+        {"target_duration": 30}, {"duration": 29.0}) is None
 
 
 @pytest.mark.asyncio
@@ -296,7 +295,7 @@ async def test_ai_shortfall_corrected_then_fits(monkeypatch):
     monkeypatch.setattr(api_routes, "get_db", lambda: db)
     tts_calls = []
     monkeypatch.setattr(api_routes.tts_service, "generate_voiceover",
-                        _tts_factory([18.0, 27.2], tts_calls))
+                        _tts_factory([18.0, 29.0], tts_calls))
     llm_calls = []
 
     async def fake_gen(_proj):
@@ -314,7 +313,7 @@ async def test_ai_shortfall_corrected_then_fits(monkeypatch):
     assert len(tts_calls[1]["text"].split()) >= 0.8 * 69  # not truncated to fit
     fit = (await db.projects.find_one({"id": "p1"}))["voice_fit"]
     assert fit["attempts"] == 2 and fit["llm_calls"] == 1
-    assert fit["measured_seconds"] == 27.2
+    assert fit["measured_seconds"] == 29.0
     assert db.projects.docs[0]["target_duration"] == 30
     stored = await db.scripts.find_one({"project_id": "p1"})
     assert stored["full_script"] == fixed_text
@@ -399,9 +398,9 @@ async def test_invalid_audio_rejected(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode,measured,fitted", [
-    ("editorial", 32.6558125, 35),
-    ("editorial", 19.0, 22),
-    ("editorial", 2.4, 5),
+    ("editorial", 32.6558125, 33),
+    ("editorial", 19.0, 19),
+    ("editorial", 5.0, 5),
     ("commercial_ad", 5.0, 5),
 ])
 async def test_explicit_autofit_is_idempotent(monkeypatch, mode, measured, fitted):
@@ -414,7 +413,7 @@ async def test_explicit_autofit_is_idempotent(monkeypatch, mode, measured, fitte
 
     first = await api_routes.render_autofit_duration("p1", user=_user())
     assert first["autofit"] == {"from": 30, "to": fitted, "voiceover_seconds": measured}
-    assert first["preflight"]["timing"]["narration_seconds"] == fitted - (2.5 if mode == "editorial" else 0)
+    assert first["preflight"]["timing"]["narration_seconds"] == fitted
     assert first["preflight"]["timing"]["voiceover_action"] in {"ready", "tempo_fit"}
     writes = [c for c in db.projects.calls if c[2].get("target_duration") == fitted]
     assert len(writes) == 1

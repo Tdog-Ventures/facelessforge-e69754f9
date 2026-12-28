@@ -42,7 +42,7 @@ except Exception:
     check_credits = None  # fallback if billing not yet patched
 from ..scoring import quality_score, quality_label, compute_project_status, scenes_to_csv
 from ..grounding import CLIENT_VISUAL_TYPES
-from ..timing import build_timing_status, narration_fits_budget, suggest_fitted_duration
+from ..timing import TimingContract, build_timing_status, narration_fits_budget, suggest_fitted_duration
 from ..grounding import commercial_project_errors
 from ..storage import resolve_asset_url, resolve_delivery_url
 logger = logging.getLogger("facelessforge.routes")
@@ -1443,7 +1443,7 @@ async def update_script(project_id: str, body: ScriptUpdate, user=Depends(get_cu
         patch["estimated_duration"] = int(words / 2.5)
         try:
             narration = float(project.get("target_duration") or 30) - (
-                0.0 if project.get("production_mode") == "commercial_ad" else 2.5
+                TimingContract.from_project(project).intro_seconds
             )
             budget = gen.target_word_count(max(narration, 1.0))
         except Exception:
@@ -4631,7 +4631,7 @@ async def generate_full_voiceover(
         # the completed scenes, directed stock and concepts, so only the
         # duration moves. Stop only when the audio cannot fit any legal
         # duration (5s to 60min).
-        intro_seconds = 0.0 if project.get("production_mode") == "commercial_ad" else 2.5
+        intro_seconds = _TimingContract.from_project(project).intro_seconds
         scene_work = await _scene_work_exists(db, project, project_id)
         if scene_work and script_source != "manual":
             actions.append(
@@ -4679,7 +4679,7 @@ async def generate_full_voiceover(
         # (never truncated to fit). attempts_used counts this correction.
         factor = narration_budget / measured
         current_words = len(current_text.split())
-        intro_seconds = 0.0 if project.get("production_mode") == "commercial_ad" else 2.5
+        intro_seconds = _TimingContract.from_project(project).intro_seconds
         from ..timing import voice_wpm as _voice_wpm
         _wpm = _voice_wpm(project.get("voice_id") or project.get("voice_style"))
         corrected_target = max(5.0, min(3600.0, round((current_words * factor) * 60 / _wpm + intro_seconds)))

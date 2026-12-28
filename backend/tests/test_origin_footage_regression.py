@@ -237,6 +237,7 @@ def test_worker_terminates_without_ready_for_original_michigan_record(monkeypatc
 
 
 def test_range_inspection_sends_three_actual_cropped_frames(tmp_path, monkeypatch):
+    monkeypatch.setenv("FF_JUDGE_PROVIDER", "ollama")
     monkeypatch.setenv("FF_LOCAL_VISION_MODEL", "fixture")
     clip = tmp_path / "source.mp4"
     subprocess.run([render.FFMPEG_BIN, "-v", "error", "-f", "lavfi", "-i",

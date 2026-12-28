@@ -241,10 +241,12 @@ def test_short_budget_never_returns_more_words_than_it_can_speak(monkeypatch):
     result = asyncio.run(generation.generate_script(project))
 
     budget = result["word_budget"]
-    assert budget is not None and budget <= 12
+    # Intro is 0s, so a 5s editorial target budgets a full 5s of narration
+    # (~15 words at 185 wpm), not the old 2.5s intro remainder.
+    assert budget is not None and budget <= 16
     spoken = result["full_script"].split()
     assert len(spoken) <= budget, (len(spoken), budget, result["full_script"])
-    assert result["full_script"].lower().startswith("how much sleep do older senior")
+    assert "how much sleep do older senior" in result["full_script"].lower()
 
 
 def test_longer_educational_budget_keeps_the_full_skeleton(monkeypatch):

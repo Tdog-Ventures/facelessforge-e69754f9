@@ -41,6 +41,9 @@ SILENCE_SKIP_PCT = 0.05          # check b: legacy fallback when no intro contra
 # render; 0.5 admits 3.0s. Genuinely missing narration still fails: the
 # leading gap would run far past 3.0s and interior gaps >= 2s still fail.
 SILENCE_INTRO_TOLERANCE = 0.5
+# Encoder drift only. A gap that starts after audible audio is not leading
+# silence, even if that audio is shorter than the intro-end tolerance.
+SILENCE_LEADING_START_TOLERANCE = 0.15
 VOL_SEGMENT_SEC = 10.0           # check c: per-10s volume check
 MAX_VOL_DIFF_DB = 12.0           # check c: max segment-to-segment diff
 MIN_VOL_SEGMENT_SEC = 2.0        # check c: ignore trailing slivers shorter than this
@@ -295,7 +298,7 @@ async def check_b_silence_gaps(
     offending = [
         g for g in gaps
         if g["duration"] >= SILENCE_MIN_DURATION and not (
-            g["start"] <= SILENCE_INTRO_TOLERANCE
+            g["start"] <= SILENCE_LEADING_START_TOLERANCE
             and g["end"] <= allowed_leading_end
         )
     ]

@@ -19,6 +19,18 @@ if (config.enableHealthCheck) {
 }
 
 let webpackConfig = {
+  // CRA only honours jsconfig baseUrl of "src" or "node_modules". This app
+  // uses baseUrl "." plus the webpack "@" alias, so Jest never mapped
+  // "@/lib/utils" and ScriptPanel tests could not load ConfirmDialog.
+  jest: {
+    configure: (jestConfig) => {
+      jestConfig.moduleNameMapper = {
+        ...(jestConfig.moduleNameMapper || {}),
+        "^@/(.*)$": "<rootDir>/src/$1",
+      };
+      return jestConfig;
+    },
+  },
   eslint: {
     configure: {
       extends: ["plugin:react-hooks/recommended"],
