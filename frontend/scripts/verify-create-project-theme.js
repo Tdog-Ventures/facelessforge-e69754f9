@@ -229,8 +229,8 @@ function startServer() {
       const errColor = blend(parseColor(getComputedStyle(errEl).color), cardBg);
 
       const allButtons = Array.from(document.querySelectorAll('[data-testid="create-project-form"] button'));
-      const selectedPill = allButtons.find((b) => b.textContent.trim() === "300s");
-      const unselectedPill = allButtons.find((b) => b.textContent.trim() === "60s");
+      const selectedPill = allButtons.find((b) => b.textContent.trim().startsWith("300s"));
+      const unselectedPill = allButtons.find((b) => b.textContent.trim().startsWith("60s"));
       const submitBtn = document.querySelector('[data-testid="create-project-submit"]');
       const cancelBtn = allButtons.find((b) => b.textContent.trim() === "Cancel");
 

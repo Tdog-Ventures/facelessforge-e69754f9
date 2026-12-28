@@ -250,7 +250,7 @@ export default function CreateProjectPage() {
                   onClick={() => setStartMode(o.key)}
                   className={`text-left p-4 rounded-sm border ${startMode === o.key ? "ff-pill-active" : "ff-pill"}`}>
                   <span className="block text-sm font-medium">{o.label}</span>
-                  <span className="block text-xs mt-1 opacity-80">{o.desc}</span>
+                  <span className="block text-xs mt-1">{o.desc}</span>
                 </button>
               ))}
             </div>
